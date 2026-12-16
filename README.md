@@ -10,6 +10,8 @@ written in [Eta](https://github.com/lewismj/eta).
 - **SPSA**: tune an engine's parameters by playing it against itself with
   slightly different values. Works with the options of any UCI engine, and
   takes its parameters in OpenBench's format.
+- **Match**: play one engine against several in a gauntlet, or all against all
+  in a round robin, with live standings.
 - **Live boards**: every game in progress, with clocks and evaluations. Click
   one to enlarge it, with its moves and a chart of its evaluations.
 - **Compute**: choose how many games play at once and what each engine may use,
@@ -102,6 +104,7 @@ The same runs can be played from the command line, and opened in the app later:
 ```
 eta run -- sprt --new new.exe --base old.exe --book openings.epd --concurrency 4
 eta run -- spsa --engine engine.exe --params params.txt --iterations 200
+eta run -- match --engine a.exe --opponent b.exe --opponent c.exe --format round-robin --games 100
 eta run -- runs
 eta run -- resume 3
 eta run -- export 3
@@ -127,7 +130,7 @@ written in Eta, so no chess engine is needed.
 src/
   maui.eta    the entry point and the command line
   common/     small helpers
-  domain/     calculations only: SPRT, SPSA, clocks, UCI text, adjudication
+  domain/     calculations only: SPRT, SPSA, matches, clocks, UCI text, adjudication
   actor/      engines, games, matches and workers on other machines; each pair of
               games has its own actor
   data/       saved runs (DuckDB) and PGN

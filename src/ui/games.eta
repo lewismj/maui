@@ -2,15 +2,15 @@
 ;;; small boards. Clicking one enlarges it, with its moves and evaluations.
 
 (module ui.games
-  (import std.core std.collections std.ui std.chart common.core.text actor.engine maui.ui ui.session)
+  (import std.core std.collections std.ui std.chart common.core.text actor.engine actor.run maui.ui ui.session)
   (export games-view)
   (begin
 
     (defun of (slot key) (assoc-ref key (hash-map-ref slot 'data)))
 
-    ;; The two sides of a run, shortly: the first has white in game 1.
-    (defun sides (kind slot)
-      (let ((names (if (string=? kind "sprt") '("New" "Base") '("Plus" "Minus"))))
+    ;; The names of white and black, shortly.
+    (defun sides (view slot)
+      (let ((names (if view (side-labels (view-ref view 'config) (hash-map-ref slot 'pair)) '("" ""))))
         (if (= 1 (hash-map-ref slot 'game)) names (reverse names))))
 
     (defun result-note (slot)
@@ -27,9 +27,9 @@
       (let* ((v (of slot 'evals)))
         (let loop ((i (- (vector-length v) 1))) (cond ((< i 0) 0) ((vector-ref v i) (vector-ref v i)) (else (loop (- i 1)))))))
 
-    (defun board (kind slot . props)
+    (defun board (kind view slot . props)
       ;; In SPSA both sides are the same engine, so there are no names to show.
-      (let ((names (if (string=? kind "sprt") (sides kind slot) '("" ""))))
+      (let ((names (if (string=? kind "spsa") '("" "") (sides view slot))))
         (apply maui:board (of slot 'squares)
           'from (of slot 'from) 'to (of slot 'to)
           'white (car names) 'black (cadr names)
@@ -53,7 +53,7 @@
               (append
                 (map
                   (lambda (entry)
-                    (board kind (cdr entry) 'flex 1 'on-click (lambda (ev) (ui:set! s 'board (car entry)))))
+                    (board kind (view-of s kind) (cdr entry) 'flex 1 'on-click (lambda (ev) (ui:set! s 'board (car entry)))))
                   row)
                 ;; Keep a short last row's boards the size of the others.
                 (map (lambda (i) (ui:column 'flex 1)) (iota (- n (length row)))))))
@@ -70,8 +70,8 @@
 
     ;; What each engine thought of the position, both from white's side. An
     ;; engine keeps its colour in the chart whichever side it plays.
-    (defun eval-chart (kind slot)
-      (let* ((evals (cdr (hash-map-ref slot 'charted))) (end (max 10 (vector-length evals))) (names (sides kind slot))
+    (defun eval-chart (view slot)
+      (let* ((evals (cdr (hash-map-ref slot 'charted))) (end (max 10 (vector-length evals))) (names (sides view slot))
              (line (lambda (name white? slot-number)
                      (let ((points (scores-of slot evals white?)))
                        (chart:line (map car points) (map cdr points)
@@ -99,8 +99,8 @@
                 (number->string (hash-map-ref slot 'game)))
               'muted #t))
           (ui:panel
-            (board kind slot 'width 750 'moves (of slot 'sans) 'first-move (of slot 'first-move) 'black-first (of slot 'black-first)))
-          (eval-chart kind slot))))
+            (board kind (view-of s kind) slot 'width 750 'moves (of slot 'sans) 'first-move (of slot 'first-move) 'black-first (of slot 'black-first)))
+          (eval-chart (view-of s kind) slot))))
 
     ;; Which engines and book the boards below are playing with.
     (defun header (s kind)
@@ -113,9 +113,14 @@
                  (part (lambda (label text) (ui:column 'flex 1 (ui:text label 'muted #t) (ui:text text)))))
             (ui:panel
               (ui:row 'flex 0
-                (if (string=? kind "sprt")
-                  (list (part "New" (engine 'new)) (part "Base" (engine 'base)))
-                  (part "Engine" (engine 'engine)))
+                (case (string->symbol kind)
+                  ((sprt) (list (part "New" (engine 'new)) (part "Base" (engine 'base))))
+                  ((spsa) (part "Engine" (engine 'engine)))
+                  (else
+                    (let ((names (map spec-name (assoc-ref 'engines config))))
+                      (if (string=? "gauntlet" (assoc-ref 'format config))
+                        (list (part "Number 1" (car names)) (part "Against" (join-with (cdr names) ", ")))
+                        (part "Engines" (join-with names ", "))))))
                 (part "Opening book" (if book (file-name book) "None"))))))))
 
     (defun waiting (s kind)

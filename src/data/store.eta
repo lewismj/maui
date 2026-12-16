@@ -203,9 +203,15 @@
         (duckdb:query conn "select * from moves where run = ? and pair = ? and game = ? order by ply"
           (list run pair game))))
 
-    ;; For the first engine, then the second, an alist: moves, depth and ms
-    ;; (averages a move) and nps.
-    (defun store-engine-stats (conn run)
+    (defun numbers (xs) (string-append "[" (join-with (map number->string xs) ", ") "]"))
+
+    ;; For each engine, an alist: engine, its number; moves; depth and ms
+    ;; (averages a move); and nps. Pairs take turns with as many kinds of pair
+    ;; as `firsts` and `seconds` have numbers: those of the engine that has
+    ;; white in game 1, and of the other.
+    (defun store-engine-stats (conn run firsts seconds)
       (duckdb:query conn
-        "select by_first, count(*) as moves, avg(depth) as depth, avg(ms) as ms, 1000.0 * sum(nodes)::double / nullif(sum(ms) filter (nodes is not null), 0)::double as nps from moves where run = ? group by by_first order by by_first desc"
+        (string-append
+          "select (case when by_first then " (numbers firsts) " else " (numbers seconds) " end)[1 + pair % " (number->string (length firsts))
+          "] as engine, count(*) as moves, avg(depth) as depth, avg(ms) as ms, 1000.0 * sum(nodes)::double / nullif(sum(ms) filter (nodes is not null), 0)::double as nps from moves where run = ? group by engine order by engine")
         (list run)))))

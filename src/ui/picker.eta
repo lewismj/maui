@@ -4,7 +4,7 @@
 
 (module ui.picker
   (import std.core std.collections std.fs std.os std.regex std.time std.ui common.core.text maui.ui)
-  (export open-picker! picker-view)
+  (export open-picker! open-many-picker! picker-view)
   (begin
 
     (define windows (if (os:getenv "SystemRoot") #t #f))
@@ -45,7 +45,16 @@
     ;; Show the picker. `what` is 'engine or 'book, `now` the present choice
     ;; or "", and (choose path) is called with the new one.
     (defun open-picker! (s title what now choose)
-      (ui:set! s 'picker (hash-map 'title title 'what what 'folder (home) 'entries '() 'problem #f 'choose choose))
+      (ui:set! s 'picker (hash-map 'title title 'what what 'folder (home) 'entries '() 'problem #f 'choose choose 'chosen #f))
+      (start! s now))
+
+    ;; The same for several files at once: clicking one marks it, and (choose
+    ;; paths) is called with all that are marked.
+    (defun open-many-picker! (s title what now choose)
+      (open-picker! s title what now choose)
+      (ui:update! s 'picker (lambda (p) (hash-map-assoc p 'chosen '()))))
+
+    (defun start! (s now)
       (go! s
         (cond ((and (not (string=? now "")) (folder? (folder-of now))) (folder-of now))
           ((ui:get s 'picker-folder #f) (ui:get s 'picker-folder))
@@ -61,9 +70,27 @@
 
     (defun pick! (s entry)
       (let* ((p (ui:get s 'picker)) (path (fs:path-join (hash-map-ref p 'folder) (car entry))))
-        (if (cadr entry)
-          (go! s path)
-          (begin ((hash-map-ref p 'choose) (fs:path-normalize path)) (close! s)))))
+        (cond ((cadr entry) (go! s path))
+          ((hash-map-ref p 'chosen) (ui:set! s 'picker (hash-map-assoc p 'chosen (toggle (fs:path-normalize path) (hash-map-ref p 'chosen)))))
+          (else ((hash-map-ref p 'choose) (fs:path-normalize path)) (close! s)))))
+
+    (defun toggle (x xs) (if (member x xs) (filter (lambda (y) (not (equal? x y))) xs) (append xs (list x))))
+
+    (defun add-button (s p)
+      (let ((n (length (hash-map-ref p 'chosen))))
+        (if (= n 0)
+          (ui:text "Click every engine to add; folders open." 'muted #t)
+          (ui:button (string-append "Add " (number->string n) (if (= n 1) " engine" " engines")) 'variant "primary"
+            'on-click (lambda (ev) ((hash-map-ref p 'choose) (hash-map-ref p 'chosen)) (close! s))))))
+
+    ;; The rows to mark, or #f when one click chooses.
+    (defun marked (p)
+      (let ((chosen (hash-map-ref p 'chosen)))
+        (and chosen
+          (filter number?
+            (map-indexed
+              (lambda (i e) (and (not (cadr e)) (member (fs:path-normalize (fs:path-join (hash-map-ref p 'folder) (car e))) chosen) i))
+              (hash-map-ref p 'entries))))))
 
     (defun picker-view (s)
       (let* ((p (ui:get s 'picker)) (folder (hash-map-ref p 'folder)))
@@ -75,10 +102,12 @@
             (ui:button "Home" 'on-click (lambda (ev) (go! s (home))))
             (map (lambda (d) (ui:button d 'on-click (lambda (ev) (go! s d)))) drives)
             (ui:button "Cancel" 'on-click (lambda (ev) (close! s))))
+          (if (hash-map-ref p 'chosen) (ui:row 'flex 0 'align "center" (add-button s p)) #f)
           (if (hash-map-ref p 'problem) (ui:text (hash-map-ref p 'problem) 'tone "critical") #f)
           (if (null? (hash-map-ref p 'entries))
             (ui:text "Nothing to choose in this folder." 'muted #t)
             (maui:list '(("" "icon") ("Name" "wide") ("Changed" "right"))
               (map (lambda (e) (list (if (cadr e) "folder" "file") (car e) (caddr e))) (hash-map-ref p 'entries))
-              'height 760
+              'height (if (hash-map-ref p 'chosen) 700 760)
+              'selected (marked p)
               'on-select (lambda (i) (pick! s (list-ref (hash-map-ref (ui:get s 'picker) 'entries) i))))))))))

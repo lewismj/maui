@@ -41,8 +41,8 @@
     ;; A plain table. `columns` is a list of (label align), align being "left",
     ;; "right", "wide" (takes the room there is) or "icon" (its cells say
     ;; "folder" or "file"); `rows` is a list of lists of text. Props: 'title,
-    ;; 'selected (a row's index), 'on-select and 'on-delete (called with the
-    ;; index; a row's trash can asks once more first), 'max-height (scrolls
+    ;; 'selected (a row's index, or a list of them), 'on-select and 'on-delete (called with the
+    ;; index; a row's trash can asks once more first), 'delete-label (what that does), 'max-height (scrolls
     ;; beyond it), and 'width, 'height or 'flex.
     (defun maui:list (columns rows . args)
       (apply ui:node 'maui/list 'columns columns 'rows rows (with-index args)))

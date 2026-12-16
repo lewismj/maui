@@ -2,29 +2,41 @@
 ;;; with it later. The command line and the UI both play runs through here.
 ;;;
 ;;; What to play is a config, an alist of plain data kept with the run:
-;;;   kind                         "sprt" or "spsa"
+;;;   kind                         "sprt", "spsa" or "match"
 ;;;   new, base                    SPRT: the engines' specs
 ;;;   engine                       SPSA: the engine's spec
 ;;;   tc margin rules book seed at-once     how games are played; at-once is
 ;;;                                for this machine only
 ;;;   test pairs                   SPRT: (elo0 elo1 alpha beta), the most pairs
 ;;;   params iterations pairs-per  SPSA: OpenBench's input text, and the length
+;;;   engines format rounds        match: the specs, named as they are to be shown;
+;;;                                "gauntlet" or "round-robin"; pairs a pairing
 
 (module actor.run
   (import std.core std.collections std.digest std.fs common.core.rng common.core.text
-    domain.clock domain.spsa domain.uci actor.engine actor.jobs actor.machines actor.match data.store)
-  (export create-run! play-run! run-total side-names config-title with-defaults)
+    domain.clock domain.match domain.spsa domain.uci actor.engine actor.jobs actor.machines actor.match data.store)
+  (export create-run! play-run! run-total config-pairings side-names side-labels engine-labels engine-stats config-title with-defaults distinct-names)
   (begin
 
     (defun of (config key) (assoc-ref key config))
 
     (defun sprt? (config) (string=? "sprt" (of config 'kind)))
 
-    (defun specs (config) (if (sprt? config) (list (of config 'new) (of config 'base)) (list (of config 'engine))))
+    (defun match? (config) (string=? "match" (of config 'kind)))
+
+    (defun specs (config)
+      (cond ((sprt? config) (list (of config 'new) (of config 'base)))
+        ((match? config) (of config 'engines))
+        (else (list (of config 'engine)))))
+
+    ;; Who plays whom in a match.
+    (defun config-pairings (config) (pairings (of config 'format) (length (of config 'engines))))
 
     ;; The most pairs the run can have.
     (defun run-total (config)
-      (if (sprt? config) (of config 'pairs) (* (of config 'iterations) (of config 'pairs-per))))
+      (cond ((sprt? config) (of config 'pairs))
+        ((match? config) (* (of config 'rounds) (length (config-pairings config))))
+        (else (* (of config 'iterations) (of config 'pairs-per)))))
 
     ;; UCI options over Maui's defaults; later ones replace earlier ones.
     (defun with-defaults (options)
@@ -33,15 +45,46 @@
         '(("Hash" . "16") ("Threads" . "1"))
         options))
 
-    ;; The names of the two sides.
-    (defun side-names (config)
-      (if (sprt? config)
-        (list (file-name (spec-path (of config 'new))) (file-name (spec-path (of config 'base))))
-        (let ((name (file-name (spec-path (of config 'engine)))))
-          (list (string-append name " plus") (string-append name " minus")))))
+    ;; `names`, numbered where one is `taken` or comes twice.
+    (defun distinct-names (names taken)
+      (if (null? names)
+        '()
+        (let loop ((n 2) (try (car names)))
+          (if (member try taken)
+            (loop (+ n 1) (string-append (car names) " (" (number->string n) ")"))
+            (cons try (distinct-names (cdr names) (cons try taken)))))))
+
+    (defun match-sides (config pair)
+      (let ((p (pairing-of (config-pairings config) pair)) (name (lambda (i) (spec-name (list-ref (of config 'engines) i)))))
+        (list (name (car p)) (name (cdr p)))))
+
+    ;; The names of the two sides of a pair; the first has white in game 1.
+    (defun side-names (config pair)
+      (cond ((sprt? config) (list (file-name (spec-path (of config 'new))) (file-name (spec-path (of config 'base)))))
+        ((match? config) (match-sides config pair))
+        (else
+          (let ((name (file-name (spec-path (of config 'engine)))))
+            (list (string-append name " plus") (string-append name " minus"))))))
+
+    ;; The same, shortly, for the screen.
+    (defun side-labels (config pair)
+      (cond ((sprt? config) '("New" "Base")) ((match? config) (match-sides config pair)) (else '("Plus" "Minus"))))
+
+    ;; What the engines of `engine-stats` are called on the screen.
+    (defun engine-labels (config) (if (match? config) (map spec-name (of config 'engines)) (side-labels config 0)))
+
+    ;; See store-engine-stats.
+    (defun engine-stats (conn id config)
+      (if (match? config)
+        (let ((ps (config-pairings config))) (store-engine-stats conn id (map car ps) (map cdr ps)))
+        (store-engine-stats conn id '(0) '(1))))
 
     (defun config-title (config)
-      (if (sprt? config) (join-with (side-names config) " v ") (file-name (spec-path (of config 'engine)))))
+      (cond ((sprt? config) (join-with (side-names config 0) " v "))
+        ((match? config)
+         (let ((names (map spec-name (of config 'engines))))
+           (if (string=? "gauntlet" (of config 'format)) (string-append (car names) " v " (join-with (cdr names) ", ")) (join-with names ", "))))
+        (else (file-name (spec-path (of config 'engine))))))
 
     (defun conditions (config places watcher)
       (make-conditions (parse-limit (of config 'tc)) (of config 'margin) (of config 'rules)
@@ -94,7 +137,7 @@
 
     ;; ((path . sha256) ...) of the engines, the files they use and the book.
     (defun fingerprints (config)
-      (let ((book (of config 'book)) (params (if (sprt? config) '() (parse-params (of config 'params)))))
+      (let ((book (of config 'book)) (params (if (of config 'params) (parse-params (of config 'params)) '())))
         (when (and book (not (a-file? book))) (error (string-append "no such book: " book)))
         (map (lambda (p) (cons p (digest:sha256-file p)))
           (distinct (append (apply append (map (lambda (spec) (files-of spec params)) (specs config))) (if book (list book) '()))))))
@@ -115,12 +158,13 @@
       (store-new-run! conn (of config 'kind) title config (fingerprints config)))
 
     ;; Play run `id`, from where it stopped if it has games already. After
-    ;; each pair calls (on-pair tally games spsa), spsa being #f in an SPRT.
+    ;; each pair calls (on-pair tally games spsa), spsa being #f in an SPRT. In
+    ;; a match, tally is #f and the tallies of the pairings take spsa's place.
     ;; `watcher` is an actor to show the games to (see live.eta), or #f.
     ;; `away` is #f, or (key-path machines tell) to play on other machines too
     ;; (see machines.eta).
     ;; Returns (status tally spsa). The status is 'h1, 'h0 or 'undecided
-    ;; (SPRT), 'done (SPSA) or 'stopped; only a stopped run can be continued.
+    ;; (SPRT), 'done (SPSA, match) or 'stopped; only a stopped run can be continued.
     (defun play-run! (conn id watcher away on-pair stop?)
       (let* ((run (or (store-run conn id) (error (string-append "there is no run " (number->string id)))))
              (config (of run 'config))
@@ -130,7 +174,7 @@
         (check-unchanged! run)
         (store-finish-run! conn id "running")
         (let ((result
-                ((if (sprt? config) play-sprt! play-spsa!) conn id config (conditions config (places run away) watcher) saved on-pair stop?)))
+                ((cond ((sprt? config) play-sprt!) ((match? config) play-match!) (else play-spsa!)) conn id config (conditions config (places run away) watcher) saved on-pair stop?)))
           (store-finish-run! conn id (symbol->string (car result)))
           result)))
 
@@ -151,6 +195,14 @@
                    (on-pair tally games #f))
                  stop?)))
         (list (car r) (cdr r) #f)))
+
+    (defun play-match! (conn id config conditions saved on-pair stop?)
+      (let ((r (run-match! (of config 'engines) (config-pairings config) (of config 'rounds) conditions saved
+                 (lambda (pair tallies games)
+                   (store-add-pair! conn id pair games #f)
+                   (on-pair #f games tallies))
+                 stop?)))
+        (list (car r) #f (cadr r))))
 
     ;; With each pair goes what is needed to carry on: the values so far and
     ;; the state of the random numbers.

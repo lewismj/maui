@@ -10,7 +10,7 @@
 
 (module actor.job
   (import std.core std.collections std.actor std.time common.core.text
-    domain.sprt domain.spsa actor.game actor.jobs actor.run data.store)
+    domain.sprt domain.spsa domain.match actor.game actor.jobs actor.run data.store)
   (export start-job! stop-job! run-view)
   (begin
 
@@ -35,12 +35,21 @@
         (list (cons 'games (* 2 (tally-pairs tally))) (cons 'wdl wdl) (cons 'now now)
           (cons 'faults (tally-faults tally)))))
 
+    ;; `now` is each engine's share of its points, in per cent.
+    (defun match-summary (config tallies)
+      (list (cons 'games (* 2 (foldl (lambda (n t) (+ n (tally-pairs t))) 0 tallies))) (cons 'tallies tallies)
+        (cons 'now (shares config tallies))))
+
+    (defun shares (config tallies)
+      (map (lambda (x) (* 100.0 x)) (engine-shares (length (assoc-ref 'engines config)) (config-pairings config) tallies)))
+
     (defun summary (config tally spsa)
-      (if (assoc-ref 'test config)
-        (sprt-summary tally (assoc-ref 'test config))
-        (spsa-summary tally
+      (cond
+        ((assoc-ref 'test config) (sprt-summary tally (assoc-ref 'test config)))
+        ((assoc-ref 'engines config) (match-summary config spsa))
+        (else (spsa-summary tally
           (if spsa (spsa-values spsa)
-            (map (lambda (p) (* 1.0 (param-start p))) (parse-params (assoc-ref 'params config)))))))
+            (map (lambda (p) (* 1.0 (param-start p))) (parse-params (assoc-ref 'params config))))))))
 
     ;; What the charts plot after `pairs` pairs: (pairs . llr), or (pairs . list
     ;; of values).
@@ -68,15 +77,27 @@
       (let* ((run (or (store-run conn id) (error (string-append "there is no run " (number->string id)))))
              (config (assoc-ref 'config run))
              (saved (store-results conn id))
-             (values-so-far (if (assoc-ref 'test config) '() (store-spsa-history conn id)))
-             (tally (saved-tally saved))
-             (last (if (null? values-so-far) #f (cdr (last-of values-so-far)))))
-        (list config (assoc-ref 'status run)
-          (if (assoc-ref 'test config)
-            (sprt-summary tally (assoc-ref 'test config))
-            (let ((s (summary config tally #f))) (if last (spsa-summary tally last) s)))
-          (if (assoc-ref 'test config) (sprt-history saved (assoc-ref 'test config)) values-so-far)
-          (store-engine-stats conn id))))
+             (figures
+               (cond ((assoc-ref 'test config)
+                      (list (sprt-summary (saved-tally saved) (assoc-ref 'test config)) (sprt-history saved (assoc-ref 'test config))))
+                 ((assoc-ref 'engines config) (match-figures config saved))
+                 (else
+                   (let ((tally (saved-tally saved)) (history (store-spsa-history conn id)))
+                     (list (if (null? history) (summary config tally #f) (spsa-summary tally (cdr (last-of history)))) history))))))
+        (append (list config (assoc-ref 'status run)) figures (list (engine-stats conn id config)))))
+
+    ;; The summary of a match, and its shares after the first pairs, sampled.
+    (defun match-figures (config saved)
+      (let* ((step (max 1 (exact (ceiling (/ (length saved) past-points)))))
+             (seen (vector 0 '()))
+             (tallies
+               (saved-tallies (length (config-pairings config)) saved
+                 (lambda (t)
+                   (let ((n (+ 1 (vector-ref seen 0))))
+                     (vector-set! seen 0 n)
+                     (when (or (= 0 (modulo n step)) (= n (length saved)))
+                       (vector-set! seen 1 (cons (cons n (shares config t)) (vector-ref seen 1)))))))))
+        (list (match-summary config tallies) (reverse (vector-ref seen 1)))))
 
     (defun last-of (xs) (if (null? (cdr xs)) (car xs) (last-of (cdr xs))))
 
@@ -101,9 +122,9 @@
                                       (send owner
                                         (list 'job-pair s (point s) (map game-line games)
                                           (and (> (- now (vector-ref asked 0)) stats-ms)
-                                            (begin (vector-set! asked 0 now) (store-engine-stats conn id)))))))
+                                            (begin (vector-set! asked 0 now) (engine-stats conn id config)))))))
                                   (lambda () #f))))
-                       (list 'job-ended (car end) (store-engine-stats conn id)))))))
+                       (list 'job-ended (car end) (engine-stats conn id config)))))))
           (store-close! conn)
           (if (and (pair? r) (eq? (car r) 'job-ended)) r (list 'job-failed (error-text r))))))
 

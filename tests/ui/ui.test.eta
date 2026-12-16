@@ -36,7 +36,7 @@
     (defun renders? (s)
       (every?
         (lambda (page) (ui:set! s 'page page) (pair? (ui:render (maui-view s))))
-        '("home" "sprt" "spsa" "compute")))
+        '("home" "sprt" "spsa" "match" "compute")))
 
     ;; Tick as ui:run does until `done?` or 30 s.
     (defun tick-until (s done?)
@@ -171,5 +171,45 @@
               ;; Only what differs from the settings now shows in the form.
               (assert-equal "Threads=1" (form-ref again "sprt" 'options)))))))
 
-    (define suite (make-group "ui" (list test-picker test-mistakes test-sprt test-spsa test-compute)))
+    (define test-match
+      (make-test "a round robin plays from the form, and opens again"
+        (lambda ()
+          (let ((s (fresh)))
+            (start-run! s "match")
+            (assert-equal "a match needs at least two engines" (ui:get s 'problem))
+            (add-engines! s (list launcher launcher))
+            (add-engines! s (list launcher))
+            (let ((name (hash-map-ref (car (form-ref s "match" 'engines)) 'name)) (names (lambda () (map (lambda (e) (hash-map-ref e 'name)) (form-ref s "match" 'engines)))))
+              (assert-equal (list name (string-append name " (2)") (string-append name " (3)")) (names))
+              (ui:set! s 'entrant 2)
+              (entrant-set! s 'options "Behave=crash")
+              (entrant-set! s 'name name)
+              (start-run! s "match")
+              (assert-equal (string-append "two engines are called " name ": give one another name") (ui:get s 'problem))
+              (entrant-set! s 'name "Crasher")
+              (assert-true (renders? s))
+              (make-first! s 2)
+              (assert-equal (list "Crasher" name (string-append name " (2)")) (names))
+              (fill! s "match" 'format "round-robin" 'games "4" 'tc "20+1" 'at-once 3)
+              (start-run! s "match")
+              (assert-true (tick-until s (idle? s)))
+              (assert-false (or (ui:get s 'problem) (ui:get s 'failure)))
+              (let* ((v (view-of s "match")) (u (view-ref v 'summary)))
+                (assert-equal "done" (view-ref v 'status))
+                (assert-equal 12 (assoc-ref 'games u))
+                ;; Crasher loses all eight of its games; the others draw theirs.
+                (assert-equal '((0 0 4) (0 0 4) (0 4 0)) (map cadr (assoc-ref 'tallies u)))
+                (assert-equal '(0 1 2) (map (lambda (r) (assoc-ref 'engine r)) (view-ref v 'engines)))
+                (assert-true (renders? s))
+                (let ((id (view-ref v 'id)))
+                  (fill! s "match" 'engines '() 'games "2")
+                  (open-run! s id)
+                  (assert-equal u (view-ref (view-of s "match") 'summary))
+                  (assert-equal 3 (length (form-ref s "match" 'engines)))
+                  (assert-equal "Behave=crash" (hash-map-ref (car (form-ref s "match" 'engines)) 'options))
+                  (assert-equal "4" (form-ref s "match" 'games))
+                  (export-games! s "match")
+                  (assert-false (ui:get s 'problem)))))))))
+
+    (define suite (make-group "ui" (list test-picker test-mistakes test-sprt test-spsa test-match test-compute)))
     (print-tap (run suite))))

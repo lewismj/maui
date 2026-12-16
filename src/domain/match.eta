@@ -1,0 +1,66 @@
+;;; domain/match.eta -- Matches between two or more engines: who plays whom,
+;;; and the standings.
+;;;
+;;; A pairing is (a . b), the positions of two engines. Pairs of games are
+;;; numbered so that every pairing gets one before any gets its second, and
+;;; all use the same opening for their nth: a match that is stopped early is
+;;; still fair. `tallies` has one entry for each pairing, which starts with
+;;; its pair counts (domain/sprt.eta) and its (wins draws losses), both from
+;;; a's side.
+
+(module domain.match
+  (import std.core std.collections domain.sprt)
+  (export pairings pairing-of round-of standings engine-shares estimate)
+  (begin
+
+    ;; "gauntlet": the first engine plays each of the others. "round-robin":
+    ;; everyone plays everyone.
+    (defun pairings (format n)
+      (let ((against (lambda (a) (map (lambda (b) (cons a b)) (iota (- n a 1) (+ a 1))))))
+        (if (string=? format "gauntlet") (against 0) (apply append (map against (iota n))))))
+
+    (defun pairing-of (pairings pair) (list-ref pairings (modulo pair (length pairings))))
+    (defun round-of (pairings pair) (exact (floor (/ pair (length pairings)))))
+
+    (define nothing (list no-pairs '(0 0 0)))
+
+    (defun add-result (sum tally other-side?)
+      (let ((side (if other-side? reverse (lambda (x) x))))
+        (list (map2 + (car sum) (side (car tally))) (map2 + (cadr sum) (side (cadr tally))))))
+
+    ;; All that engine `i` has played, as (counts wdl) from its own side.
+    (defun engine-result (i pairings tallies)
+      (let loop ((ps pairings) (ts tallies) (sum nothing))
+        (cond ((null? ps) sum)
+          ((= i (car (car ps))) (loop (cdr ps) (cdr ts) (add-result sum (car ts) #f)))
+          ((= i (cdr (car ps))) (loop (cdr ps) (cdr ts) (add-result sum (car ts) #t)))
+          (else (loop (cdr ps) (cdr ts) sum)))))
+
+    (defun points (wdl) (+ (car wdl) (/ (cadr wdl) 2.0)))
+
+    ;; The share of the points won, or #f before a game.
+    (defun share (wdl) (let ((n (foldl + 0 wdl))) (and (> n 0) (/ (points wdl) n))))
+
+    ;; Elo as (estimate . error), or #f where there is none to give: before
+    ;; two pairs, or when every game was won or every game lost.
+    (defun estimate (result)
+      (let ((s (share (cadr result)))) (and s (> s 0.0) (< s 1.0) (elo-estimate (car result)))))
+
+    ;; Each engine's share of its points so far, in the engines' order; a
+    ;; half before its first game.
+    (defun engine-shares (n pairings tallies)
+      (map (lambda (i) (or (share (cadr (engine-result i pairings tallies))) 0.5)) (iota n)))
+
+    ;; The engines, best first, as (position wdl points share elo). Elo is
+    ;; against the opponents it met, taken together.
+    (defun standings (n pairings tallies)
+      (let ((rows
+              (map
+                (lambda (i)
+                  (let* ((r (engine-result i pairings tallies)) (wdl (cadr r)))
+                    (list i wdl (points wdl) (share wdl) (estimate r))))
+                (iota n))))
+        (sort
+          (lambda (x y)
+            (let ((a (or (list-ref x 3) 0.5)) (b (or (list-ref y 3) 0.5))) (or (> a b) (and (= a b) (< (car x) (car y))))))
+          rows)))))

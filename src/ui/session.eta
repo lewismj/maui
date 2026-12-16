@@ -3,14 +3,15 @@
 ;;;
 ;;; One job plays at a time, in its own actor (actor/job.eta). While it plays
 ;;; it has the database, so saved runs are read only between jobs. `kind` is
-;;; "sprt" or "spsa" throughout.
+;;; "sprt", "spsa" or "match" throughout.
 
 (module ui.session
   (import std.core std.collections std.actor std.fs std.time std.ui common.core.text
     domain.adjudicate domain.clock domain.spsa actor.engine actor.job actor.machines actor.run actor.worker data.store data.pgn)
   (export session-state start-session! session-tick! end-session!
     form-ref form-set! start-run! resume-run! stop-run! open-run! delete-run! export-games!
-    job-kind playing? stopping?
+    own-options shared-options add-engines! entrant entrant-ref entrant-set! remove-entrant! make-first!
+    kind-title job-kind playing? stopping?
     view-of view-ref games-a-minute runs-of
     compute-ref compute-set!
     add-machine! remove-machine! check-machines! machine-text games-away)
@@ -33,7 +34,14 @@
     (define new-spsa
       (apply hash-map (append (list 'engine "" 'params "" 'iterations "200" 'pairs-per "1") shared-form)))
 
-    (defun form-key (kind) (if (string=? kind "sprt") 'form-sprt 'form-spsa))
+    ;; engines is a list of entrants, hashes of name, path and options.
+    (define new-match
+      (apply hash-map (append (list 'engines '() 'format "gauntlet" 'games "100") shared-form)))
+
+    (define kinds '("sprt" "spsa" "match"))
+    (defun kind-title (kind) (case (string->symbol kind) ((sprt) "SPRT") ((spsa) "SPSA") (else "Match")))
+
+    (defun form-key (kind) (case (string->symbol kind) ((sprt) 'form-sprt) ((spsa) 'form-spsa) (else 'form-match)))
     (defun form-ref (s kind key) (hash-map-ref (ui:get s (form-key kind)) key))
     (defun form-set! (s kind key v)
       (ui:update! s (form-key kind) (lambda (f) (hash-map-assoc f key v))))
@@ -63,7 +71,7 @@
             (cons 'book (if (string=? book "") #f book))
             (cons 'seed (form-number s kind 'seed "the seed" 0))
             (cons 'at-once (form-ref s kind 'at-once)))
-          (if (string=? kind "sprt") (sprt-part s) (spsa-part s)))))
+          (case (string->symbol kind) ((sprt) (sprt-part s)) ((spsa) (spsa-part s)) (else (match-part s))))))
 
     (defun sprt-part (s)
       (let ((elo0 (form-number s "sprt" 'elo0 "the lower bound" #f)) (elo1 (form-number s "sprt" 'elo1 "the upper bound" #f)))
@@ -80,6 +88,53 @@
         (cons 'iterations (form-number s "spsa" 'iterations "the iterations" 1))
         (cons 'pairs-per (form-number s "spsa" 'pairs-per "the pairs in an iteration" 1))))
 
+    (defun twice (names)
+      (cond ((null? names) #f) ((member (car names) (cdr names)) (car names)) (else (twice (cdr names)))))
+
+    (defun match-part (s)
+      (let* ((entrants (form-ref s "match" 'engines)) (names (map (lambda (e) (hash-map-ref e 'name)) entrants)))
+        (when (< (length entrants) 2) (error "a match needs at least two engines"))
+        (when (member "" names) (error "every engine needs a name"))
+        (when (twice names) (error (string-append "two engines are called " (twice names) ": give one another name")))
+        (list
+          (cons 'engines
+            (map
+              (lambda (e)
+                (make-spec (hash-map-ref e 'name) (hash-map-ref e 'path)
+                  (with-defaults
+                    (append (compute-options s) (parse-options (form-ref s "match" 'options)) (parse-options (hash-map-ref e 'options))))))
+              entrants))
+          (cons 'format (form-ref s "match" 'format))
+          (cons 'rounds (exact (ceiling (/ (form-number s "match" 'games "the games for each pairing" 2) 2)))))))
+
+    ;; --- the engines of a match ----------------------------------------
+
+    (defun set-entrants! (s entrants) (form-set! s "match" 'engines entrants))
+
+    (defun add-engines! (s paths)
+      (let ((entrants (form-ref s "match" 'engines)))
+        (set-entrants! s
+          (append entrants
+            (map2 (lambda (name path) (hash-map 'name name 'path path 'options ""))
+              (distinct-names (map file-name paths) (map (lambda (e) (hash-map-ref e 'name)) entrants))
+              paths)))))
+
+    ;; The position of the engine being edited, or #f.
+    (defun entrant (s)
+      (let ((i (ui:get s 'entrant))) (and i (< i (length (form-ref s "match" 'engines))) i)))
+    (defun entrant-ref (s key) (hash-map-ref (list-ref (form-ref s "match" 'engines) (entrant s)) key))
+    (defun entrant-set! (s key v)
+      (set-entrants! s
+        (map-indexed (lambda (i e) (if (equal? i (entrant s)) (hash-map-assoc e key v) e)) (form-ref s "match" 'engines))))
+
+    (defun all-but (i xs) (append (take i xs) (drop (+ i 1) xs)))
+    (defun remove-entrant! (s i)
+      (set-entrants! s (all-but i (form-ref s "match" 'engines)))
+      (ui:set! s 'entrant #f))
+    (defun make-first! (s i)
+      (let ((all (form-ref s "match" 'engines))) (set-entrants! s (cons (list-ref all i) (all-but i all))))
+      (ui:set! s 'entrant 0))
+
     ;; Options both engines share go in the shared field.
     (defun own-options (mine other)
       (filter (lambda (o) (not (any? (lambda (x) (equal? x o)) other))) mine))
@@ -87,6 +142,9 @@
       (filter (lambda (o) (any? (lambda (x) (equal? x o)) other)) mine))
 
     ;; A run's options without those the Compute page gives anyway.
+    ;; The options that all of `specs` have alike.
+    (defun shared-options (specs)
+      (foldl (lambda (acc e) (common-options acc (spec-options e))) (spec-options (car specs)) (cdr specs)))
     (defun beyond-compute (s options) (own-options options (compute-options s)))
 
     ;; Fill the form with what a run was played with.
@@ -98,8 +156,20 @@
         (set 'seed (number->string (of config 'seed)))
         (set 'at-once (min (of config 'at-once) (compute-ref s 'games)))
         (set 'adjudicate (not (equal? no-rules (of config 'rules))))
-        (if (string=? kind "sprt")
-          (let ((new (of config 'new)) (base (of config 'base)))
+        (cond
+          ((string=? kind "match")
+           (let* ((specs (of config 'engines))
+                  (common (shared-options specs)))
+             (ui:set! s 'entrant #f)
+             (set 'engines
+               (map
+                 (lambda (e) (hash-map 'name (spec-name e) 'path (spec-path e) 'options (options->text (own-options (spec-options e) common))))
+                 specs))
+             (set 'options (options->text (beyond-compute s common)))
+             (set 'format (of config 'format))
+             (set 'games (number->string (* 2 (of config 'rounds))))))
+          ((string=? kind "sprt")
+           (let ((new (of config 'new)) (base (of config 'base)))
             (set 'new (spec-path new))
             (set 'base (spec-path base))
             (set 'options (options->text (beyond-compute s (common-options (spec-options new) (spec-options base)))))
@@ -107,8 +177,8 @@
             (set 'base-options (options->text (own-options (spec-options base) (spec-options new))))
             (set 'elo0 (number->string (car (of config 'test))))
             (set 'elo1 (number->string (cadr (of config 'test))))
-            (set 'games (number->string (* 2 (of config 'pairs)))))
-          (begin
+            (set 'games (number->string (* 2 (of config 'pairs))))))
+          (else
             (set 'engine (spec-path (of config 'engine)))
             (set 'options (options->text (beyond-compute s (spec-options (of config 'engine)))))
             (set 'params (of config 'params))
@@ -120,8 +190,8 @@
     ;; db is the database's path; job is #f or a hash of pid, ref, kind,
     ;; stopping; runs are rows of store-runs; slots are the boards (below).
     (defun session-state (db)
-      (ui:state 'page "home" 'db db 'form-sprt new-sprt 'form-spsa new-spsa 'picker #f
-        'job #f 'runs '() 'view-sprt #f 'view-spsa #f 'slots '() 'board #f
+      (ui:state 'page "home" 'db db 'form-sprt new-sprt 'form-spsa new-spsa 'form-match new-match 'entrant #f 'picker #f
+        'job #f 'runs '() 'view-sprt #f 'view-spsa #f 'view-match #f 'slots '() 'board #f
         ;; problem and notice are passing messages, shown until the time in
         ;; message-ends; failure is why a run ended, shown until the next action.
         'problem #f 'notice #f 'message-ends 0 'failure #f
@@ -213,7 +283,7 @@
     (defun remove-machine! (s address) (compute-set! s 'machines (others s address)))
 
     (defun keep-within! (s)
-      (for-each (lambda (kind) (form-set! s kind 'at-once (min (form-ref s kind 'at-once) (compute-ref s 'games)))) '("sprt" "spsa")))
+      (for-each (lambda (kind) (form-set! s kind 'at-once (min (form-ref s kind 'at-once) (compute-ref s 'games)))) kinds))
 
     ;; Now, or when the run being played lets go of the database.
     (defun save-compute! (s)
@@ -226,7 +296,7 @@
     (defun runs-of (s kind)
       (reverse (filter (lambda (r) (string=? kind (of r 'kind))) (ui:get s 'runs))))
 
-    (defun view-key (kind) (if (string=? kind "sprt") 'view-sprt 'view-spsa))
+    (defun view-key (kind) (case (string->symbol kind) ((sprt) 'view-sprt) ((spsa) 'view-spsa) (else 'view-match)))
     ;; The run on a page, or #f: a hash of id, config, status, summary,
     ;; history (newest first), charted (the history as the chart has it), engines,
     ;; pairs (recent ones, newest first),
@@ -268,7 +338,7 @@
                 (when (and view (= id (view-ref view 'id)))
                   (ui:set! s (view-key kind) #f)
                   (when (equal? kind (ui:get s 'slots-kind #f)) (ui:set! s 'slots '()) (ui:set! s 'board #f)))))
-            '("sprt" "spsa"))
+            kinds)
           (refresh-runs! s)
           (tell! s 'notice (string-append "Deleted run " (number->string id))))))
 
@@ -284,18 +354,17 @@
           (refresh-runs! s)
           (for-each
             (lambda (kind) (let ((runs (runs-of s kind))) (when (pair? runs) (load! s (of (car runs) 'id)))))
-            '("sprt" "spsa")))))
+            kinds))))
 
     (defun export-games! (s kind)
       (guarded! s
         (lambda ()
           (let* ((view (view-of s kind))
                  (number (number->string (view-ref view 'id)))
-                 (names (side-names (view-ref view 'config)))
                  (path (fs:path-join (folder-of (ui:get s 'db)) (string-append "run-" number ".pgn")))
                  (n (with-store s
                       (lambda (conn)
-                        (export-run! conn (view-ref view 'id) (string-append "Maui run " number) (car names) (cadr names) path)))))
+                        (export-run! conn (view-ref view 'id) (string-append "Maui run " number) (lambda (pair) (side-names (view-ref view 'config) pair)) path)))))
             (tell! s 'notice (string-append "Wrote " (number->string n) " games to " path))))))
 
     ;; --- playing -------------------------------------------------------

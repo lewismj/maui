@@ -1,7 +1,7 @@
 ;;; ui/setup.eta -- The left column: what to play, and the run being played.
 
 (module ui.setup
-  (import std.core std.collections std.ui common.core.text actor.engine maui.ui ui.session ui.picker)
+  (import std.core std.collections std.ui common.core.text actor.engine actor.run maui.ui ui.session ui.picker)
   (export setup-view)
   (begin
 
@@ -66,6 +66,56 @@
             (ui:column (field s "spsa" 'pairs-per "Pairs in each"))))
         (conditions s "spsa")))
 
+    ;; The engines of a match. Clicking one shows its name and options.
+    (defun entrants (s)
+      (let ((all (form-ref s "match" 'engines)))
+        (list
+          (if (null? all)
+            (ui:text "No engines yet. Add at least two." 'muted #t)
+            (maui:list '(("" "right") ("Engine" "wide"))
+              (map-indexed (lambda (i e) (list (number->string (+ i 1)) (hash-map-ref e 'name))) all)
+              'selected (entrant s)
+              'max-height 260
+              'flex 0
+              'delete-label "Take this engine out"
+              'on-delete (lambda (i) (remove-entrant! s i))
+              'on-select (lambda (i) (ui:set! s 'entrant (if (equal? i (entrant s)) #f i)))))
+          (if (entrant s) (entrant-fields s) #f)
+          (ui:button "Add engines..."
+            'on-click (lambda (ev)
+                        (open-many-picker! s "Engines for the match" 'engine
+                          (if (null? all) "" (hash-map-ref (list-ref all (- (length all) 1)) 'path))
+                          (lambda (paths) (add-engines! s paths))))))))
+
+    (defun entrant-fields (s)
+      (list
+        (ui:input "Name" 'value (entrant-ref s 'name) 'on-change (lambda (v) (entrant-set! s 'name v)))
+        (ui:input "UCI options for this engine only" 'value (entrant-ref s 'options) 'placeholder "Name=value, ..."
+          'on-change (lambda (v) (entrant-set! s 'options v)))
+        (if (> (entrant s) 0) (ui:button "Make it number 1" 'on-click (lambda (ev) (make-first! s (entrant s)))) #f)))
+
+    ;; How many games the form asks for, in words.
+    (defun match-size (s)
+      (let* ((n (length (form-ref s "match" 'engines))) (games (string->number (form-ref s "match" 'games)))
+             (pairings (if (string=? "gauntlet" (form-ref s "match" 'format)) (- n 1) (/ (* n (- n 1)) 2))))
+        (if (and games (integer? games) (> games 0) (> n 1))
+          (ui:text
+            (string-append (number->string (exact pairings)) (if (= pairings 1) " pairing, " " pairings, ")
+              (number->string (exact (* pairings 2 (ceiling (/ games 2))))) " games in all")
+            'muted #t)
+          #f)))
+
+    (defun match-form (s)
+      (append
+        (entrants s)
+        (list
+          (ui:select "Format" '(("gauntlet" . "Gauntlet: number 1 plays each of the others") ("round-robin" . "Round robin: everyone plays everyone"))
+            'value (form-ref s "match" 'format)
+            'on-change (lambda (v) (form-set! s "match" 'format v)))
+          (field s "match" 'games "Games for each pairing")
+          (match-size s))
+        (conditions s "match")))
+
     (defun messages (s)
       (list
         (if (ui:get s 'failure) (ui:text (ui:get s 'failure) 'tone "critical") #f)
@@ -79,17 +129,27 @@
 
     ;; How the run on the page is played.
     (defun conditions-panel (view)
-      (let* ((config (view-ref view 'config)) (first (or (of config 'new) (of config 'engine))) (base (of config 'base)))
+      (let* ((config (view-ref view 'config)) (engines (or (of config 'engines) (list (or (of config 'new) (of config 'engine))))) (first (car engines)) (base (of config 'base)))
         (ui:panel 'title "Conditions"
           (ui:kv
             (append
               (list (cons "Time control" (of config 'tc))
                 (cons "Games at once, here" (number->string (of config 'at-once)))
                 (cons "Opening book" (if (of config 'book) (file-name (of config 'book)) "None")))
-              (if base
-                (list (cons "New engine's options" (options->text (spec-options first)))
-                  (cons "Base engine's options" (options->text (spec-options base))))
-                (list (cons "Options" (options->text (spec-options first))))))))))
+              (if (of config 'engines)
+                (list (cons "Format" (if (string=? "gauntlet" (of config 'format)) "Gauntlet" "Round robin"))
+                  (cons "Games for each pairing" (number->string (* 2 (of config 'rounds)))))
+                '())
+              (cond
+                (base
+                  (list (cons "New engine's options" (options->text (spec-options first)))
+                    (cons "Base engine's options" (options->text (spec-options base)))))
+                ;; What every engine has, then what only some have.
+                (else
+                  (let ((shared (shared-options engines)))
+                    (cons (cons "Options" (options->text shared))
+                      (filter (lambda (row) (not (string=? "" (cdr row))))
+                        (map (lambda (e) (cons (spec-name e) (options->text (own-options (spec-options e) shared)))) engines)))))))))))
 
     ;; In place of the form while a run plays.
     (defun playing-panel (s kind)
@@ -104,8 +164,8 @@
           ((playing? s kind) (list (playing-panel s kind) (if (view-of s kind) (conditions-panel (view-of s kind)) #f)))
           (else
             (ui:panel 'title "New run"
-              (if (string=? kind "sprt") (sprt-form s) (spsa-form s))
+              (case (string->symbol kind) ((sprt) (sprt-form s)) ((spsa) (spsa-form s)) (else (match-form s)))
               (if (job-kind s)
-                (ui:text (string-append "One run plays at a time: an " (if (string=? kind "sprt") "SPSA" "SPRT") " run is playing.") 'tone "warning")
+                (ui:text (string-append "One run plays at a time, and one is playing: " (kind-title (job-kind s)) ".") 'tone "warning")
                 (ui:button "Start" 'variant "primary" 'on-click (lambda (ev) (start-run! s kind)))))))
         (messages s)))))

@@ -15,7 +15,7 @@
       (let ((set (lambda (key) (lambda (v) (compute-set! s key v)))))
         (ui:panel 'title "Settings"
           (maui:dial "Most games at once, here" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'games)
-            'hint "The top of the dial on the SPRT and SPSA pages"
+            'hint "The top of the dial on each run's page"
             'on-change (set 'games))
           (maui:dial "Threads for each engine" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'threads)
             'hint "The UCI option Threads"
@@ -60,6 +60,7 @@
             (maui:list '(("Address" "left") ("Games at once" "right") ("State" "wide"))
               (map (lambda (m) (list (car m) (number->string (cdr m)) (machine-text s (car m)))) machines)
               'title "Other machines"
+              'delete-label "Forget this machine"
               'on-delete (lambda (i) (remove-machine! s (car (list-ref machines i))))
               'max-height 300
               'flex 0))
@@ -101,7 +102,7 @@
             (let* ((config (view-ref view 'config)) (most (+ (of config 'at-once) (games-away s))) (busy (length (filter playing-now? (ui:get s 'slots))))
                    (pairs (exact (/ (of (view-ref view 'summary) 'games) 2))) (total (run-total config)))
               (list
-                (ui:text (string-append (if (string=? kind "sprt") "SPRT" "SPSA") ", run " (number->string (view-ref view 'id))))
+                (ui:text (string-append (kind-title kind) ", run " (number->string (view-ref view 'id))))
                 (ui:progress "Games playing" 'value (min 1.0 (/ busy (* 1.0 most)))
                   'detail (string-append (number->string busy) " of " (number->string most)))
                 (ui:progress "Pairs finished" 'value (/ (* 1.0 pairs) total)

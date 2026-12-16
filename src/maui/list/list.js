@@ -3,7 +3,8 @@
 //
 // Props: title; columns, a list of [label, "left" | "right" | "wide" | "icon"];
 // rows, a list of lists of text (an icon's is "folder" or "file"); selected, a
-// row's index; max-height; on-select and on-delete, called with { index }.
+// row's index or an array of them; delete-label, what a trash can does;
+// max-height; on-select and on-delete, called with { index }.
 const svg = (path) => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"
   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
 const ICONS = {
@@ -97,12 +98,12 @@ export default function mount(el, props, emit) {
         row.classList.add('pick');
         row.tabIndex = 0;
       }
-      if (index === props.selected) row.classList.add('on');
+      if (index === props.selected || props.selected?.includes?.(index)) row.classList.add('on');
       cells.forEach((c, i) => add(row, 'td', c, i));
       if (props['on-delete']) {
         const button = document.createElement('button');
         button.className = 'ml-trash';
-        button.title = 'Delete this run and its games';
+        button.title = props['delete-label'] ?? 'Delete';
         button.setAttribute('aria-label', button.title);
         calm(button);
         button.addEventListener('click', () => trash(button, index));

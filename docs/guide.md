@@ -1,8 +1,9 @@
 # A guide to Maui
 
-Maui answers two questions about a chess engine: **is this version better than
-the last one?** (SPRT) and **which values should its parameters have?** (SPSA).
-Both play many short games, and you can watch them.
+Maui answers three questions about chess engines: **is this version better than
+the last one?** (SPRT), **which values should its parameters have?** (SPSA) and
+**which of these engines is the strongest?** (Match). All three play many short
+games, and you can watch them.
 
 To install and build Maui, see the [README](../README.md). Then start it:
 
@@ -23,6 +24,7 @@ The screenshots use builds of [tiki](https://github.com/lewismj/tiki).
 - [Reading the result](#reading-the-result)
 - [Saved runs](#saved-runs)
 - [SPSA: tuning parameters](#spsa-tuning-parameters)
+- [Match: gauntlets and round robins](#match-gauntlets-and-round-robins)
 - [Compute: how much of the machine to use](#compute-how-much-of-the-machine-to-use)
 - [Playing on other machines](#playing-on-other-machines)
 - [When something goes wrong](#when-something-goes-wrong)
@@ -164,6 +166,37 @@ not. At the end,
 Treat them as a suggestion. A run as short as this one is mostly noise: use more
 iterations, then **confirm the result with an SPRT**. Choose the same engine as
 *New* and *Base*, and put the tuned values in *Options for the new engine only*.
+
+## Match: gauntlets and round robins
+
+A match plays a fixed number of games between two or more engines. Use it to
+compare several builds at once, or to see where an engine stands among others.
+To decide whether one change is an improvement, use an SPRT: it needs fewer
+games.
+
+Open **Match** and press **Add engines...**. Click every engine you want, in as
+many folders as you like, then press **Add**. Add the same file twice to
+compare two settings of it.
+
+![Choosing several engines](img/match-picker.png)
+
+| Setting | Meaning |
+|---|---|
+| **Engines** | Click one to change its name or give it UCI options of its own. The trash can takes it out |
+| **Format** | *Gauntlet*: engine number 1 plays each of the others. *Round robin*: everyone plays everyone. **Make it number 1** moves the chosen engine to the top |
+| **Games for each pairing** | Rounded up to an even number, because each opening is played twice, with colours swapped. The total is shown below |
+
+The other settings are the same as in an SPRT. All pairings play the same
+openings and take turns, so a match that is stopped early is still fair.
+
+![A finished round robin](img/match.png)
+
+- **Standings** rank the engines by the share of their points they won. Elo is
+  against all the opponents each engine met, taken together, with its 95%
+  margin. When the margins are wider than the gaps, as in the picture, the order
+  may be chance: play more games.
+- **Score** shows how those shares moved, from the second round on.
+- **Head to head** has the result of each pairing, for the engine named first.
 
 ## Compute: how much of the machine to use
 

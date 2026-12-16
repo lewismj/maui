@@ -1,4 +1,5 @@
-;;; maui.eta -- Maui: test and tune UCI chess engines with SPRT and SPSA.
+;;; maui.eta -- Maui: test and tune UCI chess engines with SPRT, SPSA and
+;;; matches.
 ;;;
 ;;;   eta run                      opens the app (ETA_UI=window: its own window)
 ;;;
@@ -6,6 +7,7 @@
 ;;;
 ;;;   eta run -- sprt --new A.exe --base B.exe --book openings.epd
 ;;;   eta run -- spsa --engine A.exe --params params.txt --iterations 200
+;;;   eta run -- match --engine A.exe --opponent B.exe --opponent C.exe
 ;;;   eta run -- resume [run]      carry on with a run that was stopped
 ;;;   eta run -- runs              every saved run
 ;;;   eta run -- export [run]      a run's games as PGN
@@ -14,7 +16,7 @@
 
 (module maui
   (import std.core std.collections std.args std.fs std.io std.regex std.time common.core.text
-    domain.sprt domain.spsa domain.clock domain.adjudicate actor.engine actor.game actor.jobs
+    domain.sprt domain.spsa domain.match domain.clock domain.adjudicate actor.engine actor.game actor.jobs
     actor.machines actor.run actor.worker data.store data.pgn ui.shell)
   (begin
 
@@ -26,7 +28,10 @@
         (elo0 (--elo0) float 0.0 ((help . "sprt: lower bound, normalised Elo")))
         (elo1 (--elo1) float 5.0 ((help . "sprt: upper bound, normalised Elo")))
         (games (--max-games) int 2000 ((help . "sprt: stop here if still undecided")))
-        (engine (--engine) string #f ((help . "spsa: the engine to tune")))
+        (engine (--engine) string #f ((help . "spsa: the engine to tune; match: the first engine")))
+        (opponent (--opponent) list () ((help . "match: another engine; once for each")))
+        (format (--format) string "gauntlet" ((help . "match: gauntlet, or round-robin for all against all")))
+        (pairing-games (--games) int 100 ((help . "match: games for each pairing")))
         (params (--params) string #f ((help . "spsa: file of OpenBench SPSA inputs")))
         (iterations (--iterations) int 200 ((help . "spsa: how many steps")))
         (pairs-per (--pairs-per) int 1 ((help . "spsa: game pairs in a step")))
@@ -68,12 +73,24 @@
     (defun known (x places) (if (number? x) (fixed x places) "n/a"))
 
     (defun report-engines (conn id)
-      (let loop ((rows (store-engine-stats conn id)) (names '("new " "base")))
-        (unless (or (null? rows) (null? names))
-          (let ((at (lambda (k) (assoc-ref k (car rows)))))
-            (say "  " (car names) "  depth " (known (at 'depth) 1) "  " (known (at 'ms) 0) " ms a move  "
-              (if (number? (at 'nps)) (fixed (/ (at 'nps) 1000.0) 0) "n/a") " thousand nodes a second"))
-          (loop (cdr rows) (cdr names)))))
+      (let* ((config (of (store-run conn id) 'config)) (names (engine-labels config)))
+        (for-each
+          (lambda (row)
+            (let ((at (lambda (k) (assoc-ref k row))))
+              (say "  " (list-ref names (at 'engine)) "  depth " (known (at 'depth) 1) "  " (known (at 'ms) 0) " ms a move  "
+                (if (number? (at 'nps)) (fixed (/ (at 'nps) 1000.0) 0) "n/a") " thousand nodes a second")))
+          (engine-stats conn id config))))
+
+    (defun report-match (conn id config tallies)
+      (let* ((names (engine-labels config)) (ps (config-pairings config)) (table (standings (length names) ps tallies))
+             (elo (lambda (e) (if e (plus-minus e) "n/a"))))
+        (say "Standings")
+        (for-each (lambda (r) (say "  " (list-ref names (car r)) "  W/D/L " (cadr r) "  points " (fixed (caddr r) 1) "  Elo " (elo (list-ref r 4)))) table)
+        (unless (null? (cdr ps))
+          (map2
+            (lambda (p t) (say "  " (list-ref names (car p)) " v " (list-ref names (cdr p)) "  W/D/L " (tally-wdl t) "  Elo " (elo (estimate t))))
+            ps tallies))
+        (report-engines conn id)))
 
     ;; `earlier` is how many games were played before this session.
     (defun report-sprt (conn id tally test earlier)
@@ -104,9 +121,10 @@
 
     ;; What is about to be played, so a slow first pair is not a silent one.
     (defun announce (id config played)
-      (if (of config 'test)
-        (say "Run " id ", SPRT: " (spec-path (of config 'new)) "\n  against " (spec-path (of config 'base)))
-        (say "Run " id ", SPSA: " (spec-path (of config 'engine))))
+      (cond
+        ((of config 'test) (say "Run " id ", SPRT: " (spec-path (of config 'new)) "\n  against " (spec-path (of config 'base))))
+        ((of config 'engines) (say "Run " id ", " (of config 'format) ": " (config-title config)))
+        (else (say "Run " id ", SPSA: " (spec-path (of config 'engine)))))
       (say "  at most " (* 2 (run-total config)) " games, " (of config 'tc) ", " (of config 'at-once)
         " at once, openings from " (or (of config 'book) "the start position only"))
       (when (> played 0) (say "  carrying on after " (* 2 played) " games"))
@@ -172,6 +190,16 @@
             (cons 'iterations (args:get opts 'iterations))
             (cons 'pairs-per (args:get opts 'pairs-per))))))
 
+    (defun match-config (opts)
+      (let* ((format (args:get opts 'format)) (games (args:get opts 'pairing-games)) (options (with-defaults (map name=value (args:get opts 'option))))
+             (paths (map full-path (cons (needed opts 'engine "--engine") (args:get opts 'opponent)))))
+        (when (null? (cdr paths)) (error "missing --opponent; see --help"))
+        (unless (member format '("gauntlet" "round-robin")) (error (string-append "--format must be gauntlet or round-robin, not " format)))
+        (unless (> games 0) (error "--games must be at least 1"))
+        (append (common-config "match" opts)
+          (list (cons 'engines (map2 (lambda (name path) (make-spec name path options)) (distinct-names (map file-name paths) '()) paths))
+            (cons 'format format) (cons 'rounds (exact (ceiling (/ games 2))))))))
+
     ;; --- commands ------------------------------------------------------
 
     ;; Other machines to play on, as play-run! takes them.
@@ -194,7 +222,8 @@
 
     (defun play (conn id config opts)
       (announce id config (length (store-results conn id)))
-      (if (of config 'test) (play-sprt conn id (of config 'test) (away opts)) (play-spsa conn id config (away opts))))
+      (if (of config 'test) (play-sprt conn id (of config 'test) (away opts))
+        (if (of config 'engines) (play-match conn id config (away opts)) (play-spsa conn id config (away opts)))))
 
     (defun play-sprt (conn id test away)
       (let* ((earlier (* 2 (length (store-results conn id))))
@@ -207,6 +236,16 @@
         (say "---")
         (report (cadr r))
         (say (case (car r) ((h1) "H1 accepted: the new engine is better") ((h0) "H0 accepted: no gain") (else "Undecided")))))
+
+    (defun play-match (conn id config away)
+      (let ((r (play-run! conn id #f away
+                 (lambda (tally games tallies)
+                   (let ((n (foldl (lambda (n t) (+ n (tally-pairs t))) 0 tallies)))
+                     (say "Pair " n " of " (run-total config))
+                     (when (= 0 (modulo n 10)) (report-match conn id config tallies))))
+                 never)))
+        (say "---")
+        (report-match conn id config (caddr r))))
 
     (defun play-spsa (conn id config away)
       (let* ((params (parse-params (of config 'params)))
@@ -239,12 +278,11 @@
 
     (defun export-games (conn run opts)
       (let* ((number (number->string (of run 'id)))
-             (names (side-names (of run 'config)))
              (path (or (args:get opts 'pgn) (string-append "run-" number ".pgn"))))
-        (say "Wrote " (export-run! conn (of run 'id) (string-append "Maui run " number) (car names) (cadr names) path)
+        (say "Wrote " (export-run! conn (of run 'id) (string-append "Maui run " number) (lambda (pair) (side-names (of run 'config) pair)) path)
           " games to " path)))
 
-    (define jobs-known '("sprt" "spsa" "resume" "runs" "export" "worker"))
+    (define jobs-known '("sprt" "spsa" "match" "resume" "runs" "export" "worker"))
 
     (defun run-job (conn job jobs opts config)
       (cond (config (play conn (create-run! conn config (config-title config)) config opts))
@@ -263,7 +301,7 @@
            (error (string-append "unknown command " job ": use " (join-with jobs-known ", "))))
           ((string=? job "worker") (work opts))
           (else
-            (let* ((config (cond ((string=? job "sprt") (sprt-config opts)) ((string=? job "spsa") (spsa-config opts)) (else #f)))
+            (let* ((config (cond ((string=? job "sprt") (sprt-config opts)) ((string=? job "spsa") (spsa-config opts)) ((string=? job "match") (match-config opts)) (else #f)))
                    (conn (store-open (full-path (args:get opts 'db))))
                    (r (catch (begin (run-job conn job jobs opts config) 'ok))))
               (store-close! conn)

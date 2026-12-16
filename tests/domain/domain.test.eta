@@ -3,7 +3,7 @@
 
 (module maui.domain.tests
   (import std.test std.core std.collections std.io common.core.rng
-    domain.sprt domain.spsa domain.clock domain.uci domain.adjudicate)
+    domain.match domain.sprt domain.spsa domain.clock domain.uci domain.adjudicate)
   (begin
 
     ;; Each line: five pair counts, elo0, elo1, then the LLR, nElo, its
@@ -116,5 +116,23 @@
           (assert-false (verdict default-rules (after 5 '(cp -700) 3) '(cp -700) 20))
           (assert-false (verdict no-rules (after 50 '(cp 0) 20) '(cp 0) 90)))))
 
-    (define suite (make-group "domain" (list test-sprt test-spsa test-clock test-uci test-adjudicate)))
+    (define test-match
+      (make-test "a match pairs its engines fairly and ranks them"
+        (lambda ()
+          (assert-equal '((0 . 1) (0 . 2) (0 . 3)) (pairings "gauntlet" 4))
+          (assert-equal '((0 . 1) (0 . 2) (1 . 2)) (pairings "round-robin" 3))
+          (let ((ps (pairings "round-robin" 3)))
+            (assert-equal '((0 . 1) (0 . 2) (1 . 2) (0 . 1)) (map (lambda (i) (pairing-of ps i)) '(0 1 2 3)))
+            (assert-equal '(0 0 0 1 2) (map (lambda (i) (round-of ps i)) '(0 1 2 3 8)))
+            ;; 1 beats 0 in 3 games of 4 and 2 in all; 0 and 2 draw.
+            (let* ((tallies '(((0 2 0 0 0) (0 2 2)) ((0 0 2 0 0) (0 4 0)) ((0 0 0 0 2) (4 0 0)))) (table (standings 3 ps tallies)))
+              (assert-equal '(1 0 2) (map car table))
+              (assert-equal '((6 2 0) (0 6 2) (0 4 4)) (map cadr table))
+              (assert-equal '(7.0 3.0 2.0) (map caddr table))
+              (assert-equal '(0.375 0.875 0.25) (engine-shares 3 ps tallies))
+              (assert-false (estimate (caddr tallies)))
+              (assert-true (< (car (estimate (car tallies))) 0))
+              (assert-equal '(0.5 0.5 0.5) (engine-shares 3 ps '(((0 0 0 0 0) (0 0 0)) ((0 0 0 0 0) (0 0 0)) ((0 0 0 0 0) (0 0 0))))))))))
+
+    (define suite (make-group "domain" (list test-match test-sprt test-spsa test-clock test-uci test-adjudicate)))
     (print-tap (run suite))))

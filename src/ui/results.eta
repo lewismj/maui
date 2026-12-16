@@ -2,7 +2,7 @@
 ;;; runs saved earlier.
 
 (module ui.results
-  (import std.core std.collections std.ui std.chart common.core.text domain.spsa actor.run maui.ui ui.session)
+  (import std.core std.collections std.ui std.chart common.core.text domain.match domain.spsa actor.engine actor.jobs actor.run maui.ui ui.session)
   (export results-view runs-table status-text)
   (begin
 
@@ -39,19 +39,20 @@
               #f)
             (ui:button "Save games as PGN" 'on-click (lambda (ev) (export-games! s kind)))))))
 
-    ;; Games in this run that an engine lost by misbehaving.
-    (defun faults (kind summary)
-      (let ((names (if (string=? kind "sprt") '("New" "Base") '("Plus" "Minus"))))
-        (if (null? (of summary 'faults))
-          #f
-          (maui:list '(("Engine" "left") ("Lost by" "wide") ("Games" "right"))
-            (map
-              (lambda (f)
-                (list (if (car (car f)) (car names) (cadr names)) (symbol->string (cdr (car f))) (number->string (cdr f))))
-              (of summary 'faults))
-            'title "Engine faults in this run"
-            'max-height 150
-            'flex 0))))
+    ;; Games in this run that engines lost by misbehaving, as
+    ;; ((name reason games) ...).
+    (defun faults (rows)
+      (if (null? rows)
+        #f
+        (maui:list '(("Engine" "left") ("Lost by" "wide") ("Games" "right"))
+          (map (lambda (r) (list (car r) (symbol->string (cadr r)) (number->string (caddr r)))) rows)
+          'title "Engine faults in this run"
+          'max-height 150
+          'flex 0)))
+
+    ;; Those of one tally, whose sides have these names.
+    (defun fault-rows (names found)
+      (map (lambda (f) (list (if (car (car f)) (car names) (cadr names)) (cdr (car f)) (cdr f))) found))
 
     (defun wdl-text (summary) (join-with (map number->string (of summary 'wdl)) " / "))
 
@@ -82,13 +83,13 @@
         (if (null? rows)
           #f
           (maui:list '(("Engine" "wide") ("Depth" "right") ("ms a move" "right") ("Knodes/s" "right"))
-            (map2
-              (lambda (name r)
-                (list name (known (of r 'depth) 1) (known (of r 'ms) 0)
+            (map
+              (lambda (r)
+                (list (list-ref (engine-labels (view-ref view 'config)) (of r 'engine)) (known (of r 'depth) 1) (known (of r 'ms) 0)
                   (if (number? (of r 'nps)) (fixed (/ (of r 'nps) 1000.0) 0) "n/a")))
-              (take (length rows) '("New" "Base"))
               rows)
             'title "Engines"
+            'max-height 320
             'flex 0))))
 
     (defun sprt-results (s view)
@@ -115,7 +116,7 @@
                       (number->string (- level (of u 'traded))) " two draws"))
                   (cons "Pairs won for each lost" (known (of u 'ratio) 2)))
                 (speed s "sprt" view))))
-          (faults "sprt" u)
+          (faults (fault-rows '("New" "Base") (of u 'faults)))
           (engines-table view))))
 
     ;; --- SPSA ----------------------------------------------------------
@@ -186,11 +187,73 @@
             'flex 0)
           (ui:panel 'title "Games"
             (ui:kv (append (list (cons "Games" (number->string (of u 'games))) (cons "Plus side won / drawn / lost" (wdl-text u))) (speed s "spsa" view))))
-          (faults "spsa" u)
+          (faults (fault-rows '("Plus" "Minus") (of u 'faults)))
           (if (playing? s "spsa")
             #f
             (ui:panel 'title "Values to copy"
               (ui:input "In the same format" 'multiline #t 'rows (max 2 (min 12 (length params))) 'value (params->text params now)))))))
+
+    ;; --- match ---------------------------------------------------------
+
+    ;; Without the first round, in which not all have met and one game swings
+    ;; a score wildly; unless there is little else.
+    (defun after-first-round (history pairings)
+      (let ((later (filter (lambda (h) (> (car h) pairings)) history))) (if (> (length later) 1) later history)))
+
+    (defun tens (f x) (* 10 (exact (f (/ x 10.0)))))
+
+    ;; Each engine's share of its points, for those that lead if they are many.
+    (defun shares-chart (view names best)
+      (let* ((newest-first (cdr (view-ref view 'charted)))
+             (history (after-first-round (reverse newest-first) (length (config-pairings (view-ref view 'config)))))
+             (end (max 10 (if (null? newest-first) 0 (car (car newest-first)))))
+             (shares (apply append (map cdr history))))
+        (chart:plot
+          'title "Score"
+          'subtitle (if (> (length names) most-lines) (string-append "Per cent of the points; the best " (number->string most-lines)) "Per cent of the points won")
+          'height 300
+          'x (chart:axis "Pairs" 'format "int" 'min 0 'max end)
+          'y (chart:axis "%" 'format "num" 'min (tens floor (foldl min 40 shares)) 'max (tens ceiling (foldl max 60 shares)))
+          (map-indexed
+            (lambda (line i)
+              (chart:line (map car history) (map (lambda (h) (list-ref (cdr h) i)) history)
+                'label (list-ref names i) 'slot (if (> (length names) most-lines) line i) 'key (list-ref names i)))
+            (if (> (length names) most-lines) (take most-lines best) (iota (length names)))))))
+
+    (defun elo-text (e) (if e (string-append (if (> (car e) 0) "+" "") (fixed (car e) 0) " +/- " (fixed (cdr e) 0)) "n/a"))
+    (defun share-text (wdl)
+      (let ((n (foldl + 0 wdl))) (if (= n 0) "" (string-append (fixed (/ (* 100.0 (+ (car wdl) (/ (cadr wdl) 2.0))) n) 1) "%"))))
+    (defun wdl-row (wdl) (join-with (map number->string wdl) " / "))
+
+    (defun match-results (s view)
+      (let* ((config (view-ref view 'config)) (u (view-ref view 'summary)) (names (engine-labels config))
+             (ps (config-pairings config)) (tallies (of u 'tallies)) (table (standings (length names) ps tallies)))
+        (list
+          (maui:list '(("" "right") ("Engine" "wide") ("Elo" "right") ("Won / drawn / lost" "right") ("Score" "right"))
+            (map-indexed
+              (lambda (i r) (list (number->string (+ i 1)) (list-ref names (car r)) (elo-text (list-ref r 4)) (wdl-row (cadr r)) (share-text (cadr r))))
+              table)
+            'title "Standings"
+            'max-height 360
+            'flex 0)
+          (shares-chart view names (map car table))
+          ;; With two engines the standings say it all.
+          (if (null? (cdr ps))
+            #f
+            (maui:list '(("Pairing" "wide") ("Elo" "right") ("Won / drawn / lost" "right") ("Score" "right"))
+              (map2
+                (lambda (p t)
+                  (list (string-append (list-ref names (car p)) " v " (list-ref names (cdr p))) (elo-text (estimate t)) (wdl-row (tally-wdl t)) (share-text (tally-wdl t))))
+                ps tallies)
+              'title "Head to head"
+              'max-height 360
+              'flex 0))
+          (ui:panel 'title "Games"
+            (ui:kv (append (list (cons "Games" (number->string (of u 'games)))) (speed s "match" view))))
+          (faults
+            (apply append
+              (map2 (lambda (p t) (fault-rows (list (list-ref names (car p)) (list-ref names (cdr p))) (tally-faults t))) ps tallies)))
+          (engines-table view))))
 
     ;; --- saved runs ----------------------------------------------------
 
@@ -208,6 +271,7 @@
             'selected (and view (index-of (view-ref view 'id) (map (lambda (r) (of r 'id)) runs) 0))
             'flex 0
             'max-height 400
+            'delete-label "Delete this run and its games"
             'on-delete (lambda (i) (delete-run! s (of (list-ref runs i) 'id)))
             'on-select (lambda (i) (open-run! s (of (list-ref runs i) 'id)))))))
 
@@ -217,5 +281,5 @@
       (let ((view (view-of s kind)))
         (ui:column 'width 500
           (if view
-            (list (run-panel s kind view) (if (string=? kind "sprt") (sprt-results s view) (spsa-results s view)))
+            (list (run-panel s kind view) (case (string->symbol kind) ((sprt) (sprt-results s view)) ((spsa) (spsa-results s view)) (else (match-results s view))))
             (ui:panel 'title "Results" (ui:text "Nothing has been played yet." 'muted #t))))))))

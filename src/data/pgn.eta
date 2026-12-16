@@ -39,17 +39,17 @@
               (loop (cdr left) #f))))
         (put port result "\n\n")))
 
-    ;; Write every game of a run to `path`; returns how many. `first` and
-    ;; `second` are the engines' names.
-    (defun export-run! (conn run event first second path)
+    ;; Write every game of a run to `path`; returns how many. `(names
+    ;; pair)` lists the two engines' names, the first having white in game 1.
+    (defun export-run! (conn run event names path)
       (let ((port (open-output-file path)) (games (store-games conn run)))
         (for-each
           (lambda (g)
-            (let* ((pair (car g)) (n (cadr g)) (first-white? (= n 1)))
+            (let* ((pair (car g)) (n (cadr g)) (first-white? (= n 1)) (sides (names pair)))
               (write-game port event
                 (string-append (number->string (+ pair 1)) "." (number->string n))
-                (if first-white? first second)
-                (if first-white? second first)
+                (if first-white? (car sides) (cadr sides))
+                (if first-white? (cadr sides) (car sides))
                 (caddr g)
                 (store-moves conn run pair n))))
           games)

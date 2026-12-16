@@ -1,13 +1,14 @@
-;;; actor/jobs.eta -- The two jobs Maui runs: SPRT and SPSA. Each decides
+;;; actor/jobs.eta -- The jobs Maui runs: SPRT, SPSA and matches. Each decides
 ;;; which pairs to play and what their results mean; match.eta plays them.
 
 (module actor.jobs
   (import std.core std.collections common.core.rng chess.rules
-    domain.sprt domain.spsa domain.adjudicate actor.engine actor.game actor.match)
+    domain.sprt domain.spsa domain.match domain.adjudicate actor.engine actor.game actor.match)
   (export make-conditions
     run-sprt!
     tally-counts tally-wdl tally-faults tally-traded tally-pairs saved-tally saved-score
-    run-spsa!)
+    run-spsa!
+    saved-tallies run-match!)
   (begin
 
     ;; How games are played, for either job. `book` is a path or #f (the
@@ -113,6 +114,42 @@
         (cons
           (case end ((stopped) 'stopped) ((done) 'undecided) (else (vector-ref verdict 0)))
           (vector-ref tally 0))))
+
+    ;; --- match ---------------------------------------------------------
+
+    ;; Add pair `id` to the tally of its pairing.
+    (defun add-to-pairing (tallies id games)
+      (let ((at (modulo id (length tallies)))) (map-indexed (lambda (i t) (if (= i at) (add-games t games) t)) tallies)))
+
+    ;; A tally for each of `n` pairings. Calls (each tallies) after each pair.
+    (defun saved-tallies (n saved each)
+      (foldl
+        (lambda (tallies s) (let ((now (add-to-pairing tallies (car s) (cdr s)))) (each now) now))
+        (map (lambda (i) empty-tally) (iota n))
+        saved))
+
+    ;; Play `rounds` pairs for each pairing of `engines` (domain/match.eta).
+    ;; Calls (on-update id tallies games) after each pair. Returns ('done or
+    ;; 'stopped, tallies).
+    (defun run-match! (engines pairings rounds conditions saved on-update stop?)
+      (let* ((opening (opening-source conditions))
+             (played (saved-ids saved))
+             (total (* rounds (length pairings)))
+             (tallies (vector (saved-tallies (length pairings) saved (lambda (t) #f))))
+             (end
+               (run-pairs! (cond-places conditions)
+                 (lambda (id)
+                   (cond ((>= id total) #f)
+                     ((hash-map-ref played id #f) 'skip)
+                     (else
+                       (let ((p (pairing-of pairings id)))
+                         (pair-for conditions (list-ref engines (car p)) (list-ref engines (cdr p)) (opening (round-of pairings id)))))))
+                 (lambda (id games)
+                   (vector-set! tallies 0 (add-to-pairing (vector-ref tallies 0) id games))
+                   (on-update id (vector-ref tallies 0) games)
+                   #f)
+                 stop?)))
+        (list end (vector-ref tallies 0))))
 
     ;; --- SPSA ----------------------------------------------------------
 
