@@ -545,7 +545,7 @@
     ;; --- boards --------------------------------------------------------
 
     ;; A slot is a board on screen: a hash of pair, game, data (an alist from
-    ;; live.eta), charted (the evals as the chart has them) and result, #f or
+    ;; live.eta) and result, #f or
     ;; (winner reason). A pair keeps its slot, and
     ;; a new pair takes the slot of one that has ended, so boards stay put.
     (defun slot-ended? (slot) (and (hash-map-ref slot 'result) (= 2 (hash-map-ref slot 'game))))
@@ -555,11 +555,7 @@
         (else (let ((rest (replace-first p new (cdr xs)))) (and rest (cons (car xs) rest))))))
 
     (defun show-game! (s pair game data)
-      (let* ((slots (ui:get s 'slots))
-             (before (filter (lambda (x) (and (= pair (hash-map-ref x 'pair)) (= game (hash-map-ref x 'game)))) slots))
-             (slot
-               (hash-map 'pair pair 'game game 'data data 'result #f
-                 'charted (charted (of data 'evals) (and (pair? before) (hash-map-ref (car before) 'charted))))))
+      (let ((slots (ui:get s 'slots)) (slot (hash-map 'pair pair 'game game 'data data 'result #f)))
         (ui:set! s 'slots
           (or (replace-first (lambda (x) (= pair (hash-map-ref x 'pair))) slot slots)
             (replace-first slot-ended? slot slots)
@@ -571,7 +567,7 @@
           (map
             (lambda (x)
               (if (and (= pair (hash-map-ref x 'pair)) (= game (hash-map-ref x 'game)))
-                (hash-map-assoc (hash-map-assoc x 'result result) 'charted (charted (of (hash-map-ref x 'data) 'evals) #f))
+                (hash-map-assoc x 'result result)
                 x))
             slots))))
 

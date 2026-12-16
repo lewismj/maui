@@ -51,7 +51,7 @@ it, then do the same for *Base engine*, the version to beat.
 | **Time control** | `1+0.01` is 1 second plus 0.01 a move. Also `40/10`, `movetime=0.1`, `nodes=20000` and `depth=8` |
 | **Games at once** | Turn the dial or type a number. The [Compute page](#compute-how-much-of-the-machine-to-use) sets how far it goes |
 | **Opening book** | Both engines play each opening, once with each colour |
-| **End decided games early** | Ends a game once both engines agree that it is won or drawn |
+| **End decided games early** | Ends a game once both engines agree that it is drawn, or which side has won |
 | **UCI options** | For both engines, as `Name=value, Name=value`. Options for only one engine go at the bottom. `Hash` and `Threads` come from the Compute page unless you give them here |
 | **Time margin** | How far an engine may overrun its clock before it loses |
 | **Opening order** | Another number gives another order; 0 keeps the book's own |
@@ -126,6 +126,9 @@ Click a game to play it through.
 - Click a move in the list to go to it.
 - Under the board is what the engine said of its move: the score in pawns, where
   above 0 is better for White, the depth and the time.
+- The chart has each engine's own scores through the whole game, numbered by
+  move. The upright line marks the position on the board. Point at the chart to
+  read the scores there, or click it to go to that move.
 - **Previous** and **Next** go through the other games in the list.
 
 A board that is still on screen after a run has **Play it through** too, once it

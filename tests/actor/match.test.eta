@@ -47,6 +47,13 @@
           (assert-equal '(black illegal-move 4) (outcome (fake '("Behave" . "illegal")) (fake) fast))
           (assert-equal '(black time-forfeit 4) (outcome (fake '("Behave" . "hang")) (fake) (parse-limit "movetime=0.5"))))))
 
+    (define test-agree
+      (make-test "a game ends early only when both engines agree who is winning"
+        (lambda ()
+          (let ((says (lambda (cp) (fake (cons "Score" cp)))))
+            (assert-equal '(white adjudication 6) (outcome (says "700") (says "-700") fast))
+            (assert-equal '(draw repetition 8) (outcome (says "700") (says "700") fast))))))
+
     (define test-outside
       (make-test "engines that stop together are nobody's loss"
         (lambda ()
@@ -118,5 +125,5 @@
             (assert-equal (take 5 (drop 3 all)) (chess:read-openings book 7 3 5))
             (assert-false (equal? all (chess:read-openings book 8 0 28)))))))
 
-    (define suite (make-group "match" (list test-game test-outside test-start test-sprt test-verdict test-failure test-spsa test-book)))
+    (define suite (make-group "match" (list test-game test-agree test-outside test-start test-sprt test-verdict test-failure test-spsa test-book)))
     (print-tap (run suite))))

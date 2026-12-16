@@ -1,18 +1,19 @@
 ;;; tests/fake_engine.eta -- A stand-in UCI engine for the match tests. It
 ;;; only shuffles its knights, so games from the start position are drawn by
 ;;; repetition; the option Behave makes it misbehave on its third move, or
-;;; leave quietly after its second.
+;;; leave quietly after its second. Its score is the option Score.
 
 (module fake-engine
   (import std.core std.io std.regex std.time)
   (begin
     (define behave (vector "well"))
+    (define score (vector 12))
     (defun tell (line) (display line) (newline))
     (defun count-moves (line)
       (let ((m (regex:search " moves (.*)$" line)))
         (if m (vector-length (regex:split " " (regex-match-group m 1))) 0)))
     (defun reply (n)
-      (tell "info depth 5 score cp 12 nodes 100 pv g1f3")
+      (tell (string-append "info depth 5 score cp " (number->string (vector-ref score 0)) " nodes 100 pv g1f3"))
       (tell (string-append "bestmove " (list-ref '("g1f3" "g8f6" "f3g1" "f6g8") (modulo n 4)))))
     (defun go (n)
       (let ((how (vector-ref behave 0)))
@@ -31,11 +32,15 @@
            (tell "option name Level type spin default 10 min 0 max 100")
            (tell "option name File type string default <empty>")
            (tell "option name Behave type combo default well var well var crash var hang var illegal var leave")
+           (tell "option name Score type spin default 12 min -2000 max 2000")
            (tell "uciok")
            (loop 0))
           ((string=? line "isready") (tell "readyok") (loop n))
           ((regex:search "^setoption name Behave value " line)
            (vector-set! behave 0 (substring line 28 (string-length line)))
+           (loop n))
+          ((regex:search "^setoption name Score value " line)
+           (vector-set! score 0 (exact (string->number (substring line 27 (string-length line)))))
            (loop n))
           ((regex:search "^position" line) (loop (count-moves line)))
           ((regex:search "^go" line) (go n) (loop n))

@@ -74,17 +74,17 @@
                         ((not left) (finish (other side) 'time-forfeit))
                         (else
                           (let* ((halfmoves (chess:halfmoves board))
-                                 (now (track rules tracker score halfmoves))
+                                 (now (track rules tracker (score-for-white score white?) halfmoves))
                                  (over (and (eq? 'playing (chess:status board))
-                                         (verdict rules now score (chess:move-number board))))
+                                         (verdict rules now (chess:move-number board))))
                                  (moves (cons (list uci score (assoc-ref 'depth info) ms (assoc-ref 'nodes info)) moves)))
                             (live-move! live uci score
                               (cons (clock-ms (if white? left wc)) (clock-ms (if white? bc left))))
                             (if over
-                              (let ((winner (case over ((draw) 'draw) ((mover-wins) side) (else (other side)))))
-                                (live-end! live winner 'adjudication uci
+                              (begin
+                                (live-end! live over 'adjudication uci
                                   (cons (clock-ms (if white? left wc)) (clock-ms (if white? bc left))))
-                                (list winner 'adjudication (reverse moves) opening))
+                                (list over 'adjudication (reverse moves) opening))
                               (loop
                                 (string-append text (if any-moves? " " " moves ") uci)
                                 #t

@@ -3,7 +3,7 @@
 ;;; Saved games are listed, and can be played through.
 
 (module ui.games
-  (import std.core std.collections std.ui std.chart common.core.text domain.uci actor.engine actor.run maui.ui ui.session)
+  (import std.core std.collections std.ui common.core.text domain.uci actor.engine actor.run maui.ui ui.session)
   (export games-view games-table replay-view)
   (begin
 
@@ -23,10 +23,11 @@
               (case (car r) ((white) "White wins") ((black) "Black wins") (else "Draw"))
               ": " (symbol->string (cadr r)))))))
 
-    ;; The newest score; level before there is one.
-    (defun last-eval (slot)
+    ;; The newest score in the first `n` half-moves, or in all if it is #f;
+    ;; level before there is one.
+    (defun last-eval (slot n)
       (let* ((v (of slot 'evals)))
-        (let loop ((i (- (vector-length v) 1))) (cond ((< i 0) 0) ((vector-ref v i) (vector-ref v i)) (else (loop (- i 1)))))))
+        (let loop ((i (- (or n (vector-length v)) 1))) (cond ((< i 0) 0) ((vector-ref v i) (vector-ref v i)) (else (loop (- i 1)))))))
 
     (defun board (kind view slot . props)
       ;; In SPSA both sides are the same engine, so there are no names to show.
@@ -37,7 +38,7 @@
           'white-ms (of slot 'white-ms) 'black-ms (of slot 'black-ms)
           'turn (symbol->string (of slot 'turn))
           'playing (not (hash-map-ref slot 'result))
-          'eval (last-eval slot)
+          'eval (last-eval slot (hash-map-ref slot 'at #f))
           'note (result-note slot)
           props)))
 
@@ -60,33 +61,13 @@
                 (map (lambda (i) (ui:column 'flex 1)) (iota (- n (length row)))))))
           (chunks numbered n))))
 
-    ;; One side's scores as ((half-move . pawns) ...). White has the even
-    ;; half-moves, unless black moved first.
-    (defun scores-of (slot evals white?)
-      (let ((first (if (eq? white? (not (of slot 'black-first))) 0 1)))
-        (let loop ((i (- (vector-length evals) 1)) (out '()))
-          (cond ((< i 0) out)
-            ((and (= first (modulo i 2)) (vector-ref evals i)) (loop (- i 1) (cons (cons i (/ (vector-ref evals i) 100.0)) out)))
-            (else (loop (- i 1) out))))))
-
-    ;; What each engine thought of the position, both from white's side. An
-    ;; engine keeps its colour in the chart whichever side it plays.
-    (defun eval-chart (view slot)
-      (let* ((evals (cdr (hash-map-ref slot 'charted))) (end (max 10 (vector-length evals))) (names (sides view slot))
-             (line (lambda (name white? slot-number)
-                     (let ((points (scores-of slot evals white?)))
-                       (chart:line (map car points) (map cdr points)
-                         'label (string-append name (if white? ", white" ", black")) 'slot slot-number))))
-             (white (line (car names) #t (if (= 1 (hash-map-ref slot 'game)) 0 1)))
-             (black (line (cadr names) #f (if (= 1 (hash-map-ref slot 'game)) 1 0))))
-        (chart:plot
-          'title "Evaluation by each engine"
-          'subtitle "In pawns; above 0 is better for white"
-          'height 175
-          'x (chart:axis "Half-moves" 'format "int" 'min 0 'max end)
-          'y (chart:axis "Pawns" 'format "num" 'zero #t)
-          ;; The first engine's line always comes first.
-          (if (= 1 (hash-map-ref slot 'game)) (list white black) (list black white)))))
+    ;; What each engine thought of the position, from white's side. An engine
+    ;; keeps its colour whichever side it plays. Props as maui:evals.
+    (defun eval-chart (view slot . props)
+      (let ((names (sides view slot)))
+        (apply maui:evals (of slot 'evals) 'white (car names) 'black (cadr names)
+          'first (if (= 1 (hash-map-ref slot 'game)) "white" "black") 'first-move (of slot 'first-move) 'black-first (of slot 'black-first)
+          props)))
 
     (defun enlarged (s kind slots)
       (let* ((at (ui:get s 'board)) (slot (list-ref slots at)))
@@ -201,11 +182,11 @@
     ;; A saved game as a slot (session.eta), so that the same board and chart
     ;; can show it.
     (defun replay-slot (r)
-      (let* ((data (replay-ref r 'data)) (at (replay-ref r 'at)) (p (vector-ref (assoc-ref 'positions data) at)) (evals (assoc-ref 'evals data)))
-        (hash-map 'pair (cadr (replay-ref r 'tag)) 'game (caddr (replay-ref r 'tag)) 'result (replay-ref r 'result) 'charted (cons 0 evals)
+      (let* ((data (replay-ref r 'data)) (at (replay-ref r 'at)) (p (vector-ref (assoc-ref 'positions data) at)))
+        (hash-map 'pair (cadr (replay-ref r 'tag)) 'game (caddr (replay-ref r 'tag)) 'result (replay-ref r 'result) 'at at
           'data
           (list (cons 'squares (car p)) (cons 'from (cadr p)) (cons 'to (caddr p)) (cons 'turn (list-ref p 3)) (cons 'white-ms #f) (cons 'black-ms #f)
-            (cons 'evals (list->vector (take at (vector->list evals)))) (cons 'sans (assoc-ref 'sans data)) (cons 'first-move (assoc-ref 'first-move data))
+            (cons 'evals (assoc-ref 'evals data)) (cons 'sans (assoc-ref 'sans data)) (cons 'first-move (assoc-ref 'first-move data))
             (cons 'black-first (assoc-ref 'black-first data))))))
 
     ;; The saved game being looked at.
@@ -231,4 +212,4 @@
                     (button "Forward" (lambda () (replay-step! s 1)))
                     (button "End" (lambda () (replay-go! s (length (of slot 'sans)))))
                     (ui:text (move-text r) 'muted #t)))
-                (eval-chart (view-of s kind) slot)))))))))
+                (eval-chart (view-of s kind) slot 'at (replay-ref r 'at) 'on-move (lambda (n) (replay-go! s n)))))))))))

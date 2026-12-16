@@ -3,7 +3,7 @@
 
 (module maui.ui
   (import std.core std.fs std.ui)
-  (export maui:board maui:list maui:dial)
+  (export maui:board maui:evals maui:list maui:dial)
   (begin
 
     ;; Each element's folder holds its script and what that loads, and nothing
@@ -12,6 +12,7 @@
       (fs:path-normalize (fs:path-join (fs:module-source-path 'maui.ui) ".." folder file)))
 
     (ui:register-widget! 'maui/board (script "board" "board.js"))
+    (ui:register-widget! 'maui/evals (script "evals" "evals.js"))
     (ui:register-widget! 'maui/list (script "list" "list.js"))
     (ui:register-widget! 'maui/dial (script "dial" "dial.js"))
 
@@ -39,6 +40,13 @@
     ;; not all), 'on-move (called with that number when a move is clicked or an
     ;; arrow key pressed), 'on-click, and 'width, 'height or 'flex.
     (defun maui:board (squares . args) (apply ui:node 'maui/board 'squares squares (with-index args)))
+
+    ;; The scores of a game, by move. `evals` is centipawns for white after each
+    ;; half-move, #f where there is none. Props: 'white 'black (names), 'first
+    ;; ("white" or "black": who has the first colour), 'first-move 'black-first,
+    ;; 'at (how many half-moves are on the board, to mark that place), 'on-move
+    ;; (called with that number when a place is clicked) and 'height.
+    (defun maui:evals (evals . args) (apply ui:node 'maui/evals 'evals evals (with-index args)))
 
     ;; A plain table. `columns` is a list of (label align), align being "left",
     ;; "right", "wide" (takes the room there is) or "icon" (its cells say

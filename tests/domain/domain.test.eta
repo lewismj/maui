@@ -102,19 +102,26 @@
           (assert-false (parse-bestmove "bestmove (none)"))
           (assert-equal '("+0.05" "-1.30" "0.00" "#-3") (map score->text '((cp 5) (cp -130) (cp 0) (mate -3)))))))
 
-    (defun after (n score halfmoves)
-      (let loop ((i 0) (t new-tracker)) (if (= i n) t (loop (+ i 1) (track default-rules t score halfmoves)))))
+    (defun after (n cp halfmoves)
+      (let loop ((i 0) (t new-tracker)) (if (= i n) t (loop (+ i 1) (track default-rules t cp halfmoves)))))
 
     (define test-adjudicate
-      (make-test "games end early only when both engines have agreed for long enough"
+      (make-test "games end early only when every score has agreed for long enough"
         (lambda ()
-          (assert-equal 'draw (verdict default-rules (after 16 '(cp 5) 20) '(cp 5) 40))
-          (assert-false (verdict default-rules (after 15 '(cp 5) 20) '(cp 5) 40))
-          (assert-false (verdict default-rules (after 16 '(cp 5) 20) '(cp 5) 39))
-          (assert-equal 'mover-loses (verdict default-rules (after 6 '(cp -700) 3) '(cp -700) 20))
-          (assert-equal 'mover-wins (verdict default-rules (after 6 '(mate 4) 3) '(mate 4) 20))
-          (assert-false (verdict default-rules (after 5 '(cp -700) 3) '(cp -700) 20))
-          (assert-false (verdict no-rules (after 50 '(cp 0) 20) '(cp 0) 90)))))
+          (assert-equal 'draw (verdict default-rules (after 16 5 20) 40))
+          (assert-false (verdict default-rules (after 15 -5 20) 40))
+          (assert-false (verdict default-rules (after 16 5 20) 39))
+          (assert-false (verdict default-rules (track default-rules (after 16 5 20) 5 0) 40) "a pawn moved")
+          (assert-equal 'black (verdict default-rules (after 6 -700 3) 20))
+          (assert-equal 'white (verdict default-rules (after 6 (score-for-white '(mate -4) #f) 3) 20))
+          (assert-false (verdict default-rules (after 5 -700 3) 20))
+          (assert-false (verdict default-rules (track default-rules (after 5 -700 3) #f 4) 20) "no score")
+          ;; Both sides think that they are winning.
+          (assert-false
+            (verdict default-rules (foldl (lambda (t cp) (track default-rules t cp 3)) new-tracker '(700 -700 700 -700 700 -700 700 -700)) 20))
+          (assert-equal '(250 -250 -100000 #f)
+            (list (score-for-white '(cp 250) #t) (score-for-white '(cp 250) #f) (score-for-white '(mate 2) #f) (score-for-white #f #t)))
+          (assert-false (verdict no-rules (after 50 0 20) 90)))))
 
     (define test-match
       (make-test "a match pairs its engines fairly and ranks them"

@@ -15,6 +15,7 @@
     parse-info
     parse-bestmove
     score->text
+    score-for-white
     position-command
     setoption-command)
   (begin
@@ -123,6 +124,12 @@
     (defun parse-bestmove (line)
       (let ((ws (words line)))
         (and (pair? (cdr ws)) (not (string=? (cadr ws) "(none)")) (not (string=? (cadr ws) "0000")) (cadr ws))))
+
+    ;; A score as centipawns for white, a mate being 1000 pawns; #f for none.
+    ;; `white?` is whose score it is.
+    (defun score-for-white (score white?)
+      (and score
+        (let ((cp (if (eq? (car score) 'mate) (if (< (cadr score) 0) -100000 100000) (cadr score)))) (if white? cp (- 0 cp)))))
 
     (defun score->text (score)
       (if (eq? (car score) 'mate)

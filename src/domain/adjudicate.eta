@@ -1,38 +1,36 @@
-;;; domain/adjudicate.eta -- Ending a game early when both engines agree.
-;;; The rules, and the defaults, are the ones the fastchess runs use.
+;;; domain/adjudicate.eta -- Ending a game early once it is decided. The scores
+;;; come from both engines in turn, so both must agree on the result. The
+;;; defaults are the ones the fastchess runs use.
 
 (module domain.adjudicate
   (import std.core)
   (export default-rules no-rules new-tracker track verdict)
   (begin
 
-    ;; (draw-from-move draw-moves draw-score resign-moves resign-score):
-    ;; a draw from move 40 on once both scores have stayed within 0.10 for 8
-    ;; moves each; a loss once both engines have agreed on 6.00 for 3 moves.
+    ;; (draw-from-move draw-moves draw-score win-moves win-score): a draw from
+    ;; move 40 on once every score has stayed within 0.10 for 8 moves by each
+    ;; side; a win once every score has given the same side 6.00 for 3 moves.
     ;; 0 moves turns a rule off.
     (define default-rules '(40 8 10 3 600))
     (define no-rules '(0 0 0 0 0))
 
-    ;; (quiet . decided): how many half-moves in a row each rule has held.
+    ;; (quiet . winning): for how many half-moves in a row the game has been
+    ;; level, and won; winning is negative when black is the one winning.
     (define new-tracker '(0 . 0))
 
-    ;; After a move with `score` (('cp n), ('mate n) or #f if the engine gave
-    ;; none). `halfmoves` is the fifty-move counter: a capture or pawn move
+    ;; After a move. `cp` is the score in centipawns for white, or #f if there
+    ;; is none. `halfmoves` is the fifty-move counter: a capture or pawn move
     ;; starts the draw count again.
-    (defun track (rules tracker score halfmoves)
-      (let* ((cp (and score (eq? (car score) 'cp) (abs (cadr score))))
-             (mate (and score (eq? (car score) 'mate)))
-             (quiet (if (= halfmoves 0) 0 (car tracker))))
+    (defun track (rules tracker cp halfmoves)
+      (let ((quiet (if (= halfmoves 0) 0 (car tracker))) (winning (cdr tracker)) (limit (list-ref rules 4)))
         (cons
-          (if (and cp (<= cp (caddr rules))) (+ quiet 1) 0)
-          (if (or mate (and cp (>= cp (list-ref rules 4)))) (+ (cdr tracker) 1) 0))))
+          (if (and cp (<= (abs cp) (caddr rules))) (+ quiet 1) 0)
+          (cond ((not cp) 0) ((>= cp limit) (+ (max 0 winning) 1)) ((<= cp (- 0 limit)) (- (min 0 winning) 1)) (else 0)))))
 
-    ;; 'draw, 'mover-wins, 'mover-loses or #f, for the engine that has just
-    ;; moved and gave `score`.
-    (defun verdict (rules tracker score move-number)
-      (let ((draw-moves (cadr rules)) (resign-moves (list-ref rules 3)))
+    ;; 'white or 'black has won, 'draw, or #f: play on.
+    (defun verdict (rules tracker move-number)
+      (let ((draw-moves (cadr rules)) (win-moves (list-ref rules 3)))
         (cond
-          ((and (> resign-moves 0) (>= (cdr tracker) (* 2 resign-moves)))
-           (if (< (cadr score) 0) 'mover-loses 'mover-wins))
+          ((and (> win-moves 0) (>= (abs (cdr tracker)) (* 2 win-moves))) (if (> (cdr tracker) 0) 'white 'black))
           ((and (> draw-moves 0) (>= move-number (car rules)) (>= (car tracker) (* 2 draw-moves))) 'draw)
           (else #f))))))
