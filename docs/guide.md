@@ -182,8 +182,8 @@ is in use now. It warns when engines would have to share cores: they then play
 slower, and may lose on time. Only one engine of a game thinks at a time, so a
 game needs the threads of one engine but the hash of two.
 
-**Running now** is live. While a run plays, **Actors** lists what each one is doing. Every pair of games
-has an actor of its own.
+**Running now** is live. While a run plays, **Actors** lists what each one is
+doing. Every pair of games has an actor of its own.
 
 ## Playing on other machines
 
