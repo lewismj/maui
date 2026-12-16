@@ -2,12 +2,12 @@
 name = "maui"
 version = "0.1.0"
 license = "GPL-3.0"
-description = "Maui: test and tune UCI chess engines with SPRT and SPSA."
+description = "Maui: test and tune UCI chess engines with SPRT, SPSA and matches."
 
 [compatibility]
 # process:read-line is needed, which is in builds after 0.4.2: raise this to
 # 0.4.3 when that is released.
-eta = ">=0.4.2, <0.5"
+eta = ">=0.4.2, <0.5.0"
 
 [dependencies]
 maui-chess = { path = "native/chess" }
