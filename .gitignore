@@ -14,6 +14,9 @@
 native/chess/build*/
 native/chess/libs/
 
+# The pass phrase shared with workers
+*.key
+
 # Runs
 *.duckdb
 *.duckdb.wal

@@ -1,7 +1,7 @@
 ;;; ui/setup.eta -- The left column: what to play, and the run being played.
 
 (module ui.setup
-  (import std.core std.collections std.ui common.core.text actor.engine ui.session ui.picker)
+  (import std.core std.collections std.ui common.core.text actor.engine maui.ui ui.session ui.picker)
   (export setup-view)
   (begin
 
@@ -24,16 +24,19 @@
     (defun conditions (s kind)
       (list
         (field s kind 'tc "Time control" 'placeholder "1+0.01, nodes=20000, depth=8")
-        (ui:slider "Games at once" 'min 1 'max (max 2 most-at-once) 'step 1 'format "int" 'live #f
+        (maui:dial "Games at once" 'min 1 'max (max 2 (compute-ref s 'games)) 'step 1 'whole #t
           'value (form-ref s kind 'at-once)
-          'on-change (lambda (v) (form-set! s kind 'at-once (exact (round v)))))
+          'hint (if (> (games-away s) 0)
+                  (string-append "Here, and " (number->string (games-away s)) " on other machines")
+                  (string-append "Up to " (number->string (compute-ref s 'games)) "; more on the Compute page"))
+          'on-change (lambda (v) (form-set! s kind 'at-once (min v (compute-ref s 'games)))))
         (file-field s kind 'book "Opening book" 'book)
         (if (string=? "" (form-ref s kind 'book))
           (ui:text "Without a book every game starts alike, so games may repeat and prove little." 'tone "warning")
           #f)
         (ui:toggle "End decided games early" 'value (form-ref s kind 'adjudicate)
           'on-change (lambda (v) (form-set! s kind 'adjudicate v)))
-        (field s kind 'options "UCI options, for every engine" 'placeholder "Hash=16, Threads=1")
+        (field s kind 'options "UCI options, for every engine" 'placeholder "Name=value, ...")
         (ui:row 'flex 0
           (ui:column (field s kind 'margin "Time margin (ms)"))
           (ui:column (field s kind 'seed "Opening order (seed)")))))
@@ -56,8 +59,8 @@
       (append
         (list
           (file-field s "spsa" 'engine "Engine" 'engine)
-          (field s "spsa" 'params "Parameters: name, int or float, value, min, max, C_end, R_end" 'multiline #t 'rows 5
-            'placeholder "Margin, int, 80, 10, 200, 8, 0.002")
+          (field s "spsa" 'params "Parameters: name, int or float, value, min, max, C_end, R_end" 'multiline #t 'rows 8
+            'placeholder "LMR_SCALE, int, 430, 200, 700, 25, 0.002\nRFP_MARGIN, int, 50, 20, 150, 6, 0.002\nSEE_QUIET, int, 49, 10, 100, 4.5, 0.002\n\nOne line for each UCI option to tune")
           (ui:row 'flex 0
             (ui:column (field s "spsa" 'iterations "Iterations"))
             (ui:column (field s "spsa" 'pairs-per "Pairs in each"))))
@@ -81,7 +84,7 @@
           (ui:kv
             (append
               (list (cons "Time control" (of config 'tc))
-                (cons "Games at once" (number->string (of config 'at-once)))
+                (cons "Games at once, here" (number->string (of config 'at-once)))
                 (cons "Opening book" (if (of config 'book) (file-name (of config 'book)) "None")))
               (if base
                 (list (cons "New engine's options" (options->text (spec-options first)))

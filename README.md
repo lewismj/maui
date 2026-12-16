@@ -12,6 +12,8 @@ written in [Eta](https://github.com/lewismj/eta).
   takes its parameters in OpenBench's format.
 - **Live boards**: every game in progress, with clocks and evaluations. Click
   one to enlarge it, with its moves and a chart of its evaluations.
+- **Compute**: choose how many games play at once and what each engine may use,
+  add other machines to play on, and see what every actor is doing.
 - **Saved runs**: every finished pair of games is saved, so a run can be
   stopped, resumed, exported as PGN or deleted.
 
@@ -69,19 +71,21 @@ the first command.
 eta update
 ```
 
-This writes `eta.lock`, which holds the checksum of the library you just built.
+This downloads the DuckDB package, so it needs a network connection the first
+time, and writes `eta.lock`, which holds the checksum of the library you just built.
 **Run it again whenever you rebuild the sidecar.** The lock file is different on
 every machine, so it is not in the repository. The build also writes the
 checksum into `native/chess/eta.toml`, so git shows that file as changed.
 
-### 5. Run
+### 5. Build and run
 
 ```
+eta build
 eta run
 ```
 
-Maui opens in your browser. The first run also downloads the DuckDB package,
-which needs a network connection once.
+`eta build` compiles all of Maui in release mode. `eta run` opens it in your
+browser. Build again after you change or update the source.
 
 ### If something goes wrong
 
@@ -101,6 +105,7 @@ eta run -- spsa --engine engine.exe --params params.txt --iterations 200
 eta run -- runs
 eta run -- resume 3
 eta run -- export 3
+eta run -- worker --engines engines
 eta run -- help
 ```
 
@@ -123,9 +128,11 @@ src/
   maui.eta    the entry point and the command line
   common/     small helpers
   domain/     calculations only: SPRT, SPSA, clocks, UCI text, adjudication
-  actor/      engines, games and matches; each pair of games has its own actor
+  actor/      engines, games, matches and workers on other machines; each pair of
+              games has its own actor
   data/       saved runs (DuckDB) and PGN
-  maui/       Maui's own screen elements: the chess board and a list
+  maui/       Maui's own screen elements: the chess board, a list
+              and a dial
   ui/         the screens
 native/chess/ the chess sidecar
 tests/        by layer, as src/

@@ -2,7 +2,7 @@
 ;;; small boards. Clicking one enlarges it, with its moves and evaluations.
 
 (module ui.games
-  (import std.core std.collections std.ui std.chart maui.ui ui.session)
+  (import std.core std.collections std.ui std.chart common.core.text actor.engine maui.ui ui.session)
   (export games-view)
   (begin
 
@@ -22,11 +22,14 @@
               (case (car r) ((white) "White wins") ((black) "Black wins") (else "Draw"))
               ": " (symbol->string (cadr r)))))))
 
+    ;; The newest score; level before there is one.
     (defun last-eval (slot)
-      (let ((v (of slot 'evals))) (if (= 0 (vector-length v)) 0 (vector-ref v (- (vector-length v) 1)))))
+      (let* ((v (of slot 'evals)))
+        (let loop ((i (- (vector-length v) 1))) (cond ((< i 0) 0) ((vector-ref v i) (vector-ref v i)) (else (loop (- i 1)))))))
 
     (defun board (kind slot . props)
-      (let ((names (sides kind slot)))
+      ;; In SPSA both sides are the same engine, so there are no names to show.
+      (let ((names (if (string=? kind "sprt") (sides kind slot) '("" ""))))
         (apply maui:board (of slot 'squares)
           'from (of slot 'from) 'to (of slot 'to)
           'white (car names) 'black (cadr names)
@@ -56,15 +59,33 @@
                 (map (lambda (i) (ui:column 'flex 1)) (iota (- n (length row)))))))
           (chunks numbered n))))
 
-    (defun eval-chart (slot)
-      (let* ((evals (vector->list (cdr (hash-map-ref slot 'charted)))) (n (length evals)))
+    ;; One side's scores as ((half-move . pawns) ...). White has the even
+    ;; half-moves, unless black moved first.
+    (defun scores-of (slot evals white?)
+      (let ((first (if (eq? white? (not (of slot 'black-first))) 0 1)))
+        (let loop ((i (- (vector-length evals) 1)) (out '()))
+          (cond ((< i 0) out)
+            ((and (= first (modulo i 2)) (vector-ref evals i)) (loop (- i 1) (cons (cons i (/ (vector-ref evals i) 100.0)) out)))
+            (else (loop (- i 1) out))))))
+
+    ;; What each engine thought of the position, both from white's side. An
+    ;; engine keeps its colour in the chart whichever side it plays.
+    (defun eval-chart (kind slot)
+      (let* ((evals (cdr (hash-map-ref slot 'charted))) (end (max 10 (vector-length evals))) (names (sides kind slot))
+             (line (lambda (name white? slot-number)
+                     (let ((points (scores-of slot evals white?)))
+                       (chart:line (map car points) (map cdr points)
+                         'label (string-append name (if white? ", white" ", black")) 'slot slot-number))))
+             (white (line (car names) #t (if (= 1 (hash-map-ref slot 'game)) 0 1)))
+             (black (line (cadr names) #f (if (= 1 (hash-map-ref slot 'game)) 1 0))))
         (chart:plot
-          'title "Evaluation, in pawns for white"
+          'title "Evaluation by each engine"
+          'subtitle "In pawns; above 0 is better for white"
           'height 175
-          'x (chart:axis "Half-moves" 'format "int" 'min 0 'max (max 10 n))
+          'x (chart:axis "Half-moves" 'format "int" 'min 0 'max end)
           'y (chart:axis "Pawns" 'format "num" 'zero #t)
-          (chart:line (list 0 (max 10 n)) '(0 0) 'label "Level" 'width 1 'slot 6)
-          (chart:line (iota n) (map (lambda (cp) (/ cp 100.0)) evals) 'label "Score of the side that moved" 'slot 0))))
+          ;; The first engine's line always comes first.
+          (if (= 1 (hash-map-ref slot 'game)) (list white black) (list black white)))))
 
     (defun enlarged (s kind slots)
       (let* ((at (ui:get s 'board)) (slot (list-ref slots at)))
@@ -79,7 +100,23 @@
               'muted #t))
           (ui:panel
             (board kind slot 'width 750 'moves (of slot 'sans) 'first-move (of slot 'first-move) 'black-first (of slot 'black-first)))
-          (eval-chart slot))))
+          (eval-chart kind slot))))
+
+    ;; Which engines and book the boards below are playing with.
+    (defun header (s kind)
+      (let ((view (view-of s kind)))
+        (if (not view)
+          #f
+          (let* ((config (view-ref view 'config))
+                 (engine (lambda (key) (file-name (spec-path (assoc-ref key config)))))
+                 (book (assoc-ref 'book config))
+                 (part (lambda (label text) (ui:column 'flex 1 (ui:text label 'muted #t) (ui:text text)))))
+            (ui:panel
+              (ui:row 'flex 0
+                (if (string=? kind "sprt")
+                  (list (part "New" (engine 'new)) (part "Base" (engine 'base)))
+                  (part "Engine" (engine 'engine)))
+                (part "Opening book" (if book (file-name book) "None"))))))))
 
     (defun waiting (s kind)
       (ui:panel 'title "Games"
@@ -93,4 +130,4 @@
       (let ((slots (if (equal? kind (ui:get s 'slots-kind #f)) (ui:get s 'slots) '())))
         (cond ((null? slots) (waiting s kind))
           ((and (ui:get s 'board) (< (ui:get s 'board) (length slots))) (enlarged s kind slots))
-          (else (grid s kind slots)))))))
+          (else (list (header s kind) (grid s kind slots))))))))

@@ -44,7 +44,7 @@
     ;; Play a run until `n` pairs have finished in this session.
     (defun play-some (conn id n)
       (let ((seen (vector 0)))
-        (play-run! conn id #f
+        (play-run! conn id #f #f
           (lambda (t g s) (vector-set! seen 0 (+ 1 (vector-ref seen 0))))
           (lambda () (>= (vector-ref seen 0) n)))))
 

@@ -1,0 +1,82 @@
+/* A flat knob, one pointer, a ticked arc: no more than it needs. */
+.maui-dial {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.maui-dial-face {
+  width: 72px;
+  height: 72px;
+  flex: none;
+  overflow: visible;
+}
+.maui-dial-tick {
+  stroke: var(--axis);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.maui-dial-tick.on {
+  stroke: var(--accent);
+}
+.maui-dial-knob {
+  cursor: grab;
+  outline: none;
+  touch-action: none;
+}
+.maui-dial.turning .maui-dial-knob {
+  cursor: grabbing;
+}
+.maui-dial-cap {
+  fill: var(--surface-raised);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+.maui-dial-knob:hover .maui-dial-cap {
+  stroke: var(--text-muted);
+}
+.maui-dial-knob:focus-visible .maui-dial-cap,
+.maui-dial.turning .maui-dial-cap {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.maui-dial-pointer {
+  stroke: var(--text-primary);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.maui-dial-side {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.maui-dial-box {
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-s);
+  padding: 6px 8px;
+  width: 88px;
+  box-sizing: border-box;
+}
+.maui-dial-box:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+}
+.maui-dial-box.bad {
+  border-color: var(--critical);
+}
+.maui-dial-note {
+  font-size: var(--fs-s);
+  color: var(--text-muted);
+}
+.maui-dial-note:empty {
+  display: none;
+}
+.maui-dial-note.bad {
+  color: var(--critical);
+}

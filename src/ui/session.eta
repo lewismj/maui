@@ -6,26 +6,27 @@
 ;;; "sprt" or "spsa" throughout.
 
 (module ui.session
-  (import std.core std.collections std.actor std.fs std.os std.time std.ui common.core.text
-    domain.adjudicate domain.clock domain.spsa actor.engine actor.job actor.run data.store data.pgn)
+  (import std.core std.collections std.actor std.fs std.time std.ui common.core.text
+    domain.adjudicate domain.clock domain.spsa actor.engine actor.job actor.machines actor.run actor.worker data.store data.pgn)
   (export session-state start-session! session-tick! end-session!
     form-ref form-set! start-run! resume-run! stop-run! open-run! delete-run! export-games!
     job-kind playing? stopping?
     view-of view-ref games-a-minute runs-of
-    most-at-once)
+    compute-ref compute-set!
+    add-machine! remove-machine! check-machines! machine-text games-away)
   (begin
 
     (defun of (alist key) (assoc-ref key alist))
 
     ;; --- forms ---------------------------------------------------------
 
-    ;; Games at once: the physical cores, taking two threads a core.
-    (define most-at-once
-      (let ((n (string->number (let ((v (os:getenv "NUMBER_OF_PROCESSORS"))) (if (string? v) v "16")))))
-        (max 1 (exact (floor (/ (or n 16) 2))))))
+    ;; What the Compute page starts with: the most games at once on this
+    ;; machine, the threads and hash (MB) of each engine, and other machines as
+    ;; ((address . games) ...).
+    (define new-compute (list (cons 'games cores) (cons 'threads 1) (cons 'hash 16) (cons 'machines '())))
 
     (define shared-form
-      (list 'options "" 'tc "1+0.01" 'margin "20" 'book "" 'seed "1" 'at-once (max 1 (- most-at-once 1)) 'adjudicate #t))
+      (list 'options "" 'tc "1+0.01" 'margin "20" 'book "" 'seed "1" 'at-once (max 1 (- cores 1)) 'adjudicate #t))
     (define new-sprt
       (apply hash-map
         (append (list 'new "" 'base "" 'new-options "" 'base-options "" 'elo0 "0" 'elo1 "5" 'games "2000") shared-form)))
@@ -49,7 +50,7 @@
     (defun form-engine (s kind key what own-key)
       (make-spec (symbol->string key) (form-path s kind key what)
         (with-defaults
-          (append (parse-options (form-ref s kind 'options)) (if own-key (parse-options (form-ref s kind own-key)) '())))))
+          (append (compute-options s) (parse-options (form-ref s kind 'options)) (if own-key (parse-options (form-ref s kind own-key)) '())))))
 
     (defun form->config (s kind)
       (unless (parse-limit (form-ref s kind 'tc))
@@ -85,6 +86,9 @@
     (defun common-options (mine other)
       (filter (lambda (o) (any? (lambda (x) (equal? x o)) other)) mine))
 
+    ;; A run's options without those the Compute page gives anyway.
+    (defun beyond-compute (s options) (own-options options (compute-options s)))
+
     ;; Fill the form with what a run was played with.
     (defun config->form! (s config)
       (let* ((kind (of config 'kind)) (set (lambda (k v) (form-set! s kind k v))))
@@ -92,13 +96,13 @@
         (set 'margin (number->string (of config 'margin)))
         (set 'book (or (of config 'book) ""))
         (set 'seed (number->string (of config 'seed)))
-        (set 'at-once (of config 'at-once))
+        (set 'at-once (min (of config 'at-once) (compute-ref s 'games)))
         (set 'adjudicate (not (equal? no-rules (of config 'rules))))
         (if (string=? kind "sprt")
           (let ((new (of config 'new)) (base (of config 'base)))
             (set 'new (spec-path new))
             (set 'base (spec-path base))
-            (set 'options (options->text (common-options (spec-options new) (spec-options base))))
+            (set 'options (options->text (beyond-compute s (common-options (spec-options new) (spec-options base)))))
             (set 'new-options (options->text (own-options (spec-options new) (spec-options base))))
             (set 'base-options (options->text (own-options (spec-options base) (spec-options new))))
             (set 'elo0 (number->string (car (of config 'test))))
@@ -106,7 +110,7 @@
             (set 'games (number->string (* 2 (of config 'pairs)))))
           (begin
             (set 'engine (spec-path (of config 'engine)))
-            (set 'options (options->text (spec-options (of config 'engine))))
+            (set 'options (options->text (beyond-compute s (spec-options (of config 'engine)))))
             (set 'params (of config 'params))
             (set 'iterations (number->string (of config 'iterations)))
             (set 'pairs-per (number->string (of config 'pairs-per)))))))
@@ -120,7 +124,13 @@
         'job #f 'runs '() 'view-sprt #f 'view-spsa #f 'slots '() 'board #f
         ;; problem and notice are passing messages, shown until the time in
         ;; message-ends; failure is why a run ended, shown until the next action.
-        'problem #f 'notice #f 'message-ends 0 'failure #f))
+        'problem #f 'notice #f 'message-ends 0 'failure #f
+        ;; compute is as new-compute; unsaved while a run holds the database.
+        'compute new-compute 'compute-unsaved #f
+        ;; the SPSA parameter to chart alone, by its position, or #f.
+        'parameter #f
+        ;; machine-states has (games . text) by address, as machine-state gives it.
+        'machine-states (hash-map) 'new-address "" 'new-games "4"))
 
     (defun job-kind (s) (let ((job (ui:get s 'job))) (and job (hash-map-ref job 'kind))))
     (defun playing? (s kind) (equal? kind (job-kind s)))
@@ -146,6 +156,71 @@
         (store-close! conn)
         (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (error (error-text r)))))
 
+    ;; --- compute -------------------------------------------------------
+
+    (defun compute-ref (s key) (of (ui:get s 'compute) key))
+
+    (defun compute-options (s)
+      (list (cons "Hash" (number->string (compute-ref s 'hash))) (cons "Threads" (number->string (compute-ref s 'threads)))))
+
+    ;; Change a setting, for the next run. The forms keep to the most games.
+    (defun compute-set! (s key v)
+      (guarded! s
+        (lambda ()
+          (ui:update! s 'compute (lambda (c) (map (lambda (x) (if (eq? key (car x)) (cons key v) x)) c)))
+          (ui:set! s 'compute-unsaved #t)
+          (keep-within! s)
+          (save-compute! s))))
+
+    ;; The key shared with workers is kept beside the database.
+    (defun key-path (s) (fs:path-join (folder-of (ui:get s 'db)) "maui.key"))
+
+    (defun state-of (s address) (hash-map-ref (ui:get s 'machine-states) address '(0 . "Not checked")))
+    (defun machine-text (s address) (cdr (state-of s address)))
+    ;; Games at once on the other machines that can be used.
+    (defun games-away (s) (foldl (lambda (n m) (+ n (car (state-of s (car m))))) 0 (compute-ref s 'machines)))
+
+    (defun set-machine-state! (s address games text)
+      (ui:update! s 'machine-states (lambda (h) (hash-map-assoc h address (cons games text)))))
+
+    ;; Ask a machine how it is, in an actor of its own: one that is switched
+    ;; off takes seconds to give up on.
+    (defun check-machine! (s machine)
+      (let ((owner (self)) (key (key-path s)))
+        (set-machine-state! s (car machine) 0 "Checking...")
+        (spawn
+          (lambda ()
+            (let ((state (machine-state key machine)))
+              (send owner (list 'machine (car machine) (car state) (cdr state))))))))
+
+    (defun check-machines! (s) (for-each (lambda (m) (check-machine! s m)) (compute-ref s 'machines)))
+
+    (defun others (s address) (filter (lambda (m) (not (string=? address (car m)))) (compute-ref s 'machines)))
+
+    ;; Add the machine typed on the Compute page, or change its games.
+    (defun add-machine! (s)
+      (let ((machine
+              (guarded! s
+                (lambda ()
+                  (let ((games (string->number (ui:get s 'new-games))))
+                    (unless (and games (integer? games) (> games 0)) (error "the games at once must be a whole number, at least 1"))
+                    (cons (check-address (ui:get s 'new-address)) (exact games)))))))
+        (when machine
+          (compute-set! s 'machines (append (others s (car machine)) (list machine)))
+          (ui:set! s 'new-address "")
+          (check-machine! s machine))))
+
+    (defun remove-machine! (s address) (compute-set! s 'machines (others s address)))
+
+    (defun keep-within! (s)
+      (for-each (lambda (kind) (form-set! s kind 'at-once (min (form-ref s kind 'at-once) (compute-ref s 'games)))) '("sprt" "spsa")))
+
+    ;; Now, or when the run being played lets go of the database.
+    (defun save-compute! (s)
+      (when (and (ui:get s 'compute-unsaved) (not (ui:get s 'job)))
+        (with-store s (lambda (conn) (store-set-setting! conn "compute" (ui:get s 'compute))))
+        (ui:set! s 'compute-unsaved #f)))
+
     ;; --- saved runs ----------------------------------------------------
 
     (defun runs-of (s kind)
@@ -170,6 +245,7 @@
     ;; `v` is (config status summary history engines) from run-view.
     (defun show-run! (s id v)
       (let ((config (car v)))
+        (when (string=? "spsa" (of config 'kind)) (ui:set! s 'parameter #f))
         (ui:set! s (view-key (of config 'kind))
           (hash-map 'charted (charted (reverse (list-ref v 3)) #f) 'id id 'config config 'status (cadr v) 'summary (caddr v) 'history (reverse (list-ref v 3))
             'engines (list-ref v 4) 'pairs '() 'started (time:monotonic-ms) 'before (of (caddr v) 'games)))
@@ -200,6 +276,11 @@
     (defun start-session! (s)
       (guarded! s
         (lambda ()
+          (ui:set! s 'compute (with-store s (lambda (conn) (store-setting conn "compute" new-compute))))
+          ;; Saved settings may lack the newest ones.
+          (ui:update! s 'compute (lambda (c) (map (lambda (d) (cons (car d) (or (of c (car d)) (cdr d)))) new-compute)))
+          (check-machines! s)
+          (keep-within! s)
           (refresh-runs! s)
           (for-each
             (lambda (kind) (let ((runs (runs-of s kind))) (when (pair? runs) (load! s (of (car runs) 'id)))))
@@ -225,7 +306,7 @@
       (ui:set! s 'slots-kind kind)
       (ui:set! s 'board #f)
       (ui:set! s 'picker #f)
-      (let ((pid (start-job! (ui:get s 'db) id config)))
+      (let ((pid (start-job! (ui:get s 'db) id config (key-path s) (compute-ref s 'machines))))
         (ui:set! s 'job (hash-map 'pid pid 'ref (monitor pid) 'kind kind 'stopping #f))))
 
     (defun start-run! (s kind) (guarded! s (lambda () (begin-job! s kind #f (form->config s kind)))))
@@ -246,6 +327,7 @@
       (let ((job (ui:get s 'job)))
         (when job (demonitor (hash-map-ref job 'ref) #t))
         (ui:set! s 'job #f)
+        (catch (save-compute! s))
         (catch (refresh-runs! s))))
 
     (defun update-view! (s kind f) (ui:update! s (view-key kind) (lambda (v) (if v (f v) v))))
@@ -301,6 +383,7 @@
 
     (defun handle! (s m)
       (let ((kind (job-kind s)) (what (and (pair? m) (car m))))
+        (when (eq? what 'machine) (apply set-machine-state! s (cdr m)))
         (when kind
           (case what
             ((live) (show-game! s (cadr m) (caddr m) (list-ref m 3)))

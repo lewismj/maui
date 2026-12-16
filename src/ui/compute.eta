@@ -1,0 +1,117 @@
+;;; ui/compute.eta -- The Compute page: how much of this machine runs may use,
+;;; what that adds up to, other machines to play on, and what each actor is
+;;; doing now.
+
+(module ui.compute
+  (import std.core std.collections std.actor.node std.ui common.core.text actor.run actor.worker maui.ui ui.session)
+  (export compute-view)
+  (begin
+
+    (defun of (alist key) (assoc-ref key alist))
+
+    (defun count-of (n one many) (string-append (number->string n) " " (if (= n 1) one many)))
+
+    (defun settings-panel (s)
+      (let ((set (lambda (key) (lambda (v) (compute-set! s key v)))))
+        (ui:panel 'title "Settings"
+          (maui:dial "Most games at once, here" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'games)
+            'hint "The top of the dial on the SPRT and SPSA pages"
+            'on-change (set 'games))
+          (maui:dial "Threads for each engine" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'threads)
+            'hint "The UCI option Threads"
+            'on-change (set 'threads))
+          (maui:dial "Hash for each engine (MB)" 'min 1 'max 4096 'step 1 'whole #t 'log #t 'value (compute-ref s 'hash)
+            'hint "The UCI option Hash"
+            'on-change (set 'hash))
+          (ui:text "Saved, and used by the next run. A UCI option typed on a run's own page comes first." 'muted #t))))
+
+    ;; The most the settings allow, with every game playing. One engine of a game
+    ;; thinks at a time, but both keep their hash.
+    (defun load-panel (s)
+      (let* ((games (compute-ref s 'games))
+             (threads (* games (compute-ref s 'threads)))
+             (memory (* 2 games (compute-ref s 'hash))))
+        (ui:panel 'title "What these settings allow"
+          (ui:text "The most a run could use on this machine, not what is in use now." 'muted #t)
+          (ui:kv
+            (list (cons "Games at once" (number->string games))
+              (cons "Engines" (number->string (* 2 games)))
+              (cons "Threads" (string-append (number->string threads) " of " (number->string processors)))
+              (cons "Hash" (if (>= memory 1024) (string-append (fixed (/ memory 1024.0) 1) " GB") (string-append (number->string memory) " MB")))))
+          (cond
+            ((> threads processors)
+             (ui:text "More threads than the machine has: engines will wait for each other and lose on time." 'tone "critical"))
+            ((> (* 2 threads) processors)
+             (ui:text "More than half of the logical processors. On most machines two share a core, so engines may slow each other down." 'tone "warning"))
+            (else #f)))))
+
+    ;; --- other machines ------------------------------------------------
+
+    (defun machine-name (node) (if (equal? node (node-name)) "This one" node))
+
+    (defun entry (s key label hint)
+      (ui:input label 'value (ui:get s key) 'placeholder hint 'on-change (lambda (v) (ui:set! s key v))))
+
+    (defun machines-panel (s)
+      (let ((machines (compute-ref s 'machines)))
+        (list
+          (if (null? machines)
+            #f
+            (maui:list '(("Address" "left") ("Games at once" "right") ("State" "wide"))
+              (map (lambda (m) (list (car m) (number->string (cdr m)) (machine-text s (car m)))) machines)
+              'title "Other machines"
+              'on-delete (lambda (i) (remove-machine! s (car (list-ref machines i))))
+              'max-height 300
+              'flex 0))
+          (ui:panel 'title "Add a machine"
+            (ui:text "On the other machine, start: eta run -- worker --engines <folder>" 'muted #t)
+            (ui:text "Both need the same pass phrase, in a file called maui.key: here it goes beside the database." 'muted #t)
+            (ui:row 'flex 0 'align "end"
+              (ui:column (entry s 'new-address "Address" "10.0.0.5:9100"))
+              (ui:column 'width 140 (entry s 'new-games "Games at once" "4"))
+              (ui:button "Add" 'on-click (lambda (ev) (add-machine! s)))
+              (if (null? machines) #f (ui:button "Check all" 'on-click (lambda (ev) (check-machines! s)))))))))
+
+    ;; One actor plays each pair of games, and shows as a board.
+    (defun playing-now? (slot) (not (hash-map-ref slot 'result)))
+
+    (defun actors-panel (s kind)
+      (let ((slots (ui:get s 'slots)))
+        (if (or (not kind) (null? slots))
+          (ui:panel 'title "Actors"
+            (ui:text (if kind "The run is starting." "Nothing is running. While a run plays, each pair of games has an actor of its own, listed here.") 'muted #t))
+          (maui:list '(("Actor" "left") ("Machine" "left") ("Pair" "right") ("Game" "right") ("Moves" "right") ("Doing" "wide"))
+            (map-indexed
+              (lambda (i slot)
+                (list (number->string (+ i 1)) (machine-name (of (hash-map-ref slot 'data) 'machine))
+                  (number->string (+ 1 (hash-map-ref slot 'pair)))
+                  (string-append (number->string (hash-map-ref slot 'game)) " of 2")
+                  (number->string (length (of (hash-map-ref slot 'data) 'sans)))
+                  (if (playing-now? slot) "Playing" "Between games")))
+              slots)
+            'title "Actors"
+            'max-height 760
+            'flex 0))))
+
+    (defun activity-panel (s kind)
+      (let* ((view (and kind (view-of s kind))))
+        (ui:panel 'title "Running now"
+          (if (not view)
+            (ui:text "Nothing is running: no games and no engines." 'muted #t)
+            (let* ((config (view-ref view 'config)) (most (+ (of config 'at-once) (games-away s))) (busy (length (filter playing-now? (ui:get s 'slots))))
+                   (pairs (exact (/ (of (view-ref view 'summary) 'games) 2))) (total (run-total config)))
+              (list
+                (ui:text (string-append (if (string=? kind "sprt") "SPRT" "SPSA") ", run " (number->string (view-ref view 'id))))
+                (ui:progress "Games playing" 'value (min 1.0 (/ busy (* 1.0 most)))
+                  'detail (string-append (number->string busy) " of " (number->string most)))
+                (ui:progress "Pairs finished" 'value (/ (* 1.0 pairs) total)
+                  'detail (string-append (number->string pairs) " / " (number->string total)))
+                (ui:kv (list (cons "Games a minute" (number->string (exact (round (games-a-minute view)))))))))))))
+
+    (defun compute-view (s)
+      (let ((kind (job-kind s)))
+        (ui:row
+          (ui:column 'width 340 (settings-panel s)
+            (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f))
+          (ui:column (machines-panel s) (actors-panel s kind))
+          (ui:column 'width 400 (activity-panel s kind) (load-panel s)))))))

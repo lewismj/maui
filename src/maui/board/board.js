@@ -163,7 +163,7 @@ export default function mount(el, props, emit) {
     main.classList.toggle('click', clickable);
     main.tabIndex = clickable ? 0 : -1;
     main.setAttribute('role', clickable ? 'button' : 'img');
-    main.setAttribute('aria-label', `${props.white ?? 'White'} against ${props.black ?? 'Black'}${props.note ? `: ${props.note}` : ''}`);
+    main.setAttribute('aria-label', `${props.white || 'White'} against ${props.black || 'Black'}${props.note ? `: ${props.note}` : ''}`);
     white.name.textContent = props.white ?? '';
     black.name.textContent = props.black ?? '';
     drawBoard(props.squares);

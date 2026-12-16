@@ -9,12 +9,13 @@
 ;;;   eta run -- resume [run]      carry on with a run that was stopped
 ;;;   eta run -- runs              every saved run
 ;;;   eta run -- export [run]      a run's games as PGN
+;;;   eta run -- worker --engines DIR    lend this machine to another Maui
 ;;;   eta run -- help              every option
 
 (module maui
   (import std.core std.collections std.args std.fs std.io std.regex std.time common.core.text
     domain.sprt domain.spsa domain.clock domain.adjudicate actor.engine actor.game actor.jobs
-    actor.run data.store data.pgn ui.shell)
+    actor.machines actor.run actor.worker data.store data.pgn ui.shell)
   (begin
 
     (define specs
@@ -34,7 +35,11 @@
         (margin (--margin) int 20 ((help . "overrun forgiven, in ms")))
         (book (--book) string #f ((help . "EPD or PGN opening book")))
         (seed (--seed) int 1 ((help . "order of the openings; 0 for the book's own")))
-        (at-once (--concurrency) int 1 ((help . "games at once: fewer than the physical cores")))
+        (at-once (--concurrency) int #f ((help . "games at once here, 1 unless given; worker: half the processors")))
+        (machine (--machine) list () ((help . "address:port=games, a worker to play on too")))
+        (key (--key) string "maui.key" ((help . "file with the pass phrase shared with workers")))
+        (engines (--engines) string #f ((help . "worker: the folder of engines it may run")))
+        (listen (--listen) string "127.0.0.1:9100" ((help . "worker: where to wait for Maui")))
         (db (--db) string "maui.duckdb" ((help . "the file runs are saved in")))
         (pgn (--out) string #f ((help . "export: the file to write")))
         (full (--no-adjudication) flag)
@@ -127,14 +132,16 @@
     (defun common-config (kind opts)
       (let ((book (args:get opts 'book)))
         (unless (parse-limit (args:get opts 'tc)) (error (string-append "not a time control: " (args:get opts 'tc))))
-        (unless (> (args:get opts 'at-once) 0) (error "--concurrency must be at least 1"))
+        (unless (or (> (games-here opts) 0) (pair? (args:get opts 'machine))) (error "--concurrency must be at least 1 without --machine"))
         (list (cons 'kind kind)
           (cons 'tc (args:get opts 'tc))
           (cons 'margin (args:get opts 'margin))
           (cons 'rules (if (args:get opts 'full #f) no-rules default-rules))
           (cons 'book (and book (full-path book)))
           (cons 'seed (args:get opts 'seed))
-          (cons 'at-once (args:get opts 'at-once)))))
+          (cons 'at-once (games-here opts)))))
+
+    (defun games-here (opts) (or (args:get opts 'at-once) 1))
 
     (defun sprt-config (opts)
       (let* ((common (map name=value (args:get opts 'option)))
@@ -167,14 +174,32 @@
 
     ;; --- commands ------------------------------------------------------
 
-    (defun play (conn id config)
-      (announce id config (length (store-results conn id)))
-      (if (of config 'test) (play-sprt conn id (of config 'test)) (play-spsa conn id config)))
+    ;; Other machines to play on, as play-run! takes them.
+    (defun away (opts)
+      (list (full-path (args:get opts 'key))
+        (map
+          (lambda (text)
+            (let* ((m (name=value text)) (games (string->number (cdr m))))
+              (unless (and games (integer? games) (> games 0)) (error (string-append "expected address:port=games, not " text)))
+              (cons (check-address (car m)) (exact games))))
+          (args:get opts 'machine))
+        (lambda (address games text) (say "Machine " address ": " text))))
 
-    (defun play-sprt (conn id test)
+    (defun work (opts)
+      (let ((most (or (args:get opts 'at-once) cores)) (folder (full-path (needed opts 'engines "--engines"))))
+        (serve-worker! (args:get opts 'listen) (read-key (full-path (args:get opts 'key))) folder most
+          (lambda (name address)
+            (say "Worker " name " is waiting at " address "\n  at most " most " games at once, with engines from " folder
+              "\n  Ctrl+C ends it.")))))
+
+    (defun play (conn id config opts)
+      (announce id config (length (store-results conn id)))
+      (if (of config 'test) (play-sprt conn id (of config 'test) (away opts)) (play-spsa conn id config (away opts))))
+
+    (defun play-sprt (conn id test away)
       (let* ((earlier (* 2 (length (store-results conn id))))
              (report (lambda (tally) (report-sprt conn id tally test earlier)))
-             (r (play-run! conn id #f
+             (r (play-run! conn id #f away
                   (lambda (tally games spsa)
                     (report-pair tally games test)
                     (when (= 0 (modulo (tally-pairs tally) 10)) (report tally)))
@@ -183,9 +208,9 @@
         (report (cadr r))
         (say (case (car r) ((h1) "H1 accepted: the new engine is better") ((h0) "H0 accepted: no gain") (else "Undecided")))))
 
-    (defun play-spsa (conn id config)
+    (defun play-spsa (conn id config away)
       (let* ((params (parse-params (of config 'params)))
-             (r (play-run! conn id #f
+             (r (play-run! conn id #f away
                   (lambda (tally games spsa)
                     (say "Pair " (tally-pairs tally) " of " (run-total config) "  W/D/L " (tally-wdl tally))
                     (when (= 0 (modulo (tally-pairs tally) 10))
@@ -219,11 +244,11 @@
         (say "Wrote " (export-run! conn (of run 'id) (string-append "Maui run " number) (car names) (cadr names) path)
           " games to " path)))
 
-    (define jobs-known '("sprt" "spsa" "resume" "runs" "export"))
+    (define jobs-known '("sprt" "spsa" "resume" "runs" "export" "worker"))
 
     (defun run-job (conn job jobs opts config)
-      (cond (config (play conn (create-run! conn config (config-title config)) config))
-        ((string=? job "resume") (let ((run (chosen-run conn jobs #t))) (play conn (of run 'id) (of run 'config))))
+      (cond (config (play conn (create-run! conn config (config-title config)) config opts))
+        ((string=? job "resume") (let ((run (chosen-run conn jobs #t))) (play conn (of run 'id) (of run 'config) opts)))
         ((string=? job "runs") (list-runs conn))
         (else (export-games conn (chosen-run conn jobs #f) opts))))
 
@@ -236,6 +261,7 @@
           ((or (args:get opts 'help #f) (string=? job "help")) (say (args:help specs (join-with jobs-known "|"))))
           ((not (any? (lambda (j) (string=? j job)) jobs-known))
            (error (string-append "unknown command " job ": use " (join-with jobs-known ", "))))
+          ((string=? job "worker") (work opts))
           (else
             (let* ((config (cond ((string=? job "sprt") (sprt-config opts)) ((string=? job "spsa") (spsa-config opts)) (else #f)))
                    (conn (store-open (full-path (args:get opts 'db))))

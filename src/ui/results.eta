@@ -122,34 +122,67 @@
 
     (defun shown (p x) (if (param-integer? p) (fixed x 1) (fixed x 4)))
 
-    ;; Every parameter on one chart: steps of its own C_end from its start.
-    (defun values-chart (view params)
-      (let* ((history (reverse (cdr (view-ref view 'charted)))) (end (max 10 (if (null? history) 0 (car (car (cdr (view-ref view 'charted))))))))
-        (chart:plot
-          'title "Parameters"
-          'subtitle "How far each has moved from its start, in steps of its C_end"
-          'height 300
-          'x (chart:axis "Pairs" 'format "int" 'min 0 'max end)
-          'y (chart:axis "C_end steps" 'format "num" 'zero #t)
-          (map-indexed
-            (lambda (i p)
-              (chart:line (cons 0 (map car history))
-                (cons 0.0
-                  (map (lambda (h) (/ (- (list-ref (cdr h) i) (param-start p)) (* 1.0 (param-c-end p)))) history))
-                'label (param-name p) 'slot (modulo i 8) 'key (param-name p)))
-            params))))
+    ;; How far a value is from its parameter's start, in units of its C_end.
+    (defun moved (p v) (/ (- v (param-start p)) (* 1.0 (param-c-end p))))
+
+    ;; More lines than this cannot be told apart.
+    (define most-lines 8)
+
+    ;; The positions of the parameters to chart: all, or those that have moved
+    ;; furthest.
+    (defun charted-parameters (params now)
+      (let* ((all (map-indexed (lambda (i p) (cons i (abs (moved p (list-ref now i))))) params))
+             (rank (lambda (x) (length (filter (lambda (y) (or (> (cdr y) (cdr x)) (and (= (cdr y) (cdr x)) (< (car y) (car x))))) all)))))
+        (map car (filter (lambda (x) (< (rank x) most-lines)) all))))
+
+    ;; What the parameters were after each pair. One shows its value. Several
+    ;; have different ranges, so they share a chart as `moved` has them.
+    ;; `chosen` is the position of the one to show, or #f.
+    (defun values-chart (view params now chosen)
+      (let* ((history (reverse (cdr (view-ref view 'charted))))
+             (end (max 10 (if (null? history) 0 (car (car (cdr (view-ref view 'charted)))))))
+             (pairs (cons 0 (map car history)))
+             (x (chart:axis "Pairs" 'format "int" 'min 0 'max end))
+             (values-of (lambda (i) (cons (* 1.0 (param-start (list-ref params i))) (map (lambda (h) (list-ref (cdr h) i)) history))))
+             (one (if (null? (cdr params)) 0 chosen)))
+        (if one
+          (let* ((p (list-ref params one)) (start (* 1.0 (param-start p))))
+            (chart:plot
+              'title (param-name p)
+              'subtitle "The value after each pair"
+              'height 320
+              'x x
+              'y (chart:axis "Value" 'format "num")
+              (chart:line (list 0 end) (list start start) 'label "Start" 'width 1 'slot 7)
+              (chart:line pairs (values-of one) 'label "Now" 'slot 0)))
+          (let ((shown (charted-parameters params now)))
+            (chart:plot
+              'title (if (> (length params) most-lines) (string-append "The " (number->string most-lines) " parameters that moved most") "Parameters")
+              'subtitle "Change from the start; 1 is that parameter's C_end"
+              'height 320
+              'x x
+              'y (chart:axis "Change / C_end" 'format "num" 'zero #t)
+              (map-indexed
+                (lambda (line i)
+                  (let ((p (list-ref params i)))
+                    (chart:line pairs (map (lambda (v) (moved p v)) (values-of i)) 'label (param-name p) 'slot line 'key (param-name p))))
+                shown))))))
 
     (defun spsa-results (s view)
-      (let* ((u (view-ref view 'summary)) (params (parse-params (of (view-ref view 'config) 'params))) (now (of u 'now)))
+      (let* ((u (view-ref view 'summary)) (params (parse-params (of (view-ref view 'config) 'params))) (now (of u 'now))
+             (chosen (let ((c (ui:get s 'parameter))) (and c (< c (length params)) (pair? (cdr params)) c))))
         (list
-          (values-chart view params)
-          (maui:list '(("Parameter" "wide") ("Start" "right") ("Now" "right") ("Range" "right"))
+          (values-chart view params now chosen)
+          (maui:list '(("Parameter" "wide") ("Start" "right") ("Now" "right") ("Moved" "right"))
             (map2
               (lambda (p v)
                 (list (param-name p) (shown p (param-start p)) (shown p v)
-                  (string-append (number->string (param-min p)) " to " (number->string (param-max p)))))
+                  (string-append (if (> v (param-start p)) "+" "") (shown p (- v (param-start p))))))
               params now)
-            'title "Values"
+            'title (if (null? (cdr params)) "Values" "Values (click one to chart it)")
+            'selected chosen
+            'on-select (lambda (i) (ui:set! s 'parameter (if (equal? i chosen) #f i)))
+            'max-height 420
             'flex 0)
           (ui:panel 'title "Games"
             (ui:kv (append (list (cons "Games" (number->string (of u 'games))) (cons "Plus side won / drawn / lost" (wdl-text u))) (speed s "spsa" view))))
@@ -157,7 +190,7 @@
           (if (playing? s "spsa")
             #f
             (ui:panel 'title "Values to copy"
-              (ui:input "In the same format" 'multiline #t 'rows (max 2 (length params)) 'value (params->text params now)))))))
+              (ui:input "In the same format" 'multiline #t 'rows (max 2 (min 12 (length params))) 'value (params->text params now)))))))
 
     ;; --- saved runs ----------------------------------------------------
 

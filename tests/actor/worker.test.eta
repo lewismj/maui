@@ -1,0 +1,114 @@
+;;; tests/actor/worker.test.eta -- Playing on other machines, which here are
+;;; worker processes on this one.
+
+(module maui.worker.tests
+  (import std.test std.core std.collections std.actor std.actor.node std.actor.agent std.digest std.os std.process std.fs common.core.text
+    chess.rules domain.sprt domain.clock domain.adjudicate actor.engine actor.jobs actor.machines actor.match)
+  (begin
+
+    (define on-windows? (if (os:getenv "SystemRoot") #t #f))
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
+    (define engines (fs:path-join dir "engines"))
+    (define key "only for these tests")
+    (define key-path (fs:path-join dir "test.key"))
+
+    (defun write-file! (path text) (let ((p (open-output-file path))) (write-string text p) (close-port p)))
+
+    ;; The fake engine twice: here, and in a folder of the workers' engines.
+    (defun make-engine! (path)
+      (let ((script (fs:path-normalize (fs:path-join (current-directory) "tests" "fake_engine.eta"))))
+        (write-file! path
+          (if on-windows? (string-append "@etai \"" script "\"\r\n") (string-append "#!/bin/sh\nexec etai '" script "'\n")))
+        (unless on-windows? (process:run "chmod" (list "+x" path)))
+        path))
+    (define file (if on-windows? "lent.cmd" "lent.sh"))
+    (define engine
+      (begin
+        (for-each (lambda (d) (unless (file-exists? d) (fs:make-directory d))) (list dir engines (fs:path-join engines "new")))
+        (write-file! key-path (string-append key "\n"))
+        (make-engine! (fs:path-join engines "new" file))
+        (make-engine! (fs:path-join dir file))))
+
+    (defun source-folder (name) (folder-of (fs:module-source-path name)))
+    ;; A worker as (process . address).
+    (defun start-worker! (most)
+      (let* ((separator (if on-windows? ";" ":"))
+             (p (process:spawn "etai"
+                  (list "--path" (join-with (map (lambda (m) (folder-of (source-folder m))) '(actor.worker chess.rules std.core)) separator)
+                    "tests/worker.eta" "--" key engines (number->string most)) '())))
+        (cons p (process:read-line p 30000))))
+
+    (define one (start-worker! 1))
+    (define two (start-worker! 2))
+    (define files (list (cons engine (digest:sha256-file engine))))
+    (define said (vector '()))
+    (defun tell (address games text) (vector-set! said 0 (cons (cons address games) (vector-ref said 0))))
+    (defun never () #f)
+
+    (define test-refused
+      (make-test "a machine that cannot be used is explained"
+        (lambda ()
+          (let ((state (lambda (key-path address) (machine-state key-path (cons address 4)))) (bad (fs:path-join dir "bad.key")))
+            (write-file! bad "some other pass phrase\n")
+            (assert-equal "No answer: is the worker running, with this key and the same release of Eta?" (cdr (state bad (cdr one))))
+            (write-file! bad "short\n")
+            (assert-equal (string-append "The key in " bad " is too short: use 16 characters or more") (cdr (state bad (cdr one))))
+            (assert-equal "Not connected: the connection is not encrypted. On a private network, start Maui with ETA_NODE_INSECURE=1"
+              (cdr (state key-path "10.255.1.1:9100")))
+            (assert-equal 0 (car (state key-path "nonsense")))
+            ;; Asked for 4, and it plays at most 2.
+            (assert-equal 2 (car (state key-path (cdr two))))
+            (assert-equal '() (join-machines key-path (list (cons (cdr two) 2)) (list (cons engine "another checksum")) tell))
+            (assert-equal (list (cons (cdr two) 0)) (vector-ref said 0))))))
+
+    ;; What a worker says to a pair with these engine specs.
+    (defun answer (spec)
+      (spawn-on (car (car (nodes))) 'maui-pair
+        (list (self) 7 (list spec spec '(clock 0 20000 0) 0 default-rules (list chess:start-fen) #f)))
+      (receive-match (lambda (m) (and (pair? m) (eq? (car m) 'pair-failed))) 30000))
+
+    (defun ends-with? (end text)
+      (let ((from (- (string-length text) (string-length end)))) (and (>= from 0) (string=? end (substring text from (string-length text))))))
+
+    (define test-guarded
+      (make-test "a worker runs nothing from outside its folder"
+        (lambda ()
+          (let ((outside "a worker plays only with files from its engines folder") (ours (list 'file (string-append "new/" file))))
+            (for-each
+              (lambda (name) (assert-equal outside (caddr (answer (list "x" (list 'file name) '())))))
+              (list (string-append "../" file) "new/.." "C:/Windows/System32/cmd.exe" "/bin/sh" "a/b/c.exe" "..\\x.exe"))
+            (assert-equal "text of more than one line" (caddr (answer (list "x" ours '(("Behave" . "a\nquit"))))))
+            (assert-true (ends-with? "option File names something that is not in the worker's engines folder"
+                           (caddr (answer (list "x" ours '(("File" . "C:/Windows/win.ini")))))))))))
+
+    (define test-lost
+      (make-test "a run goes on when a machine is lost, and plays every pair once"
+        (lambda ()
+          (let* ((spec (make-spec "fake" engine '(("Hash" . "16") ("Threads" . "1"))))
+                 (places (join-machines key-path (list (cons (cdr one) 4) (cons (cdr two) 4)) files tell))
+                 (ids (vector '()))
+                 (r (run-sprt! spec spec (make-conditions (parse-limit "20+1") 0 default-rules #f 1 places #f) '(0.0 5.0 0.05 0.05) 8 '()
+                      (lambda (id tally games)
+                        (vector-set! ids 0 (cons id (vector-ref ids 0)))
+                        (when (= 2 (length (vector-ref ids 0))) (process:kill (car one))))
+                      never)))
+            (assert-equal 2 (length places))
+            (assert-equal 'undecided (car r))
+            (assert-equal 8 (tally-pairs (cdr r)))
+            (assert-true (every? (lambda (i) (member i (vector-ref ids 0))) '(0 1 2 3 4 5 6 7)))
+            (assert-equal (cons (cdr one) 0) (car (vector-ref said 0)))))))
+
+    (define test-none
+      (make-test "a run ends with the reason when no machine is left"
+        (lambda ()
+          (let* ((spec (make-spec "fake" engine '()))
+                 (places (join-machines key-path (list (cons (cdr two) 1)) files tell))
+                 (r (catch (run-sprt! spec spec (make-conditions (parse-limit "20+1") 0 default-rules #f 1 places #f) '(0.0 5.0 0.05 0.05) 8 '()
+                             (lambda (id tally games) (process:kill (car two)))
+                             never))))
+            (assert-equal "no machine is left to play on; the finished pairs are saved, and the run can be resumed" (error-text r))))))
+
+    (define suite (make-group "worker" (list test-refused test-guarded test-lost test-none)))
+    (print-tap (run suite))
+    (process:kill (car one))
+    (process:kill (car two))))

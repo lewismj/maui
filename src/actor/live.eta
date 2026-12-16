@@ -6,7 +6,7 @@
 ;;; sent for a game, so a fast match does not flood the watcher.
 
 (module actor.live
-  (import std.core std.collections std.actor std.time chess.rules)
+  (import std.core std.collections std.actor std.actor.node std.time chess.rules)
   (export live-start! live-move! live-end! fen->squares)
   (begin
 
@@ -33,6 +33,8 @@
       (+ (* 8 (- 8 (exact (string->number (substring text 1 2)))))
         (letter-index "abcdefgh" (substring text 0 1) 0)))
 
+    ;; evals has a move's score in centipawns for white, or #f for a move from
+    ;; the opening or without a score.
     ;; #(watcher pair game board evals sans last-sent first-move black-first?)
     ;; Returns #f, and everything below does nothing, without a watcher.
     (defun live-start! (watcher pair game opening clocks)
@@ -42,7 +44,7 @@
           (for-each
             (lambda (m)
               (vector-set! l 5 (cons (chess:san board m) (vector-ref l 5)))
-              (vector-set! l 4 (cons 0 (vector-ref l 4)))
+              (vector-set! l 4 (cons #f (vector-ref l 4)))
               (chess:play! board m))
             (cdr opening))
           (send-position! l #f clocks)
@@ -59,7 +61,7 @@
       (when l
         (let* ((board (vector-ref l 3)) (cp (centipawns score (eq? 'white (chess:turn board)))) (evals (vector-ref l 4)))
           (vector-set! l 5 (cons (chess:san board uci) (vector-ref l 5)))
-          (vector-set! l 4 (cons (or cp (if (null? evals) 0 (car evals))) evals))
+          (vector-set! l 4 (cons cp evals))
           (chess:play! board uci)
           (when (>= (- (time:monotonic-ms) (vector-ref l 6)) gap-ms) (send-position! l uci clocks)))))
 
@@ -68,7 +70,8 @@
       (vector-set! l 6 (time:monotonic-ms))
       (send (vector-ref l 0)
         (list 'live (vector-ref l 1) (vector-ref l 2)
-          (list (cons 'squares (fen->squares (chess:fen (vector-ref l 3))))
+          (list (cons 'machine (node-name))
+            (cons 'squares (fen->squares (chess:fen (vector-ref l 3))))
             (cons 'from (if uci (square-of (substring uci 0 2)) -1))
             (cons 'to (if uci (square-of (substring uci 2 4)) -1))
             (cons 'turn (chess:turn (vector-ref l 3)))

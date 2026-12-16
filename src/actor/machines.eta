@@ -1,0 +1,115 @@
+;;; actor/machines.eta -- Other machines to play on: connecting to their
+;;; workers (worker.eta) and starting pairs there.
+;;;
+;;; A machine is (address . games): where its worker listens, such as
+;;; "10.0.0.5:9100", and how many games it may play at once. Workers and Maui
+;;; prove themselves with the same key. Eta's connections are not encrypted,
+;;; so an address beyond this machine needs a private network and
+;;; ETA_NODE_INSECURE=1.
+
+(module actor.machines
+  (import std.core std.collections std.actor std.actor.node std.actor.agent std.fs std.os std.regex common.core.text
+    actor.match actor.worker)
+  (export read-key check-address machine-state join-machines)
+  (begin
+
+    ;; The key: the first line of a file.
+    (defun read-key (path)
+      (unless (file-exists? path)
+        (error (string-append "No key: put a long pass phrase in " path ", and the same file on each machine")))
+      (let ((key (read-cookie-file path)))
+        (if (< (string-length key) 16) (error (string-append "The key in " path " is too short: use 16 characters or more")) key)))
+
+    (defun check-address (address)
+      (if (regex:search "^[A-Za-z0-9._-]+:[0-9]{1,5}$" address)
+        address
+        (error (string-append "Expected an address such as 10.0.0.5:9100, not \"" address "\""))))
+
+    (defun beyond-here? (address) (not (regex:search "^(?:127\\.|localhost:)" address)))
+
+    (defun name-at (endpoint)
+      (let ((found (filter (lambda (n) (equal? endpoint (caddr n))) (nodes)))) (and (pair? found) (car (car found)))))
+
+    ;; The name of the worker at `address`, connecting to it if need be.
+    (defun connect! (address key)
+      (let ((endpoint (string-append "tcp://" (check-address address))))
+        (or (name-at endpoint)
+          (begin
+            (when (and (beyond-here? address) (not (os:getenv "ETA_NODE_INSECURE")))
+              (error "Not connected: the connection is not encrypted. On a private network, start Maui with ETA_NODE_INSECURE=1"))
+            (and (node-connect endpoint 'name (node-name) 'cookie key) (name-at endpoint)))
+          (error "No answer: is the worker running, with this key and the same release of Eta?"))))
+
+    ;; Ask a worker about `files`, ((name . sha256) ...). Returns its logical
+    ;; processors, its most games, and the files' names there.
+    (define check-ms 60000)
+    (defun ask (node files)
+      (let* ((pid (spawn-on node 'maui-check (list (self) files)))
+             (ref (monitor pid))
+             (m (receive-match
+                  (lambda (m)
+                    (and (pair? m)
+                      (or (and (eq? (car m) 'maui-checked) (equal? pid (cadr m)))
+                        (and (eq? (car m) 'DOWN) (equal? ref (cadr m))))))
+                  check-ms)))
+        (demonitor ref #t)
+        (cond ((not (and m (eq? (car m) 'maui-checked))) (error "The worker did not answer"))
+          ((not (= worker-protocol (caddr m))) (error "The worker is a different version of Maui"))
+          (else (drop 3 m)))))
+
+    ;; How a machine is, as (games . text): the games it can play at once, 0
+    ;; if it cannot be used.
+    (defun machine-state (key-path machine)
+      (let ((r (catch
+                 (let* ((node (connect! (car machine) (read-key key-path))) (answer (ask node '())))
+                   (ready node machine answer)))))
+        (if (and (pair? r) (number? (car r))) r (cons 0 (error-text r)))))
+
+    (defun ready (node machine answer)
+      (let ((games (min (cdr machine) (cadr answer))))
+        (cons games
+          (string-append "Ready: " node ", " (number->string (car answer)) " processors"
+            (if (< games (cdr machine)) (string-append ", at most " (number->string games) " games") "")))))
+
+    ;; --- playing there -------------------------------------------------
+
+    (defun last-part (path) (regex-match-group (regex:search "([^/\\\\]+)$" path) 1))
+
+    ;; A spec as worker.eta takes it. `there` is ((path . name there) ...); an
+    ;; option may name a file beside its engine.
+    (defun spec-there (there spec)
+      (let* ((path (cadr spec))
+             (at (lambda (p) (assoc-ref p there)))
+             (value
+               (lambda (v)
+                 (let ((name (and (not (string=? v "")) (or (at v) (at (fs:path-join (folder-of path) v))))))
+                   (if name (list 'file name) v)))))
+        (list (car spec) (list 'file (at path)) (map (lambda (o) (cons (car o) (value (cdr o)))) (caddr spec)))))
+
+    (defun pair-there (there pair)
+      (append (list (spec-there there (car pair)) (spec-there there (cadr pair))) (drop 2 pair)))
+
+    ;; Make a machine ready to play with `files`, ((path . sha256) ...).
+    (defun join! (key machine files tell)
+      (let* ((address (car machine))
+             (node (connect! address key))
+             (answer (ask node (map (lambda (f) (cons (last-part (car f)) (cdr f))) files)))
+             (there (map2 (lambda (f name) (cons (car f) name)) files (caddr answer)))
+             (missing (filter (lambda (t) (not (cdr t))) there))
+             (state (ready node machine answer)))
+        (unless (null? missing)
+          (error (string-append "Not used: its engines folder has no " (last-part (car (car missing))) " like the one here")))
+        (tell address (car state) (cdr state))
+        (make-place node (car state)
+          (lambda (id pair) (spawn-on node 'maui-pair (list (self) id (pair-there there pair))))
+          (lambda () (tell address 0 "Lost during the run; its unfinished games are played again elsewhere")))))
+
+    ;; The places to play on those machines that can be used (see match.eta).
+    ;; Calls (tell address games text) with how each one is, now and later.
+    (defun join-machines (key-path machines files tell)
+      (filter pair?
+        (map
+          (lambda (machine)
+            (let ((r (catch (cons 'ok (join! (read-key key-path) machine files tell)))))
+              (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (begin (tell (car machine) 0 (error-text r)) #f))))
+          machines)))))

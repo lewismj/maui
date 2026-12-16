@@ -1,0 +1,117 @@
+;;; actor/worker.eta -- Lends this machine to a Maui on another one.
+;;;
+;;; A worker does two things for whoever has its key: says whether it has a
+;;; file, and plays a pair of games. It runs only engines from the folder its
+;;; owner chose, and an engine's text options may only name files from there,
+;;; so the key is not a way to run other programs or to write other files.
+;;; The other side of this is machines.eta.
+
+(module actor.worker
+  (import std.core std.collections std.actor std.actor.node std.actor.agent std.digest std.fs std.os std.process std.regex
+    actor.match)
+  (export serve-worker! worker-protocol processors cores)
+  (begin
+
+    ;; Raise when the messages or a pair's data change.
+    (define worker-protocol 1)
+
+    (defun output-of (program)
+      (let ((r (catch (process:run-string program '()))))
+        (if (string? r) (let ((m (regex:search "\\S+" r))) (if m (regex-match-group m 0) #f)) #f)))
+
+    ;; Logical processors, and the cores taking two of them each.
+    (define processors
+      (let* ((v (os:getenv "NUMBER_OF_PROCESSORS")) (text (if (string? v) v (output-of "nproc")))
+             (n (and text (string->number text))))
+        (if n (max 1 (exact n)) 4)))
+    (define cores (max 1 (exact (floor (/ processors 2)))))
+
+    ;; --- files ---------------------------------------------------------
+
+    (defun a-file? (path) (and (file-exists? path) (not (fs:directory? path))))
+
+    ;; A file is known by its name below the folder, "engine.exe" or
+    ;; "folder/engine.exe", and nothing else is accepted.
+    (defun checked-name (name)
+      (if (and (string? name) (regex:search "^[^/\\\\:\r\n]+(?:/[^/\\\\:\r\n]+)?$" name) (not (regex:search "(?:^|/)\\.+(?:/|$)" name)))
+        name
+        (error "a worker plays only with files from its engines folder")))
+
+    (defun local-path (folder name)
+      (let ((path (fs:path-normalize (fs:path-join folder (checked-name name)))))
+        (if (a-file? path) path (error (string-append "the engines folder no longer has " name)))))
+
+    ;; The name of the file called `name` with this SHA-256, or #f.
+    (defun find-file (folder name sha)
+      (let ((names
+              (cons name
+                (map (lambda (d) (string-append d "/" name))
+                  (filter (lambda (d) (fs:directory? (fs:path-join folder d))) (as-list (fs:list-directory folder)))))))
+        (let loop ((left names))
+          (cond ((null? left) #f)
+            ((let ((path (fs:path-join folder (car left)))) (and (a-file? path) (string=? sha (digest:sha256-file path)))) (car left))
+            (else (loop (cdr left)))))))
+
+    (defun as-list (xs) (if (vector? xs) (vector->list xs) xs))
+
+    ;; Answers (maui-checked <this actor> protocol processors most names):
+    ;; `files` is ((name . sha256) ...), and `names` has each one's name here,
+    ;; or #f if it is missing.
+    (defun check (folder most reply-to files)
+      (send reply-to
+        (list 'maui-checked (self) worker-protocol processors most
+          (map (lambda (f) (checked-name (car f)) (find-file folder (car f) (cdr f))) files))))
+
+    ;; --- pairs ---------------------------------------------------------
+
+    (defun one-line (x) (if (and (string? x) (not (regex:search "[\r\n]" x))) x (error "text of more than one line")))
+
+    ;; A spec with this machine's paths. In the one sent, the path and those
+    ;; options that name a file are (file name). The last part lists the only
+    ;; texts that text options may be set to (see engine.eta).
+    (defun local-spec (folder spec)
+      (let* ((value (lambda (v) (if (pair? v) (local-path folder (cadr v)) (one-line v))))
+             (options (map (lambda (o) (cons (one-line (car o)) (value (cdr o)))) (caddr spec)))
+             (files (filter string? (map2 (lambda (sent here) (and (pair? (cdr sent)) (cdr here))) (caddr spec) options))))
+        (list (one-line (car spec)) (local-path folder (cadr (cadr spec))) options files)))
+
+    (defun local-pair (folder pair)
+      (let ((opening (list-ref pair 5)))
+        (for-each one-line opening)
+        (append (list (local-spec folder (car pair)) (local-spec folder (cadr pair))) (drop 2 pair))))
+
+    ;; Stop the pair played by `player` if `owner` goes away: the actor that
+    ;; asked for it, or its machine.
+    (defun guard! (owner player)
+      (spawn
+        (lambda ()
+          (let ((gone (monitor owner)) (over (monitor player)))
+            (let loop ()
+              (let ((m (receive-after 'wait)))
+                (cond ((not (and (pair? m) (eq? (car m) 'DOWN))) (loop))
+                  ((equal? (cadr m) over) #t)
+                  ((equal? (cadr m) gone) (send player 'stop) (loop))
+                  (else (loop)))))))))
+
+    (defun play (folder owner id pair)
+      (guard! owner (self))
+      (play-for! owner id (lambda () (local-pair folder pair))))
+
+    ;; Eta names a process at random, so this tells apart two workers on one
+    ;; machine.
+    (defun ending (name) (let ((n (string-length name))) (substring name (- n 4) n)))
+
+    ;; --- the worker ----------------------------------------------------
+
+    ;; Serve until stopped, playing at most `most` games at once with engines
+    ;; from `folder`. Calls (on-ready name address) once others can connect.
+    (defun serve-worker! (address key folder most on-ready)
+      (unless (fs:directory? folder) (error (string-append "no such folder: " folder)))
+      (let* ((name (string-append (or (output-of "hostname") "worker") "-" (ending (node-name))))
+             (bound (node-listen (string-append "tcp://" address) 'name name 'cookie key)))
+        (unless bound (error (string-append "cannot listen on " address)))
+        (on-ready name (substring bound 6 (string-length bound)))
+        (agent:serve
+          (list
+            (cons 'maui-check (lambda (reply-to files) (check folder most reply-to files)))
+            (cons 'maui-pair (lambda (owner id pair) (play folder owner id pair)))))))))

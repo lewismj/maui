@@ -5,6 +5,7 @@
 ;;;   ('job-pair view-pair)           a pair has finished
 ;;;   ('job-ended status)             'h1 'h0 'undecided 'done or 'stopped
 ;;;   ('job-failed text)
+;;;   ('machine address games text)   how another machine is (machines.eta)
 ;;; and the owner gets live.eta's messages straight from the games.
 
 (module actor.job
@@ -85,7 +86,7 @@
     ;; Engine figures cost a query, so they are read at most this often.
     (define stats-ms 2000)
 
-    (defun play-job (owner db id config)
+    (defun play-job (owner db id config key-path machines)
       (let ((conn (store-open db)))
         (let ((r (catch
                    (let* ((id (or id (create-run! conn config (config-title config))))
@@ -94,6 +95,7 @@
                           (asked (vector (time:monotonic-ms))))
                      (send owner (list 'job-started id view))
                      (let ((end (play-run! conn id owner
+                                  (list key-path machines (lambda (address games text) (send owner (list 'machine address games text))))
                                   (lambda (tally games spsa)
                                     (let ((s (summary config tally spsa)) (now (time:monotonic-ms)))
                                       (send owner
@@ -106,12 +108,13 @@
           (if (and (pair? r) (eq? (car r) 'job-ended)) r (list 'job-failed (error-text r))))))
 
     ;; Play a new run of `config`, or carry on with run `id`. `db` is the
-    ;; database's path, which must be closed. Returns the job's actor.
-    (defun start-job! (db id config)
+    ;; database's path, which must be closed; `machines` are the others to play
+    ;; on, with the key at `key-path`. Returns the job's actor.
+    (defun start-job! (db id config key-path machines)
       (let ((owner (self)))
         (spawn
           (lambda ()
-            (let ((r (catch (play-job owner db id config))))
+            (let ((r (catch (play-job owner db id config key-path machines))))
               (send owner
                 (if (and (pair? r) (or (eq? (car r) 'job-ended) (eq? (car r) 'job-failed)))
                   r

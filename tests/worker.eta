@@ -1,0 +1,10 @@
+;;; tests/worker.eta -- A worker in a process of its own, for worker.test.eta.
+;;; Arguments: key, engines folder, most games. Prints its address.
+
+(module maui.test.worker
+  (import std.core std.io std.os actor.worker)
+  (begin
+    (defun main ()
+      (let ((args (os:command-line-arguments)))
+        (serve-worker! "127.0.0.1:0" (car args) (cadr args) (string->number (caddr args))
+          (lambda (name address) (println address)))))))

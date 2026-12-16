@@ -4,7 +4,7 @@ Maui answers two questions about a chess engine: **is this version better than
 the last one?** (SPRT) and **which values should its parameters have?** (SPSA).
 Both play many short games, and you can watch them.
 
-To install Maui, see the [README](../README.md). Then start it:
+To install and build Maui, see the [README](../README.md). Then start it:
 
 ```
 eta run
@@ -23,6 +23,8 @@ The screenshots use builds of [tiki](https://github.com/lewismj/tiki).
 - [Reading the result](#reading-the-result)
 - [Saved runs](#saved-runs)
 - [SPSA: tuning parameters](#spsa-tuning-parameters)
+- [Compute: how much of the machine to use](#compute-how-much-of-the-machine-to-use)
+- [Playing on other machines](#playing-on-other-machines)
 - [When something goes wrong](#when-something-goes-wrong)
 
 ## SPRT: is the new engine better?
@@ -44,10 +46,10 @@ it, then do the same for *Base engine*, the version to beat.
 | **No gain**, **Gain** | The two answers the test decides between, in normalised Elo. 0 and 5 suit a small improvement. Bounds further apart finish much sooner, but only detect larger differences |
 | **Most games** | Stop here if there is still no answer |
 | **Time control** | `1+0.01` is 1 second plus 0.01 a move. Also `40/10`, `movetime=0.1`, `nodes=20000` and `depth=8` |
-| **Games at once** | Keep this below the number of physical cores, or the engines slow each other down |
+| **Games at once** | Turn the dial or type a number. The [Compute page](#compute-how-much-of-the-machine-to-use) sets how far it goes |
 | **Opening book** | Both engines play each opening, once with each colour |
 | **End decided games early** | Ends a game once both engines agree that it is won or drawn |
-| **UCI options** | For both engines, such as `Hash=16, Threads=1`. Options for only one engine go at the bottom |
+| **UCI options** | For both engines, as `Name=value, Name=value`. Options for only one engine go at the bottom. `Hash` and `Threads` come from the Compute page unless you give them here |
 | **Time margin** | How far an engine may overrun its clock before it loses |
 | **Opening order** | Another number gives another order; 0 keeps the book's own |
 
@@ -62,7 +64,9 @@ being played.
 
 ![Seven games at once](img/playing.png)
 
-Each board shows both clocks, the last move, and a bar for the evaluation. The
+The engines and the opening book are named above the boards. Each board shows
+the seconds left on both clocks, the last move, and a bar for
+the evaluation by the engine that moved last. The
 games are played in pairs: the same opening twice, with colours swapped.
 
 **Stop** ends the games in progress. Finished pairs are kept, and you can resume
@@ -74,8 +78,10 @@ Click a board to enlarge it.
 
 ![One game, enlarged](img/board.png)
 
-Beside the board are the moves, and below it the evaluation after each move, in
-pawns, from White's side. **Previous** and **Next** go through the other games;
+Beside the board are the moves. Below it, the chart has one line for each
+engine: what it thought of the position each time it moved, in pawns. Above 0 is
+better for White, whichever engine has White. Where the lines part, the engines
+disagree. **Previous** and **Next** go through the other games;
 **All boards** goes back.
 
 ## Reading the result
@@ -88,8 +94,8 @@ moves it up or down, and the test ends when it reaches a limit:
 - **H1 accepted**: the results fit the *Gain* bound better. Keep the change.
 - **H0 accepted**: the results fit the *No gain* bound better.
 
-Here H0 was accepted after 402 games: the new build is not 40 normalised Elo
-stronger at this time control. That does not show that the two are equal.
+Here H0 was accepted after 148 games: the new build is not 40 normalised Elo
+stronger at this time control. So few games say little more than that.
 
 | Figure | Meaning |
 |---|---|
@@ -127,23 +133,107 @@ Choose the engine and write one line for each parameter:
 name, int or float, start, min, max, C_end, R_end
 ```
 
-For example, `Move Overhead, int, 60, 0, 90, 15, 0.1`. The name must be a UCI
-option of the engine.
+For example:
+
+```
+LMR_QUIET_SCALE, int, 430, 200, 700, 25, 0.002
+RFP_MARGIN, int, 50, 20, 150, 6, 0.002
+```
+
+This is OpenBench's format, so a list made for it can be pasted as it is. Each
+name must be a UCI option of the engine. Engines normally keep such numbers to
+themselves, so most need a special build for tuning that offers them; Maui
+checks this before the run starts and says which are missing.
 
 | Value | Meaning |
 |---|---|
 | **C_end** | How far the value is moved for a trial at the end of the run: large enough to change how the engine plays |
-| **R_end** | How fast the values learn. OpenBench's usual value is 0.002; this example uses much more, because the run is so short |
+| **R_end** | How fast the values learn. OpenBench's usual value is 0.002 |
 
 **Iterations** is the number of steps and **Pairs in each** the pairs of games
 behind each step.
 
-The chart shows how far each parameter has moved from its start. At the end,
+The chart has a line for each parameter: how far it has moved from its start,
+divided by its C_end, since their ranges may be very different. With more than
+eight, it shows the eight that have moved most. Click a parameter under
+**Values** to chart its own values, and click it again to go back. A line that
+keeps going one way is learning something; one that wanders around its start is
+not. At the end,
 **Values to copy** has the tuned values in the same format.
 
 Treat them as a suggestion. A run as short as this one is mostly noise: use more
 iterations, then **confirm the result with an SPRT**. Choose the same engine as
 *New* and *Base*, and put the tuned values in *Options for the new engine only*.
+
+## Compute: how much of the machine to use
+
+![The Compute page during a run](img/compute.png)
+
+Open **Compute** from the home page. The settings are saved, and apply to the
+next run:
+
+- **Most games at once** is the top of the *Games at once* dial. It starts at
+  half the number of logical processors, which on most machines is the number of
+  cores.
+- **Threads** and **Hash for each engine** are the UCI options of those names.
+
+**What these settings allow** adds them up: the most a run could use, not what
+is in use now. It warns when engines would have to share cores: they then play
+slower, and may lose on time. Only one engine of a game thinks at a time, so a
+game needs the threads of one engine but the hash of two.
+
+**Running now** is live. While a run plays, **Actors** lists what each one is doing. Every pair of games
+has an actor of its own.
+
+## Playing on other machines
+
+A run can use other machines too. Each one runs a **worker**, and their boards
+appear beside the ones played here.
+
+1. Write a long pass phrase, at least 16 characters, in a file called
+   `maui.key`. Put it beside `maui.duckdb` on your own machine, and copy it to
+   the Maui folder on the other one. Treat it as a password.
+2. On the other machine, install Eta and Maui, put the engines in a folder, and
+   start the worker:
+
+   ```
+   eta run -- worker --engines engines --listen 10.0.0.5:9100 --concurrency 8
+   ```
+
+3. On the Compute page, type its address and how many games it may play, and
+   press **Add**. The list says whether it is ready, or why it is not.
+
+The next run uses every machine that is ready, as well as this one. From the
+command line, give `--machine 10.0.0.5:9100=8`, once for each machine, with
+`--concurrency 0` to play nothing here.
+
+Good to know:
+
+- **Engines are not copied.** The worker's folder, or a folder in it, must have
+  the same files as yours; Maui compares their SHA-256 first. So both machines
+  need the same operating system, and a processor that can run that build. The
+  opening book is needed only on your machine.
+- **Both games of a pair are played on one machine**, so a faster machine
+  favours neither engine. It does search deeper in the same time, though, so
+  use machines of similar speed, or `nodes=` in place of a clock.
+- **If a machine is lost**, its unfinished pairs are played again elsewhere. It
+  is used again from the next run. If Maui goes away, the workers stop their
+  games and wait.
+- **All machines need the same release of Eta.**
+
+### Security
+
+The pass phrase and the games travel without encryption, so workers listen only
+to their own machine unless you say otherwise. To use another one, either:
+
+- forward the port with SSH, and add it as `127.0.0.1:9100`:
+  `ssh -L 9100:127.0.0.1:9100 10.0.0.5`; or
+- use a private network such as WireGuard or Tailscale, and set
+  `ETA_NODE_INSECURE=1` on both machines before starting Maui and the worker.
+
+Never open the port to the internet. Someone with the pass phrase could send
+false results. They could not choose which programs run: a worker starts only
+engines from the folder you gave it.
 
 ## When something goes wrong
 

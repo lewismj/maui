@@ -11,17 +11,17 @@
   (begin
 
     ;; How games are played, for either job. `book` is a path or #f (the
-    ;; start position); seed 0 takes its openings in order. `watcher` is an
-    ;; actor to show the games to, or #f.
+    ;; start position); seed 0 takes its openings in order. `places` is where to
+    ;; play (match.eta); `watcher` is an actor to show the games to, or #f.
     (define-record-type %conditions
-      (make-conditions limit margin rules book seed at-once watcher)
+      (make-conditions limit margin rules book seed places watcher)
       conditions?
       (limit cond-limit)
       (margin cond-margin)
       (rules cond-rules)
       (book cond-book)
       (seed cond-seed)
-      (at-once cond-at-once)
+      (places cond-places)
       (watcher cond-watcher))
 
     (define openings-read 200)
@@ -99,7 +99,7 @@
              (end
                (if (not (eq? 'continue (vector-ref verdict 0)))
                  'ended
-                 (run-pairs! (cond-at-once conditions)
+                 (run-pairs! (cond-places conditions)
                    (lambda (id)
                      (cond ((>= id max-pairs) #f)
                        ((hash-map-ref played id #f) 'skip)
@@ -135,7 +135,7 @@
              ;; spsa, tally, and the trials being played, by pair
              (state (vector spsa (saved-tally saved) (hash-map)))
              (end
-               (run-pairs! (cond-at-once conditions)
+               (run-pairs! (cond-places conditions)
                  (lambda (id)
                    (cond ((>= id total) #f)
                      ((hash-map-ref played id #f) 'skip)

@@ -5,13 +5,14 @@
 ;;;   kind                         "sprt" or "spsa"
 ;;;   new, base                    SPRT: the engines' specs
 ;;;   engine                       SPSA: the engine's spec
-;;;   tc margin rules book seed at-once     how games are played
+;;;   tc margin rules book seed at-once     how games are played; at-once is
+;;;                                for this machine only
 ;;;   test pairs                   SPRT: (elo0 elo1 alpha beta), the most pairs
 ;;;   params iterations pairs-per  SPSA: OpenBench's input text, and the length
 
 (module actor.run
   (import std.core std.collections std.digest std.fs common.core.rng common.core.text
-    domain.clock domain.spsa domain.uci actor.engine actor.jobs data.store)
+    domain.clock domain.spsa domain.uci actor.engine actor.jobs actor.machines actor.match data.store)
   (export create-run! play-run! run-total side-names config-title with-defaults)
   (begin
 
@@ -42,9 +43,9 @@
     (defun config-title (config)
       (if (sprt? config) (join-with (side-names config) " v ") (file-name (spec-path (of config 'engine)))))
 
-    (defun conditions (config watcher)
+    (defun conditions (config places watcher)
       (make-conditions (parse-limit (of config 'tc)) (of config 'margin) (of config 'rules)
-        (of config 'book) (of config 'seed) (of config 'at-once) watcher))
+        (of config 'book) (of config 'seed) places watcher))
 
     ;; --- the files a result depends on ---------------------------------
 
@@ -59,11 +60,33 @@
           (let ((beside (fs:path-join (folder-of (spec-path spec)) value)))
             (cond ((a-file? value) value) ((a-file? beside) beside) (else #f))))))
 
+    ;; Why an engine with these options cannot be tuned by `params`, or #f.
+    (defun tuning-problem (options params)
+      (let* ((option (lambda (p) (filter (lambda (o) (string=? (option-name o) (param-name p))) options)))
+             (names (lambda (ps) (string-append (join-with (map param-name (take (min 5 (length ps)) ps)) ", ")
+                                   (if (> (length ps) 5) (string-append " and " (number->string (- (length ps) 5)) " more") ""))))
+             (missing (filter (lambda (p) (null? (option p))) params))
+             (outside
+               (filter
+                 (lambda (p)
+                   (let ((o (option p)))
+                     (and (pair? o) (eq? 'spin (option-type (car o)))
+                       (not (and (option-accepts? (car o) (number->string (exact (ceiling (param-min p)))))
+                              (option-accepts? (car o) (number->string (exact (floor (param-max p))))))))))
+                 params)))
+        (cond
+          ((pair? missing)
+           (string-append "the engine has no UCI option " (names missing) "; to be tuned, it must be a build that offers its parameters as UCI options"))
+          ((pair? outside) (string-append "the engine does not accept the whole range, min to max, of " (names outside)))
+          (else #f))))
+
     ;; Starts the engine once, so a wrong setting is found before any game.
-    (defun files-of (spec)
+    (defun files-of (spec params)
       (let* ((e (engine-start! spec))
+             (problem (tuning-problem (engine-options e) params))
              (options (filter (lambda (o) (eq? 'string (option-type o))) (engine-options e))))
         (engine-quit! e)
+        (when problem (error problem))
         (cons (spec-path spec) (filter string? (map (lambda (o) (option-file spec o)) options)))))
 
     (defun distinct (xs)
@@ -71,10 +94,10 @@
 
     ;; ((path . sha256) ...) of the engines, the files they use and the book.
     (defun fingerprints (config)
-      (let ((book (of config 'book)))
+      (let ((book (of config 'book)) (params (if (sprt? config) '() (parse-params (of config 'params)))))
         (when (and book (not (a-file? book))) (error (string-append "no such book: " book)))
         (map (lambda (p) (cons p (digest:sha256-file p)))
-          (distinct (append (apply append (map files-of (specs config))) (if book (list book) '()))))))
+          (distinct (append (apply append (map (lambda (spec) (files-of spec params)) (specs config))) (if book (list book) '()))))))
 
     (defun check-unchanged! (run)
       (let* ((now (fingerprints (of run 'config)))
@@ -94,9 +117,11 @@
     ;; Play run `id`, from where it stopped if it has games already. After
     ;; each pair calls (on-pair tally games spsa), spsa being #f in an SPRT.
     ;; `watcher` is an actor to show the games to (see live.eta), or #f.
+    ;; `away` is #f, or (key-path machines tell) to play on other machines too
+    ;; (see machines.eta).
     ;; Returns (status tally spsa). The status is 'h1, 'h0 or 'undecided
     ;; (SPRT), 'done (SPSA) or 'stopped; only a stopped run can be continued.
-    (defun play-run! (conn id watcher on-pair stop?)
+    (defun play-run! (conn id watcher away on-pair stop?)
       (let* ((run (or (store-run conn id) (error (string-append "there is no run " (number->string id)))))
              (config (of run 'config))
              (saved (store-results conn id)))
@@ -104,9 +129,19 @@
           (error (string-append "run " (number->string id) " is finished: " (of run 'status))))
         (check-unchanged! run)
         (store-finish-run! conn id "running")
-        (let ((result ((if (sprt? config) play-sprt! play-spsa!) conn id config (conditions config watcher) saved on-pair stop?)))
+        (let ((result
+                ((if (sprt? config) play-sprt! play-spsa!) conn id config (conditions config (places run away) watcher) saved on-pair stop?)))
           (store-finish-run! conn id (symbol->string (car result)))
           result)))
+
+    ;; Openings are read here, so other machines do not need the book.
+    (defun places (run away)
+      (let* ((config (of run 'config)) (book (of config 'book)) (games (of config 'at-once))
+             (others
+               (if away
+                 (join-machines (car away) (cadr away) (filter (lambda (f) (not (equal? book (car f)))) (of run 'files)) (caddr away))
+                 '())))
+        (append (if (> games 0) (list (here games)) '()) others)))
 
     (defun play-sprt! (conn id config conditions saved on-pair stop?)
       (let ((r (run-sprt! (of config 'new) (of config 'base) conditions (of config 'test)

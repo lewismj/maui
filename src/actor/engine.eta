@@ -23,6 +23,11 @@
     (define spec-name car)
     (define spec-path cadr)
     (define spec-options caddr)
+    ;; A spec that a worker plays for someone else (worker.eta) also has a
+    ;; list: the only texts that the engine's text options may be set to.
+    (defun text-allowed? (spec option value)
+      (or (null? (cdr (cdr (cdr spec)))) (not (eq? 'string (option-type option))) (string=? value "")
+        (any? (lambda (x) (string=? x value)) (list-ref spec 3))))
 
     (define start-ms 20000)
     (define ready-ms 20000)
@@ -76,6 +81,8 @@
           ((not option) (fail (engine-spec e) (string-append "has no option " name)))
           ((not (option-accepts? option value))
            (fail (engine-spec e) (string-append "option " name " does not accept " value)))
+          ((not (text-allowed? (engine-spec e) option value))
+           (fail (engine-spec e) (string-append "option " name " names something that is not in the worker's engines folder")))
           (else (say! e (setoption-command name value))))))
 
     ;; Run `thunk`; if it fails, stop the engine before passing the error on.

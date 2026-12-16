@@ -1,8 +1,8 @@
-;;; ui/shell.eta -- Maui's window: a home screen with a card for SPRT and one
-;;; for SPSA. Opening one shows its page, with a way back home.
+;;; ui/shell.eta -- Maui's window: a home screen with a card for SPRT, SPSA and
+;;; Compute. Opening one shows its page, with a way back home.
 
 (module ui.shell
-  (import std.core std.collections std.ui actor.run ui.session ui.setup ui.games ui.results ui.picker)
+  (import std.core std.collections std.ui actor.run ui.session ui.setup ui.games ui.results ui.picker ui.compute)
   (export run-maui maui-view)
   (begin
 
@@ -14,7 +14,10 @@
           "shield-check")
         (list "spsa" "SPSA"
           "Tune an engine's parameters by playing it against itself with slightly different values."
-          "settings")))
+          "settings")
+        (list "compute" "Compute"
+          "How many games may play at once, each engine's threads and hash, and what every actor is doing."
+          "cpu")))
 
     (defun section (kind) (find-section kind sections))
     (defun find-section (kind ss) (if (string=? kind (car (car ss))) (car ss) (find-section kind (cdr ss))))
@@ -23,18 +26,19 @@
 
     (define card-width 340)
 
+    (defun card (s sec)
+      (ui:card 'title (cadr sec) 'icon (list-ref sec 3) 'width card-width
+        'on-click (lambda (ev) (open-page! s (car sec)))
+        (ui:text (caddr sec) 'muted #t)))
+
     (defun home-view (s)
       (ui:column 'align "center"
         (ui:column 'width (+ card-width 12 card-width)
           (ui:heading "Maui")
           (ui:text "Test and tune chess engines" 'muted #t)
-          (ui:row 'flex 0
-            (map
-              (lambda (sec)
-                (ui:card 'title (cadr sec) 'icon (list-ref sec 3) 'width card-width
-                  'on-click (lambda (ev) (open-page! s (car sec)))
-                  (ui:text (caddr sec) 'muted #t)))
-              sections))
+          (ui:row 'flex 0 (map (lambda (sec) (card s sec)) (take 2 sections)))
+          (ui:divider)
+          (card s (section "compute"))
           (if (or (ui:get s 'failure) (ui:get s 'problem)) (ui:text (or (ui:get s 'failure) (ui:get s 'problem)) 'tone "critical") #f))))
 
     (defun page-view (s kind)
@@ -42,10 +46,12 @@
         (ui:row 'flex 0 'align "center"
           (ui:button "\x2190;" 'variant "highlight" 'on-click (lambda (ev) (open-page! s "home")))
           (ui:heading (cadr (section kind))))
-        (ui:row
-          (setup-view s kind)
-          (ui:column (if (ui:get s 'picker) (picker-view s) (list (games-view s kind) (runs-table s kind))))
-          (results-view s kind))))
+        (if (string=? kind "compute")
+          (compute-view s)
+          (ui:row
+            (setup-view s kind)
+            (ui:column (if (ui:get s 'picker) (picker-view s) (list (games-view s kind) (runs-table s kind))))
+            (results-view s kind)))))
 
     ;; The run being played, when its own page is not on screen.
     (defun progress-box (s)

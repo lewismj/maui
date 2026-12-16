@@ -3,7 +3,7 @@
 
 (module maui.ui
   (import std.core std.fs std.ui)
-  (export maui:board maui:list)
+  (export maui:board maui:list maui:dial)
   (begin
 
     ;; Each element's folder holds its script and what that loads, and nothing
@@ -13,6 +13,23 @@
 
     (ui:register-widget! 'maui/board (script "board" "board.js"))
     (ui:register-widget! 'maui/list (script "list" "list.js"))
+    (ui:register-widget! 'maui/dial (script "dial" "dial.js"))
+
+    ;; A whole number to turn or to type. Props: 'min, 'max, 'step, 'whole #t,
+    ;; 'value, 'log #t (equal turns multiply equally), 'hint (a line under the
+    ;; box) and 'on-change, called with the new number if it is in range.
+    (defun maui:dial (label . args)
+      (let* ((get (lambda (key) (cadr (member key args)))) (lo (get 'min)) (hi (get 'max)) (change (get 'on-change)))
+        (apply ui:node 'maui/dial 'label label
+          (append (without 'on-change args)
+            (list 'on-change
+              (lambda (ev)
+                (let ((v (ui:event-ref ev "value" #f)))
+                  (when (and (number? v) (= v (round v)) (>= v lo) (<= v hi)) (change (exact v))))))))))
+
+    (defun without (key args)
+      (cond ((null? args) '()) ((eq? key (car args)) (cdr (cdr args)))
+        (else (cons (car args) (cons (cadr args) (without key (cdr (cdr args))))))))
 
     ;; A chess board with its players. `squares` is 64 numbers (see
     ;; actor/live.eta). Props: 'from 'to (the last move's squares), 'white
