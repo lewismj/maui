@@ -1,1 +1,3 @@
 *.eta linguist-language=Lisp(Eta)
+# Bash on Windows needs these as they are.
+*.sh text eol=lf

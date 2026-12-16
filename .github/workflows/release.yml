@@ -1,0 +1,177 @@
+name: Release
+
+# Runs only when started by hand: Actions -> Release -> Run workflow.
+#
+# Builds the chess sidecar on Windows and Linux, puts both into one zip with
+# the source, then installs that zip on each system and runs the tests. The
+# zip is kept with the run. With "Draft a release" ticked it is also put on a
+# draft release for the version in eta.toml, for you to check and publish.
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Draft a release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # The Eta release to build and test with.
+  ETA_VERSION: 0.4.3
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sidecar:
+    name: Sidecar (${{ matrix.os }})
+    strategy:
+      matrix:
+        include:
+          # Eta's SDK is built with Visual Studio 2026; an older one may not link it.
+          - os: windows-2025-vs2026
+            triplet: x64-windows
+          # What Eta's Linux releases are built on.
+          - os: ubuntu-22.04
+            triplet: x64-linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      # The compiler and C++ library that Eta's Linux releases are built with.
+      - name: Install Clang 19
+        if: runner.os == 'Linux'
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main" | sudo tee /etc/apt/sources.list.d/llvm-19.list
+          sudo apt-get update
+          sudo apt-get install -y clang-19 libstdc++-13-dev
+          echo "CC=clang-19" >> "$GITHUB_ENV"
+          echo "CXX=clang++-19" >> "$GITHUB_ENV"
+
+      - name: Install Eta and its SDK
+        run: bash .github/get-eta.sh sdk
+
+      - name: Install Boost's headers
+        run: |
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          cd "$RUNNER_TEMP/vcpkg"
+          if [ "$RUNNER_OS" = Windows ]; then ./bootstrap-vcpkg.bat -disableMetrics; else ./bootstrap-vcpkg.sh -disableMetrics; fi
+          ./vcpkg install --vcpkg-root . boost-unordered:${{ matrix.triplet }}
+
+      - name: Build
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            generator=(-G "Visual Studio 18 2026" -A x64) temp=$(cygpath -m "$RUNNER_TEMP")
+          else
+            generator=(-G Ninja -DCMAKE_BUILD_TYPE=Release) temp=$RUNNER_TEMP
+          fi
+          cmake -S native/chess -B native/chess/build "${generator[@]}" \
+            -DCMAKE_PREFIX_PATH="$ETA_PREFIX" \
+            -DCMAKE_TOOLCHAIN_FILE="$temp/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          cmake --build native/chess/build --config Release
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: sidecar-${{ runner.os }}
+          path: native/chess/libs/
+          if-no-files-found: error
+
+  package:
+    name: Package
+    needs: sidecar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: sidecar-*
+          path: native/chess/libs
+          merge-multiple: true
+
+      - name: Package
+        id: package
+        run: |
+          version=$(bash .github/package.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: maui
+          path: dist/
+
+  # What someone who downloads the zip does.
+  test:
+    name: Test (${{ matrix.os }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025-vs2026, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      FOLDER: maui-${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: maui
+          path: dist
+
+      - name: Install Eta
+        run: bash .github/get-eta.sh
+
+      - name: Install Maui from the zip
+        run: |
+          cd dist
+          unzip -q "$FOLDER.zip"
+          cd "$FOLDER"
+          eta update
+          eta build
+          eta run --quiet -- help
+
+      - name: Test
+        working-directory: dist/maui-${{ needs.package.outputs.version }}
+        run: eta test
+
+  draft:
+    name: Draft the release
+    if: inputs.draft
+    needs: [package, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: maui
+          path: dist
+
+      - name: Draft the release
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "::error::v$VERSION has a release already. Raise the version in eta.toml, or delete that release."
+            exit 1
+          fi
+          printf '%s\n' \
+            "\`maui-$VERSION.zip\` is for Windows x64 and Linux x64, and has the chess library ready built, so no compiler is needed. Install Eta $ETA_VERSION, unpack the zip, and in its folder run:" \
+            "" '```' "eta update" "eta build" "eta run" '```' > notes.md
+          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "Maui $VERSION" \
+            --notes-file notes.md --generate-notes dist/*

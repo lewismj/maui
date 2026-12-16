@@ -14,6 +14,9 @@
 native/chess/build*/
 native/chess/libs/
 
+# Release zips (.github/package.sh)
+/dist/
+
 # The pass phrase shared with workers
 *.key
 

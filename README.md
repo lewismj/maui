@@ -19,18 +19,34 @@ written in [Eta](https://github.com/lewismj/eta).
 - **Saved runs**: every finished pair of games is saved, so a run can be
   stopped, resumed, exported as PGN or deleted.
 
-**New here? Read [the guide](docs/guide.md)**, which goes through a run step by
-step, with screenshots.
+![A round robin between four engines, with its standings](docs/img/match.png)
+
+**New here? Read [the guide](docs/guide.md)**, which goes through each kind of
+run step by step, with screenshots.
 
 ## Install
 
-Maui has been built and tested on Windows x64. Linux is not tested yet.
+Maui runs on Windows x64 and on Linux x64, where Eta needs Ubuntu 24.04 or a
+system as new.
 
-You need:
+**From a release**, no compiler is needed. Install
+[Eta 0.4.3](https://github.com/lewismj/eta/releases) or a later 0.4 release, and
+git. Then unpack `maui-<version>.zip` from
+[Maui's releases](https://github.com/lewismj/maui/releases) and, in its folder,
+run:
+
+```
+eta update
+eta build
+eta run
+```
+
+Go on to [step 6](#6-play-something). **To build Maui yourself**, follow all the
+steps. You need:
 
 - **Eta 0.4.3** or a later 0.4 release, and the **Eta SDK** of the same version
-- **CMake 3.28** or later, **Ninja** and a **C++23 compiler** (Visual Studio on
-  Windows)
+- **CMake 3.28** or later, **Ninja** and a **C++23 compiler**: Visual Studio 2026
+  on Windows, Clang 19 on Linux
 - **Boost 1.88** or later; only its headers are used
 - **git**
 
@@ -89,6 +105,14 @@ eta run
 `eta build` compiles all of Maui in release mode. `eta run` opens it in your
 browser. Build again after you change or update the source.
 
+### 6. Play something
+
+You need at least one UCI engine, and ideally an opening book (EPD or PGN):
+without one, every game starts from the same position. For a quick first look,
+open **Match**, press **Add engines...** and click two engines, choose the book,
+set *Games for each pairing* to 20, and press **Start**. Click a board to
+enlarge it.
+
 ### If something goes wrong
 
 | Message | What to do |
@@ -103,14 +127,20 @@ The same runs can be played from the command line, and opened in the app later:
 
 ```
 eta run -- sprt --new new.exe --base old.exe --book openings.epd --concurrency 4
-eta run -- spsa --engine engine.exe --params params.txt --iterations 200
-eta run -- match --engine a.exe --opponent b.exe --opponent c.exe --format round-robin --games 100
-eta run -- runs
-eta run -- resume 3
-eta run -- export 3
-eta run -- worker --engines engines
-eta run -- help
+eta run -- spsa --engine engine.exe --params params.txt --book openings.epd --iterations 200
+eta run -- match --engine a.exe --opponent b.exe --opponent c.exe --book openings.epd --games 100
 ```
+
+A match is a gauntlet, in which `--engine` plays each `--opponent`; add
+`--format round-robin` for all against all. The other commands are:
+
+| Command | What it does |
+|---|---|
+| `eta run -- runs` | Lists the saved runs, with their numbers |
+| `eta run -- resume 3` | Carries on with run 3; without a number, the newest unfinished run |
+| `eta run -- export 3` | Writes the games of run 3 to `run-3.pgn` |
+| `eta run -- worker --engines engines` | Lets another Maui play games on this machine; [set it up](docs/guide.md#playing-on-other-machines) first |
+| `eta run -- help` | Lists every option |
 
 Runs are saved in `maui.duckdb` in the current folder; `--db` names another
 file.
@@ -123,6 +153,14 @@ eta test
 
 This takes a minute or two. The tests play real games, using a stand-in engine
 written in Eta, so no chess engine is needed.
+
+## Releases
+
+Nothing is built automatically. To make a release, raise `version` in
+`eta.toml`, push, and on GitHub choose **Actions**, **Release**, **Run
+workflow**. It builds the chess sidecar for Windows and Linux, makes one zip for
+both, and runs the tests from that zip on each. Tick **Draft a release** to get a
+draft to check and publish; otherwise the zip is only kept with the run.
 
 ## Layout
 
