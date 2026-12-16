@@ -1,0 +1,57 @@
+;;; tools/replay_pgns.eta -- Replay every PGN in a folder through the chess
+;;; sidecar: each move must be legal, and games that ended by the rules must
+;;; end the same way here. A local check for large collections.
+;;;
+;;; Run:  set MAUI_PGN_DIR=<folder>  then  eta run tools/replay_pgns.eta
+
+(module replay-pgns
+  (import std.core std.collections std.fs std.regex std.time chess.rules)
+  (begin
+
+    (define dir (getenv "MAUI_PGN_DIR"))
+    (define batch 500)
+
+    (define endings
+      (map (lambda (e) (cons (regex:compile (car e)) (cdr e)))
+        '(("mates" . checkmate) ("3-fold repetition" . repetition) ("fifty moves" . fifty-moves)
+          ("insufficient" . insufficient-material) ("stalemate" . stalemate))))
+
+    (defun recorded-ending (comment)
+      (let loop ((es endings))
+        (cond ((null? es) #f) ((regex:search (car (car es)) comment) (cdr (car es))) (else (loop (cdr es))))))
+
+    ;; #f, or what is wrong.
+    (defun problem (game)
+      (let ((b (chess:board (pgn-fen game))) (expected (recorded-ending (pgn-last-comment game))))
+        (cond ((pgn-error game) (pgn-error game))
+          ((not (every? (lambda (m) (chess:play! b m)) (pgn-moves game))) "illegal move")
+          ((and expected (not (eq? expected (chess:status b))))
+           (string-append "ended " (symbol->string (chess:status b)) ", recorded as " (pgn-last-comment game)))
+          (else #f))))
+
+    (define totals (vector 0 0 0))
+    (defun bump! (i n) (vector-set! totals i (+ n (vector-ref totals i))))
+
+    (defun replay-file (path)
+      (let loop ((skip 0))
+        (let ((games (chess:read-pgn path skip batch)))
+          (for-each
+            (lambda (g)
+              (bump! 0 1)
+              (bump! 1 (length (pgn-moves g)))
+              (let ((p (problem g)))
+                (when p
+                  (bump! 2 1)
+                  (when (<= (vector-ref totals 2) 20)
+                    (for-each display (list path " round " (pgn-header g "Round") ": " p "\n"))))))
+            games)
+          (when (= (length games) batch) (loop (+ skip batch))))))
+
+    (unless dir (error "set MAUI_PGN_DIR to a folder of .pgn files"))
+    (define t0 (time:monotonic-ms))
+    (for-each
+      (lambda (name) (when (regex:search "\\.pgn$" name) (replay-file (fs:path-join dir name))))
+      (fs:list-directory dir))
+    (for-each display
+      (list (vector-ref totals 0) " games, " (vector-ref totals 1) " moves, " (vector-ref totals 2)
+        " problems, " (/ (- (time:monotonic-ms) t0) 1000.0) " s\n"))))

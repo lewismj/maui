@@ -1,0 +1,138 @@
+;;; domain/uci.eta -- The text of the UCI protocol: options, search reports
+;;; and scores.
+
+(module domain.uci
+  (import std.core std.collections std.regex)
+  (export uci-line-kind
+    parse-option
+    option-name
+    option-type
+    option-default
+    option-min
+    option-max
+    option-choices
+    option-accepts?
+    parse-info
+    parse-bestmove
+    score->text
+    position-command
+    setoption-command)
+  (begin
+
+    ;; Patterns are strings, not compiled: a compiled one cannot be copied into
+    ;; a new actor, and Eta caches these anyway.
+    (define space "\\s+")
+
+    (defun words (line) (filter (lambda (w) (not (string=? w ""))) (vector->list (regex:split space line))))
+
+    (defun starts-with? (line start)
+      (let ((n (string-length start))) (and (>= (string-length line) n) (string=? start (substring line 0 n)))))
+
+    ;; What a line from an engine is, without parsing it: an engine can send
+    ;; thousands of info lines a second while its clock runs.
+    (defun uci-line-kind (line)
+      (cond ((starts-with? line "info ") (if (starts-with? line "info string") 'other 'info))
+        ((starts-with? line "bestmove") 'bestmove)
+        ((starts-with? line "option ") 'option)
+        ((starts-with? line "id ") 'id)
+        ((starts-with? line "uciok") 'uciok)
+        ((starts-with? line "readyok") 'readyok)
+        (else 'other)))
+
+    ;; --- options -------------------------------------------------------
+
+    (define option-form "^option\\s+name\\s+(.+?)\\s+type\\s+(check|spin|combo|button|string)\\b\\s*(.*)$")
+    (define string-default "^default\\s*(.*)$")
+    (define choice-form "\\bvar\\s+(.+?)(?=\\s+(?:var|default)\\b|\\s*$)")
+    (define combo-default "\\bdefault\\s+(.+?)(?=\\s+var\\b|\\s*$)")
+
+    (define-record-type %option
+      (make-option name type default min max choices)
+      option?
+      (name option-name)
+      (type option-type)
+      (default option-default)
+      (min option-min)
+      (max option-max)
+      (choices option-choices))
+
+    ;; The word after `key`, or #f.
+    (defun word-after (ws key)
+      (cond ((or (null? ws) (null? (cdr ws))) #f) ((string=? (car ws) key) (cadr ws)) (else (word-after (cdr ws) key))))
+
+    (defun number-after (ws key) (let ((w (word-after ws key))) (and w (string->number w))))
+
+    ;; An `option` line, or #f if it makes no sense.
+    (defun parse-option (line)
+      (let ((m (regex:search option-form line)))
+        (and m
+          (let* ((name (regex-match-group m 1))
+                 (type (string->symbol (regex-match-group m 2)))
+                 (rest (or (regex-match-group m 3) ""))
+                 (ws (words rest)))
+            (case type
+              ((spin) (make-option name type (number-after ws "default") (number-after ws "min") (number-after ws "max") '()))
+              ((check) (make-option name type (equal? "true" (word-after ws "default")) #f #f '()))
+              ((combo)
+               (let ((d (regex:search combo-default rest)))
+                 (make-option name type (if d (regex-match-group d 1) "") #f #f
+                   (map (lambda (c) (regex-match-group c 1)) (let ((found (regex:find-all choice-form rest))) (if (vector? found) (vector->list found) found))))))
+              ((string)
+               (let* ((d (regex:search string-default rest)) (v (if d (or (regex-match-group d 1) "") "")))
+                 (make-option name type (if (string=? v "<empty>") "" v) #f #f '())))
+              (else (make-option name type "" #f #f '())))))))
+
+    ;; Whether the engine's own description allows this value (a string).
+    (defun option-accepts? (option value)
+      (case (option-type option)
+        ((spin)
+         (let ((n (string->number value)))
+           (and n (integer? n)
+             (or (not (option-min option)) (>= n (option-min option)))
+             (or (not (option-max option)) (<= n (option-max option))))))
+        ((check) (or (string=? value "true") (string=? value "false")))
+        ((combo) (any? (lambda (c) (string=? c value)) (option-choices option)))
+        ((string) #t)
+        (else #f)))
+
+    (defun setoption-command (name value) (string-append "setoption name " name " value " value))
+
+    ;; --- search --------------------------------------------------------
+
+    ;; The useful parts of an `info` line, as an alist with the keys depth,
+    ;; seldepth, multipv, score, nodes, nps, time, hashfull and pv (those
+    ;; that were sent). A score is ('cp n) or ('mate n), from the mover's side.
+    (defun parse-info (line)
+      (let loop ((ws (cdr (words line))) (out '()))
+        (cond ((null? ws) (reverse out))
+          ((string=? (car ws) "pv") (reverse (cons (cons 'pv (cdr ws)) out)))
+          ((null? (cdr ws)) (reverse out))
+          ((and (string=? (car ws) "score") (pair? (cdr (cdr ws))))
+           (let ((n (string->number (caddr ws))) (kind (cadr ws)))
+             (loop
+               (drop 3 ws)
+               (if (and n (or (string=? kind "cp") (string=? kind "mate")))
+                 (cons (list 'score (string->symbol kind) n) out)
+                 out))))
+          ((any? (lambda (k) (string=? k (car ws))) '("depth" "seldepth" "multipv" "nodes" "nps" "time" "hashfull"))
+           (let ((n (string->number (cadr ws))))
+             (loop (cdr (cdr ws)) (if n (cons (cons (string->symbol (car ws)) n) out) out))))
+          (else (loop (cdr ws) out)))))
+
+    ;; The move of a `bestmove` line, or #f if there is none.
+    (defun parse-bestmove (line)
+      (let ((ws (words line)))
+        (and (pair? (cdr ws)) (not (string=? (cadr ws) "(none)")) (not (string=? (cadr ws) "0000")) (cadr ws))))
+
+    (defun score->text (score)
+      (if (eq? (car score) 'mate)
+        (string-append "#" (number->string (cadr score)))
+        (let* ((cp (cadr score)) (size (abs cp)) (rest (modulo size 100)))
+          (string-append
+            (cond ((> cp 0) "+") ((< cp 0) "-") (else ""))
+            (number->string (exact (floor (/ size 100))))
+            (if (< rest 10) ".0" ".")
+            (number->string rest)))))
+
+    (defun position-command (fen moves)
+      (string-append "position fen " fen (if (null? moves) "" (string-append " moves " (join-with moves " ")))))))

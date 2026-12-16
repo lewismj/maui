@@ -1,0 +1,138 @@
+;;; domain/sprt.eta -- The sequential probability ratio test on game pairs.
+;;;
+;;; Both games of a pair use one opening with colours swapped, so a pair
+;;; scores 0, 1/2, 1, 1 1/2 or 2 for the engine under test. `counts` is a list
+;;; of five: how many pairs gave each score, lowest first (fastchess prints it
+;;; as Ptnml). Bounds are in normalised Elo, as fastchess's
+;;; model=normalized; its logs are the tests for these numbers.
+
+(module domain.sprt
+  (import std.core std.collections std.stats)
+  (export no-pairs
+    add-pair
+    pair-total
+    sprt-llr
+    sprt-limits
+    sprt-verdict
+    elo-estimate
+    nelo-estimate
+    los
+    level-share
+    pairs-ratio)
+  (begin
+
+    (define no-pairs '(0 0 0 0 0))
+
+    ;; One more pair of score `s`, in half points (0 to 4).
+    (defun add-pair (counts s) (map-indexed (lambda (i n) (if (= i s) (+ n 1) n)) counts))
+
+    (defun pair-total (counts) (foldl + 0 counts))
+
+    ;; Elo per unit of (mean - 1/2) / sd, for single games.
+    (define nelo-scale (/ 800.0 (log 10.0)))
+    (define root2 (sqrt 2.0))
+    (define z95 1.959963984540054)
+
+    (define scores '(0.0 0.25 0.5 0.75 1.0))
+
+    (defun dot (xs ys)
+      (let loop ((xs xs) (ys ys) (acc 0.0))
+        (if (null? xs) acc (loop (cdr xs) (cdr ys) (+ acc (* (car xs) (car ys)))))))
+
+    (defun mean-of (p) (dot p scores))
+    (defun variance-of (p mean)
+      (let loop ((p p) (s scores) (acc 0.0))
+        (if (null? p)
+          acc
+          (let ((d (- (car s) mean))) (loop (cdr p) (cdr s) (+ acc (* (car p) d d)))))))
+
+    (defun shares (counts) (let ((n (* 1.0 (pair-total counts)))) (map (lambda (c) (/ c n)) counts)))
+
+    ;; Where f, which falls from positive to negative on (lo, hi), is zero.
+    (defun falling-root (f lo hi)
+      (let loop ((lo lo) (hi hi) (i 0))
+        (let ((mid (/ (+ lo hi) 2.0)))
+          (cond ((= i 60) mid) ((> (f mid) 0.0) (loop mid hi (+ i 1))) (else (loop lo mid (+ i 1)))))))
+
+    ;; The distribution nearest to the observed shares `p` (the maximum
+    ;; likelihood one) among those with (mean - 1/2) / sd = t. The condition
+    ;; is not linear in the distribution, so linearise it around the last
+    ;; answer q and repeat until q stops moving.
+    (defun most-likely (p t)
+      (let again ((q '(0.2 0.2 0.2 0.2 0.2)) (round 0))
+        (let* ((m (mean-of q))
+               (sd (sqrt (variance-of q m)))
+               (g (map
+                    (lambda (s) (let ((z (/ (- s m) sd))) (- s 0.5 (* 0.5 t sd (+ 1.0 (* z z))))))
+                    scores))
+               (lo (/ -1.0 (foldl max (car g) g)))
+               (hi (/ -1.0 (foldl min (car g) g)))
+               (slope (lambda (x)
+                        (let loop ((p p) (g g) (acc 0.0))
+                          (if (null? p)
+                            acc
+                            (loop (cdr p) (cdr g) (+ acc (/ (* (car p) (car g)) (+ 1.0 (* x (car g))))))))))
+               (x (falling-root slope lo hi))
+               (next (map2 (lambda (pi gi) (/ pi (+ 1.0 (* x gi)))) p g))
+               (moved (foldl max 0.0 (map2 (lambda (a b) (abs (- a b))) q next))))
+          (if (or (< moved 1e-9) (= round 30)) next (again next (+ round 1))))))
+
+    ;; The log likelihood ratio of "elo1 better" against "elo0 better". 0
+    ;; before the first pair. A score that has not happened yet counts as a
+    ;; thousandth of a pair, so no share is zero.
+    (defun sprt-llr (counts elo0 elo1)
+      (if (= 0 (pair-total counts))
+        0.0
+        (let* ((filled (map (lambda (c) (if (= c 0) 0.001 c)) counts))
+               (p (shares filled))
+               (at (lambda (elo) (most-likely p (/ (* elo root2) nelo-scale))))
+               (q0 (at elo0))
+               (q1 (at elo1)))
+          (* (pair-total filled)
+            (let loop ((p p) (q0 q0) (q1 q1) (acc 0.0))
+              (if (null? p)
+                acc
+                (loop (cdr p) (cdr q0) (cdr q1) (+ acc (* (car p) (log (/ (car q1) (car q0))))))))))))
+
+    ;; (lower . upper): the test ends when the ratio reaches either.
+    (defun sprt-limits (alpha beta)
+      (cons (log (/ beta (- 1.0 alpha))) (log (/ (- 1.0 beta) alpha))))
+
+    ;; 'h1 (better by about elo1), 'h0 (no better than elo0) or 'continue.
+    (defun sprt-verdict (counts elo0 elo1 alpha beta)
+      (let ((llr (sprt-llr counts elo0 elo1)) (limits (sprt-limits alpha beta)))
+        (cond ((>= llr (cdr limits)) 'h1) ((<= llr (car limits)) 'h0) (else 'continue))))
+
+    (defun score->elo (s)
+      (let ((s (max 1e-6 (min 0.999999 s)))) (* -400.0 (/ (log (- (/ 1.0 s) 1.0)) (log 10.0)))))
+
+    ;; (estimate . half width of the 95% interval); #f before two pairs.
+    (defun elo-estimate (counts)
+      (let ((n (pair-total counts)))
+        (and (>= n 2)
+          (let* ((p (shares counts))
+                 (m (mean-of p))
+                 (half (* z95 (sqrt (/ (variance-of p m) n)))))
+            (cons (score->elo m) (/ (- (score->elo (+ m half)) (score->elo (- m half))) 2.0))))))
+
+    ;; The same in normalised Elo; #f also while every pair scored alike.
+    (defun nelo-estimate (counts)
+      (let ((n (pair-total counts)))
+        (and (>= n 2)
+          (let* ((p (shares counts)) (m (mean-of p)) (sd (sqrt (variance-of p m))))
+            (and (> sd 0.0)
+              (cons (/ (* nelo-scale (- m 0.5)) (* sd root2)) (/ (* nelo-scale z95) (* root2 (sqrt n)))))))))
+
+    ;; The chance that the engine under test is the stronger, 0 to 1.
+    (defun los (counts)
+      (let ((e (nelo-estimate counts)))
+        (if e (stats:t-cdf (/ (* z95 (car e)) (cdr e)) 1000000) 0.5)))
+
+    ;; The share of pairs that ended level; fastchess's DrawRatio.
+    (defun level-share (counts)
+      (let ((n (pair-total counts))) (if (= n 0) 0.0 (/ (* 1.0 (caddr counts)) n))))
+
+    ;; Pairs won for each pair lost, or #f while none is lost.
+    (defun pairs-ratio (counts)
+      (let ((lost (+ (car counts) (cadr counts))))
+        (and (> lost 0) (/ (* 1.0 (+ (list-ref counts 3) (list-ref counts 4))) lost))))))

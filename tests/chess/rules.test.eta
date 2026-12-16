@@ -1,0 +1,124 @@
+;;; tests/chess/rules.test.eta -- The chess sidecar: move counts against the
+;;; published values, every way a game can end, and PGN reading.
+
+(module maui.chess.rules.tests
+  (import std.test std.core std.collections chess.rules)
+  (begin
+
+    ;; Plays the moves; #t if all were legal.
+    (defun play-all! (board moves) (every? (lambda (m) (chess:play! board m)) moves))
+
+    (defun status-after (fen moves)
+      (let ((b (chess:board fen))) (assert-true (play-all! b moves)) (chess:status b)))
+
+    (define kiwipete "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+
+    (define test-perft
+      (make-test "move counts match the published perft values"
+        (lambda ()
+          (let ((b (chess:board chess:start-fen)))
+            (assert-equal '(1 20 400 8902 197281) (map (lambda (d) (chess:perft b d)) '(0 1 2 3 4)))
+            (assert-equal chess:start-fen (chess:fen b)))
+          (assert-equal 97862 (chess:perft (chess:board kiwipete) 3))
+          ;; En passant that would expose the king.
+          (assert-equal 43238 (chess:perft (chess:board "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1") 4))
+          ;; Promotions, and castling rights lost to captures.
+          (assert-equal
+            9467
+            (chess:perft (chess:board "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1") 3)))))
+
+    (define test-moves
+      (make-test "illegal moves are refused and change nothing"
+        (lambda ()
+          (let ((b (chess:board chess:start-fen)))
+            (assert-equal 'white (chess:turn b))
+            (for-each
+              (lambda (bad)
+                (assert-false (chess:play! b bad))
+                (assert-false (chess:san b bad))
+                (assert-equal chess:start-fen (chess:fen b)))
+              '("e2e5" "e7e5" "0000" "" "rubbish" "e2e4q"))
+            (assert-equal "Nf3" (chess:san b "g1f3"))
+            (assert-true (chess:play! b "e2e4"))
+            (assert-equal 'black (chess:turn b))
+            (assert-equal 20 (length (chess:legal-moves b))))
+          (let ((b (chess:board kiwipete)))
+            (assert-equal "O-O" (chess:san b "e1g1"))
+            (assert-true (chess:play! b "e1c1"))))))
+
+    (define test-endings
+      (make-test "every way a game can end is recognised"
+        (lambda ()
+          (assert-equal 'playing (status-after chess:start-fen '()))
+          (assert-equal 'checkmate (status-after chess:start-fen '("f2f3" "e7e5" "g2g4" "d8h4")))
+          (assert-equal 'stalemate (status-after "7k/8/6K1/8/8/8/8/5Q2 w - - 0 1" '("f1f7")))
+          (assert-equal 'insufficient-material (status-after "7k/8/8/8/8/8/4p3/4K2B w - - 0 1" '("e1e2")))
+          (assert-equal 'fifty-moves (status-after "7k/8/8/8/8/8/R7/K7 w - - 99 80" '("a2b2")))
+          ;; Mate on the hundredth half-move is still mate.
+          (assert-equal 'checkmate (status-after "7k/8/6K1/8/8/8/R7/8 w - - 99 80" '("a2a8")))
+          ;; The start position for the third time, and not before.
+          (assert-equal 'playing
+            (status-after chess:start-fen '("g1f3" "g8f6" "f3g1" "f6g8" "g1f3" "g8f6" "f3g1")))
+          (assert-equal 'repetition
+            (status-after chess:start-fen '("g1f3" "g8f6" "f3g1" "f6g8" "g1f3" "g8f6" "f3g1" "f6g8"))))))
+
+    (defun fails? (thunk) (not (eq? 'ok (catch (begin (thunk) 'ok)))))
+
+    (define test-bad-input
+      (make-test "a bad FEN or a wrong argument is an error, not a crash"
+        (lambda ()
+          (for-each
+            (lambda (fen) (assert-true (fails? (lambda () (chess:board fen))) fen))
+            '("" "rubbish" "8/8/8/8/8/8/8/8 w - - 0 1" "K7/8/8/8/8/8/8/k6R w - - 0 1" 5))
+          (assert-true (fails? (lambda () (chess:fen "not a board"))))
+          (assert-true (fails? (lambda () (chess:read-pgn "no such file.pgn" 0 1)))))))
+
+    ;; Replays a game through the board and checks how it ended against the
+    ;; match runner's own comment on the last move.
+    (defun replay-agrees? (game)
+      (let* ((b (chess:board (pgn-fen game)))
+             (legal (play-all! b (pgn-moves game)))
+             (status (chess:status b))
+             (expected (recorded-ending (pgn-last-comment game))))
+        (and legal (not (pgn-error game)) (or (not expected) (eq? expected status)))))
+
+    (defun contains? (text part)
+      (let ((n (string-length part)))
+        (let loop ((i 0))
+          (cond ((> (+ i n) (string-length text)) #f)
+            ((string=? part (substring text i (+ i n))) #t)
+            (else (loop (+ i 1)))))))
+
+    ;; The status a fastchess comment stands for; #f when the game was cut
+    ;; short (adjudication, a lost connection, time).
+    (defun recorded-ending (comment)
+      (cond ((contains? comment "mates") 'checkmate)
+        ((contains? comment "3-fold repetition") 'repetition)
+        ((contains? comment "fifty moves") 'fifty-moves)
+        ((contains? comment "insufficient") 'insufficient-material)
+        ((contains? comment "stalemate") 'stalemate)
+        (else #f)))
+
+    (define test-pgn
+      (make-test "recorded games replay legally and end as fastchess said"
+        (lambda ()
+          (let ((games (chess:read-pgn "tests/data/endings.pgn" 0 1000)))
+            (assert-true (pair? games))
+            (for-each
+              (lambda (kind)
+                (assert-true
+                  (any? (lambda (g) (eq? kind (recorded-ending (pgn-last-comment g)))) games)
+                  (symbol->string kind)))
+              '(checkmate repetition fifty-moves insufficient-material stalemate))
+            (assert-true (every? replay-agrees? games))
+            ;; skip and limit pick games by position
+            (assert-equal
+              (pgn-moves (list-ref games 2))
+              (pgn-moves (car (chess:read-pgn "tests/data/endings.pgn" 2 1))))
+            (assert-true (string? (pgn-header (car games) "White")))
+            (assert-false (pgn-header (car games) "Nothing"))))))
+
+    (define suite
+      (make-group "chess rules" (list test-perft test-moves test-endings test-bad-input test-pgn)))
+
+    (print-tap (run suite))))

@@ -1,0 +1,91 @@
+;;; domain/clock.eta -- Time controls: reading them, the clocks, and the `go`
+;;; command. All times are in milliseconds.
+;;;
+;;; A limit is a list: ('clock moves base increment), ('movetime ms),
+;;; ('nodes n) or ('depth n). `moves` is 0 unless the base time is given
+;;; again every so many moves. The rules are fastchess's, so results compare.
+
+(module domain.clock
+  (import std.core std.regex)
+  (export parse-limit limit->text new-clock clock-ms clock-after limit-timed? go-command search-deadline)
+  (begin
+
+    (define tc-form "^(?:([0-9]+)/)?([0-9]*\\.?[0-9]+)(?:\\+([0-9]*\\.?[0-9]+))?$")
+    (define fixed-form "^(movetime|nodes|depth)=([0-9]*\\.?[0-9]+)$")
+
+    (defun seconds->ms (text) (exact (round (* 1000 (string->number text)))))
+
+    ;; "8+0.08", "40/10", "40/10+0.1" (seconds), "movetime=0.5" (seconds),
+    ;; "nodes=20000" or "depth=8"; #f if it is none of these.
+    (defun parse-limit (text)
+      (let ((tc (regex:search tc-form text)) (fixed (regex:search fixed-form text)))
+        (cond
+          (tc
+            (let* ((moves (regex-match-group tc 1))
+                   (increment (regex-match-group tc 3))
+                   (base (seconds->ms (regex-match-group tc 2))))
+              (and (> base 0)
+                (list 'clock
+                  (if moves (string->number moves) 0)
+                  base
+                  (if increment (seconds->ms increment) 0)))))
+          (fixed
+            (let* ((kind (string->symbol (regex-match-group fixed 1)))
+                   (amount (regex-match-group fixed 2))
+                   (n (if (eq? kind 'movetime) (seconds->ms amount) (string->number amount))))
+              (and (integer? n) (> n 0) (list kind (exact n)))))
+          (else #f))))
+
+    (defun seconds (ms) (number->string (/ ms 1000.0)))
+
+    (defun limit->text (limit)
+      (case (car limit)
+        ((clock)
+         (string-append
+           (if (> (cadr limit) 0) (string-append (number->string (cadr limit)) "/") "")
+           (seconds (caddr limit))
+           (if (> (list-ref limit 3) 0) (string-append "+" (seconds (list-ref limit 3))) "")))
+        ((movetime) (string-append "movetime=" (seconds (cadr limit))))
+        (else (string-append (symbol->string (car limit)) "=" (number->string (cadr limit))))))
+
+    (defun limit-timed? (limit) (or (eq? (car limit) 'clock) (eq? (car limit) 'movetime)))
+
+    ;; A clock is (ms left . moves until more time); ms is #f with no time
+    ;; limit. The first move's increment is there from the start.
+    (defun new-clock (limit)
+      (case (car limit)
+        ((clock) (cons (+ (caddr limit) (list-ref limit 3)) (cadr limit)))
+        ((movetime) (cons (cadr limit) 0))
+        (else (cons #f 0))))
+
+    (define clock-ms car)
+
+    ;; The clock after a move that took `ms`, or #f: the flag fell. `margin`
+    ;; is how far past zero is forgiven.
+    (defun clock-after (limit clock ms margin)
+      (case (car limit)
+        ((clock)
+         (let* ((left (- (car clock) ms))
+                (period (cadr limit))
+                (renew? (and (> period 0) (= (cdr clock) 1))))
+           (and (>= left (- 0 margin))
+             (cons
+               (+ (max 0 left) (list-ref limit 3) (if renew? (caddr limit) 0))
+               (cond (renew? period) ((> period 0) (- (cdr clock) 1)) (else 0))))))
+        ((movetime) (and (<= ms (+ (cadr limit) margin)) clock))
+        (else clock)))
+
+    ;; The UCI command for the side to move, given both clocks.
+    (defun go-command (limit white black white-to-move?)
+      (case (car limit)
+        ((clock)
+         (let ((n number->string) (inc (number->string (list-ref limit 3))))
+           (string-append "go wtime " (n (car white)) " btime " (n (car black)) " winc " inc " binc " inc
+             (if (> (cadr limit) 0)
+               (string-append " movestogo " (n (cdr (if white-to-move? white black))))
+               ""))))
+        (else (string-append "go " (symbol->string (car limit)) " " (number->string (cadr limit))))))
+
+    ;; How long to wait for a move before giving the engine up for hung.
+    (defun search-deadline (limit clock margin untimed-ms)
+      (if (limit-timed? limit) (+ (car clock) margin 1000) untimed-ms))))

@@ -1,0 +1,27 @@
+# Eta: fetched dependencies and compiled code
+.eta/
+*.etac
+
+# Different on every machine: it holds this folder's path and the checksum of
+# the chess sidecar built here. `eta update` writes it.
+/eta.lock
+
+# Working notes
+/docs/*plan*.md
+/docs/plan/
+
+# The chess sidecar: build tree and built library
+native/chess/build*/
+native/chess/libs/
+
+# Runs
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp/
+/run-*.pgn
+
+__pycache__/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

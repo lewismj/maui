@@ -1,0 +1,17 @@
+[package]
+name = "maui"
+version = "0.1.0"
+license = "GPL-3.0"
+description = "Maui: test and tune UCI chess engines with SPRT and SPSA."
+
+[compatibility]
+# process:read-line is needed, which is in builds after 0.4.2: raise this to
+# 0.4.3 when that is released.
+eta = ">=0.4.2, <0.5"
+
+[dependencies]
+maui-chess = { path = "native/chess" }
+eta-duckdb = { git = "https://github.com/lewismj/eta-packages", tag = "duckdb-v0.2.1", subdir = "db/duckdb" }
+
+# The code is src/ (entry point src/maui.eta), in layers: common/, domain/
+# (pure: no engines, files or actors), actor/, ui/.

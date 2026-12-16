@@ -1,0 +1,40 @@
+[package]
+name = "maui-chess"
+version = "0.1.0"
+license = "MIT"
+
+[compatibility]
+eta = ">=0.4.0, <0.5"
+
+[native]
+kind = "sidecar"
+abi = "eta-native-v1"
+id = "maui.chess.sidecar"
+entry = "maui_register_chess_v1"
+# Must match kPrimitives in src/native/chess_sidecar.cpp.
+primitives = [
+  "%chess-board/1",
+  "%chess-fen/1",
+  "%chess-turn/1",
+  "%chess-legal-moves/1",
+  "%chess-play!/2",
+  "%chess-status/1",
+  "%chess-check?/1",
+  "%chess-san/2",
+  "%chess-perft/2",
+  "%chess-read-pgn/3",
+  "%chess-halfmoves/1",
+  "%chess-move-number/1",
+  "%chess-read-openings/4",
+]
+
+# The build writes each sha256.
+[[native.targets]]
+triple = "x86_64-pc-windows-msvc"
+artifact = "libs/amd64/maui_chess.dll"
+sha256 = "413f49685e009c10d68853e7763431c1b7974c27994bf72d83e4d9c4d28bfc27"
+
+[[native.targets]]
+triple = "x86_64-unknown-linux-gnu"
+artifact = "libs/amd64/libmaui_chess.so"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

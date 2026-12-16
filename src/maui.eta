@@ -1,0 +1,245 @@
+;;; maui.eta -- Maui: test and tune UCI chess engines with SPRT and SPSA.
+;;;
+;;;   eta run                      opens the app (ETA_UI=window: its own window)
+;;;
+;;; Or without the screen:
+;;;
+;;;   eta run -- sprt --new A.exe --base B.exe --book openings.epd
+;;;   eta run -- spsa --engine A.exe --params params.txt --iterations 200
+;;;   eta run -- resume [run]      carry on with a run that was stopped
+;;;   eta run -- runs              every saved run
+;;;   eta run -- export [run]      a run's games as PGN
+;;;   eta run -- help              every option
+
+(module maui
+  (import std.core std.collections std.args std.fs std.io std.regex std.time common.core.text
+    domain.sprt domain.spsa domain.clock domain.adjudicate actor.engine actor.game actor.jobs
+    actor.run data.store data.pgn ui.shell)
+  (begin
+
+    (define specs
+      '((new (--new) string #f ((help . "sprt: the engine under test")))
+        (base (--base) string #f ((help . "sprt: the engine to beat")))
+        (new-option (--new-option) list () ((help . "sprt: Name=value for the new engine only")))
+        (base-option (--base-option) list () ((help . "sprt: Name=value for the base engine only")))
+        (elo0 (--elo0) float 0.0 ((help . "sprt: lower bound, normalised Elo")))
+        (elo1 (--elo1) float 5.0 ((help . "sprt: upper bound, normalised Elo")))
+        (games (--max-games) int 2000 ((help . "sprt: stop here if still undecided")))
+        (engine (--engine) string #f ((help . "spsa: the engine to tune")))
+        (params (--params) string #f ((help . "spsa: file of OpenBench SPSA inputs")))
+        (iterations (--iterations) int 200 ((help . "spsa: how many steps")))
+        (pairs-per (--pairs-per) int 1 ((help . "spsa: game pairs in a step")))
+        (option (--option) list () ((help . "Name=value for every engine")))
+        (tc (--tc) string "1+0.01" ((help . "1+0.01, 40/10, movetime=0.1, nodes=20000 or depth=8")))
+        (margin (--margin) int 20 ((help . "overrun forgiven, in ms")))
+        (book (--book) string #f ((help . "EPD or PGN opening book")))
+        (seed (--seed) int 1 ((help . "order of the openings; 0 for the book's own")))
+        (at-once (--concurrency) int 1 ((help . "games at once: fewer than the physical cores")))
+        (db (--db) string "maui.duckdb" ((help . "the file runs are saved in")))
+        (pgn (--out) string #f ((help . "export: the file to write")))
+        (full (--no-adjudication) flag)
+        (help (--help -h) flag)))
+
+    (define out display)
+    (defun say parts (for-each out parts) (newline))
+
+    (defun full-path (path) (fs:path-normalize (if (regex:search "^([A-Za-z]:|[/\\\\])" path) path (fs:path-join (current-directory) path))))
+
+    (defun name=value (text)
+      (let ((m (regex:search "^([^=]+)=(.*)$" text)))
+        (unless m (error (string-append "expected Name=value, not " text)))
+        (cons (regex-match-group m 1) (or (regex-match-group m 2) ""))))
+
+    (defun needed (opts key flag)
+      (or (args:get opts key) (error (string-append "missing " flag "; see --help"))))
+
+    (defun report-faults (tally)
+      (for-each
+        (lambda (f) (say "  " (if (car (car f)) "first" "second") " engine: " (cdr f) " lost by " (cdr (car f))))
+        (tally-faults tally)))
+
+    (define started (time:monotonic-ms))
+
+    (defun known (x places) (if (number? x) (fixed x places) "n/a"))
+
+    (defun report-engines (conn id)
+      (let loop ((rows (store-engine-stats conn id)) (names '("new " "base")))
+        (unless (or (null? rows) (null? names))
+          (let ((at (lambda (k) (assoc-ref k (car rows)))))
+            (say "  " (car names) "  depth " (known (at 'depth) 1) "  " (known (at 'ms) 0) " ms a move  "
+              (if (number? (at 'nps)) (fixed (/ (at 'nps) 1000.0) 0) "n/a") " thousand nodes a second"))
+          (loop (cdr rows) (cdr names)))))
+
+    ;; `earlier` is how many games were played before this session.
+    (defun report-sprt (conn id tally test earlier)
+      (let* ((c (tally-counts tally))
+             (wdl (tally-wdl tally))
+             (games (* 2 (pair-total c)))
+             (points (+ (car wdl) (/ (cadr wdl) 2.0)))
+             (level (caddr c))
+             (limits (apply sprt-limits (cdr (cdr test))))
+             (llr (sprt-llr c (car test) (cadr test)))
+             (seconds (/ (- (time:monotonic-ms) started) 1000.0)))
+        (say "Games " games "  Wins " (car wdl) "  Draws " (cadr wdl) "  Losses " (caddr wdl)
+          "  Points " (fixed points 1) " (" (percent (if (= games 0) 0.5 (/ points games))) ")"
+          "\n  Elo " (plus-minus (elo-estimate c)) "  nElo " (plus-minus (nelo-estimate c)) "  LOS " (percent (los c))
+          "\n  Pairs " c "  level " (percent (level-share c)) " (" (tally-traded tally) " win+loss, "
+          (- level (tally-traded tally)) " two draws)  won/lost "
+          (let ((r (pairs-ratio c))) (if r (fixed r 2) "n/a"))
+          "\n  LLR " (fixed llr 2) " (" (fixed (car limits) 2) ", " (fixed (cdr limits) 2) "), "
+          (percent (/ llr (if (< llr 0.0) (- 0.0 (car limits)) (cdr limits)))) " of the way  ["
+          (car test) ", " (cadr test) "] nElo"
+          "\n  " (fixed seconds 0) " s, " (fixed (/ (* 60.0 (- games earlier)) (max 1.0 seconds)) 0) " games a minute")
+        (report-engines conn id)
+        (report-faults tally)))
+
+    (defun never () #f)
+
+    (defun of (config key) (assoc-ref key config))
+
+    ;; What is about to be played, so a slow first pair is not a silent one.
+    (defun announce (id config played)
+      (if (of config 'test)
+        (say "Run " id ", SPRT: " (spec-path (of config 'new)) "\n  against " (spec-path (of config 'base)))
+        (say "Run " id ", SPSA: " (spec-path (of config 'engine))))
+      (say "  at most " (* 2 (run-total config)) " games, " (of config 'tc) ", " (of config 'at-once)
+        " at once, openings from " (or (of config 'book) "the start position only"))
+      (when (> played 0) (say "  carrying on after " (* 2 played) " games"))
+      (unless (of config 'book)
+        (say "  Without --book every game starts alike, so games may repeat and prove little."))
+      (say "  Playing; each line below is a finished pair of games. Ctrl+C stops, and"
+        "\n  eta run -- resume " id " carries on."))
+
+    ;; "win by checkmate in 61 moves", for the engine that had `side`.
+    (defun game-text (game side)
+      (string-append
+        (cond ((eq? (game-winner game) 'draw) "draw") ((eq? (game-winner game) side) "win") (else "loss"))
+        " by " (symbol->string (game-reason game))
+        " in " (number->string (exact (floor (/ (+ 1 (length (game-moves game))) 2)))) " moves"))
+
+    (defun report-pair (tally games test)
+      (say "Pair " (tally-pairs tally) ": " (game-text (car games) 'white) "; " (game-text (cadr games) 'black)
+        ".  W/D/L " (tally-wdl tally)
+        "  LLR " (fixed (sprt-llr (tally-counts tally) (car test) (cadr test)) 2)))
+
+    ;; --- configs, from the options -------------------------------------
+
+    (defun common-config (kind opts)
+      (let ((book (args:get opts 'book)))
+        (unless (parse-limit (args:get opts 'tc)) (error (string-append "not a time control: " (args:get opts 'tc))))
+        (unless (> (args:get opts 'at-once) 0) (error "--concurrency must be at least 1"))
+        (list (cons 'kind kind)
+          (cons 'tc (args:get opts 'tc))
+          (cons 'margin (args:get opts 'margin))
+          (cons 'rules (if (args:get opts 'full #f) no-rules default-rules))
+          (cons 'book (and book (full-path book)))
+          (cons 'seed (args:get opts 'seed))
+          (cons 'at-once (args:get opts 'at-once)))))
+
+    (defun sprt-config (opts)
+      (let* ((common (map name=value (args:get opts 'option)))
+             (spec
+               (lambda (name path own)
+                 (make-spec name (full-path path) (with-defaults (append common (map name=value own)))))))
+        (append (common-config "sprt" opts)
+          (list (cons 'new (spec "new" (needed opts 'new "--new") (args:get opts 'new-option)))
+            (cons 'base (spec "base" (needed opts 'base "--base") (args:get opts 'base-option)))
+            (cons 'test (list (args:get opts 'elo0) (args:get opts 'elo1) 0.05 0.05))
+            (cons 'pairs (exact (floor (/ (args:get opts 'games) 2))))))))
+
+    (defun read-file (path)
+      (let ((in (open-input-file path)) (text (open-output-string)))
+        (let loop ()
+          (let ((c (read-char in)))
+            (if c (begin (write-char c text) (loop)) (begin (close-port in) (get-output-string text)))))))
+
+    (defun spsa-config (opts)
+      (let ((text (read-file (full-path (needed opts 'params "--params")))))
+        (parse-params text)
+        (append (common-config "spsa" opts)
+          (list
+            (cons 'engine
+              (make-spec "engine" (full-path (needed opts 'engine "--engine"))
+                (with-defaults (map name=value (args:get opts 'option)))))
+            (cons 'params text)
+            (cons 'iterations (args:get opts 'iterations))
+            (cons 'pairs-per (args:get opts 'pairs-per))))))
+
+    ;; --- commands ------------------------------------------------------
+
+    (defun play (conn id config)
+      (announce id config (length (store-results conn id)))
+      (if (of config 'test) (play-sprt conn id (of config 'test)) (play-spsa conn id config)))
+
+    (defun play-sprt (conn id test)
+      (let* ((earlier (* 2 (length (store-results conn id))))
+             (report (lambda (tally) (report-sprt conn id tally test earlier)))
+             (r (play-run! conn id #f
+                  (lambda (tally games spsa)
+                    (report-pair tally games test)
+                    (when (= 0 (modulo (tally-pairs tally) 10)) (report tally)))
+                  never)))
+        (say "---")
+        (report (cadr r))
+        (say (case (car r) ((h1) "H1 accepted: the new engine is better") ((h0) "H0 accepted: no gain") (else "Undecided")))))
+
+    (defun play-spsa (conn id config)
+      (let* ((params (parse-params (of config 'params)))
+             (r (play-run! conn id #f
+                  (lambda (tally games spsa)
+                    (say "Pair " (tally-pairs tally) " of " (run-total config) "  W/D/L " (tally-wdl tally))
+                    (when (= 0 (modulo (tally-pairs tally) 10))
+                      (out (params->text params (spsa-values spsa)))
+                      (report-faults tally)))
+                  never)))
+        (say "---\nTuned values:\n" (params->text params (spsa-values (caddr r))))))
+
+    ;; The run named on the command line, or the newest.
+    (defun chosen-run (conn jobs unfinished?)
+      (let* ((named? (pair? (cdr jobs)))
+             (id (if named? (string->number (cadr jobs)) (store-last-run conn unfinished?))))
+        (or (and id (store-run conn id))
+          (error
+            (cond (named? (string-append "there is no run " (cadr jobs)))
+              (unfinished? "there is no unfinished run")
+              (else "there are no saved runs"))))))
+
+    (defun list-runs (conn)
+      (for-each
+        (lambda (r)
+          (let ((status (of r 'status)))
+            (say (of r 'id) "  " (of r 'started) "  " (of r 'kind) "  " (* 2 (of r 'pairs)) " games  "
+              (if (string=? status "running") "unfinished" status) "  " (of r 'title))))
+        (store-runs conn)))
+
+    (defun export-games (conn run opts)
+      (let* ((number (number->string (of run 'id)))
+             (names (side-names (of run 'config)))
+             (path (or (args:get opts 'pgn) (string-append "run-" number ".pgn"))))
+        (say "Wrote " (export-run! conn (of run 'id) (string-append "Maui run " number) (car names) (cadr names) path)
+          " games to " path)))
+
+    (define jobs-known '("sprt" "spsa" "resume" "runs" "export"))
+
+    (defun run-job (conn job jobs opts config)
+      (cond (config (play conn (create-run! conn config (config-title config)) config))
+        ((string=? job "resume") (let ((run (chosen-run conn jobs #t))) (play conn (of run 'id) (of run 'config))))
+        ((string=? job "runs") (list-runs conn))
+        (else (export-games conn (chosen-run conn jobs #f) opts))))
+
+    (defun main ()
+      (let* ((opts (args:parse-command-line specs))
+             (jobs (args:get opts 'positional))
+             (job (if (null? jobs) "" (car jobs))))
+        (cond
+          ((null? jobs) (run-maui (full-path (args:get opts 'db))))
+          ((or (args:get opts 'help #f) (string=? job "help")) (say (args:help specs (join-with jobs-known "|"))))
+          ((not (any? (lambda (j) (string=? j job)) jobs-known))
+           (error (string-append "unknown command " job ": use " (join-with jobs-known ", "))))
+          (else
+            (let* ((config (cond ((string=? job "sprt") (sprt-config opts)) ((string=? job "spsa") (spsa-config opts)) (else #f)))
+                   (conn (store-open (full-path (args:get opts 'db))))
+                   (r (catch (begin (run-job conn job jobs opts config) 'ok))))
+              (store-close! conn)
+              (unless (eq? r 'ok)
+                (error (error-text r))))))))))

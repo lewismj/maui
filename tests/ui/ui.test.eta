@@ -1,0 +1,133 @@
+;;; tests/ui/ui.test.eta -- The app without a browser: every page renders, a
+;;; run plays from the form, and mistakes in the form are explained.
+
+(module maui.ui.tests
+  (import std.test std.core std.collections std.fs std.os std.process std.time std.ui
+    ui.session ui.shell ui.picker)
+  (begin
+
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
+    (define on-windows? (if (os:getenv "SystemRoot") #t #f))
+
+    ;; The fake engine as a program of its own.
+    (define launcher
+      (let ((script (fs:path-normalize (fs:path-join (current-directory) "tests" "fake_engine.eta")))
+            (path (fs:path-join dir (if on-windows? "shown.cmd" "shown.sh"))))
+        (unless (file-exists? dir) (fs:make-directory dir))
+        (let ((p (open-output-file path)))
+          (write-string
+            (if on-windows?
+              (string-append "@etai \"" script "\"\r\n")
+              (string-append "#!/bin/sh\nexec etai '" script "'\n"))
+            p)
+          (close-port p))
+        (unless on-windows? (process:run "chmod" (list "+x" path)))
+        path))
+
+    (defun fresh ()
+      (let ((db (fs:path-join dir "ui.duckdb")))
+        (when (file-exists? db) (fs:delete-file db))
+        (let ((s (session-state db))) (start-session! s) s)))
+
+    (defun fill! (s kind . fields)
+      (let loop ((f fields)) (when (pair? f) (form-set! s kind (car f) (cadr f)) (loop (cdr (cdr f))))))
+
+    ;; Whether every page renders as things stand.
+    (defun renders? (s)
+      (every?
+        (lambda (page) (ui:set! s 'page page) (pair? (ui:render (maui-view s))))
+        '("home" "sprt" "spsa")))
+
+    ;; Tick as ui:run does until `done?` or 30 s.
+    (defun tick-until (s done?)
+      (let ((end (+ (time:monotonic-ms) 30000)))
+        (let loop ()
+          (session-tick! s)
+          (cond ((done?) #t) ((> (time:monotonic-ms) end) #f) (else (time:sleep-ms 50) (loop))))))
+    (defun idle? (s) (lambda () (not (job-kind s))))
+
+    (define test-sprt
+      (make-test "an SPRT plays from the form, shows its games, stops and resumes"
+        (lambda ()
+          (let ((s (fresh)))
+            (assert-true (renders? s))
+            (fill! s "sprt" 'new launcher 'base launcher 'base-options "Behave=crash" 'tc "20+1" 'games "16" 'at-once 2)
+            (start-run! s "sprt")
+            (assert-false (or (ui:get s 'problem) (ui:get s 'failure)))
+            (assert-true (tick-until s (lambda () (and (pair? (ui:get s 'slots)) (view-of s "sprt")))))
+            (assert-true (renders? s))
+            (ui:set! s 'board 0)
+            (assert-true (renders? s) "an enlarged board")
+            (assert-true (tick-until s (lambda () (pair? (view-ref (view-of s "sprt") 'pairs)))))
+            (stop-run! s)
+            (assert-true (tick-until s (idle? s)))
+            (assert-equal "stopped" (view-ref (view-of s "sprt") 'status))
+            (assert-true (renders? s))
+            (resume-run! s "sprt")
+            (assert-true (tick-until s (idle? s)))
+            (assert-false (or (ui:get s 'problem) (ui:get s 'failure)))
+            (assert-equal 16 (assoc-ref 'games (view-ref (view-of s "sprt") 'summary)))
+            (assert-equal '(16 0 0) (assoc-ref 'wdl (view-ref (view-of s "sprt") 'summary)))
+            (assert-equal 1 (length (runs-of s "sprt")))
+            ;; Opening the run again gives the same figures and fills the form.
+            (let ((before (view-ref (view-of s "sprt") 'summary)))
+              (fill! s "sprt" 'base-options "")
+              (open-run! s 1)
+              (assert-equal before (view-ref (view-of s "sprt") 'summary))
+              (assert-equal "Behave=crash" (form-ref s "sprt" 'base-options)))
+            (assert-true (renders? s))
+            (delete-run! s 1)
+            (assert-equal '() (runs-of s "sprt"))
+            (assert-false (view-of s "sprt"))
+            (assert-true (renders? s) "with the run deleted")
+            (open-run! s 1)
+            (assert-equal "there is no run 1" (ui:get s 'problem))))))
+
+    (define test-spsa
+      (make-test "an SPSA plays from the form to its end"
+        (lambda ()
+          (let ((s (fresh)))
+            (fill! s "spsa" 'engine launcher 'params "Level, int, 10, 0, 100, 2, 0.1" 'iterations "3" 'tc "20+1" 'at-once 3)
+            (start-run! s "spsa")
+            (assert-true (tick-until s (idle? s)))
+            (assert-false (or (ui:get s 'problem) (ui:get s 'failure)))
+            (assert-equal "done" (view-ref (view-of s "spsa") 'status))
+            (assert-equal '(10.0) (assoc-ref 'now (view-ref (view-of s "spsa") 'summary)))
+            (assert-true (renders? s))))))
+
+    (define test-mistakes
+      (make-test "mistakes are explained and nothing starts"
+        (lambda ()
+          (let* ((s (fresh))
+                 (says (lambda (text . fields)
+                         (apply fill! s "sprt" fields)
+                         (start-run! s "sprt")
+                         (assert-false (job-kind s))
+                         (assert-equal text (ui:get s 'problem)))))
+            (says "choose the new engine")
+            (says "choose the base engine" 'new launcher)
+            (says "the lower bound must be below the upper bound" 'base launcher 'elo0 "9")
+            (says "the most games must be a whole number, at least 2" 'elo0 "0" 'games "lots")
+            (says "expected Name=value, not \"Hash\"" 'games "10" 'options "Hash")
+            (assert-true (tick-until s (lambda () (not (ui:get s 'problem)))) "a passing message goes away")
+            (says "the time control must look like 1+0.01, 40/10, movetime=0.1, nodes=20000 or depth=8" 'options "" 'tc "fast")
+            ;; Only the engine itself can say that this is wrong.
+            (fill! s "sprt" 'tc "20+1" 'options "Nope=1")
+            (start-run! s "sprt")
+            (assert-true (tick-until s (idle? s)))
+            (assert-equal (string-append "new (" (fs:path-normalize launcher) "): has no option Nope") (ui:get s 'failure))
+            (assert-equal '() (runs-of s "sprt"))
+            (assert-true (renders? s))))))
+
+    (define test-picker
+      (make-test "the picker lists folders first and only files that fit"
+        (lambda ()
+          (let* ((s (fresh)) (data (fs:path-normalize (fs:path-join (current-directory) "tests" "data"))) (names (lambda () (map car (hash-map-ref (ui:get s 'picker) 'entries)))))
+            (open-picker! s "Book" 'book (fs:path-join data "endings.pgn") (lambda (p) #f))
+            (assert-equal '("endings.pgn") (names))
+            (assert-true (renders? s))
+            (open-picker! s "Engine" 'engine (fs:path-join (current-directory) "eta.toml") (lambda (p) #f))
+            (assert-true (any? (lambda (n) (string=? n "src")) (names)))))))
+
+    (define suite (make-group "ui" (list test-picker test-mistakes test-sprt test-spsa)))
+    (print-tap (run suite))))

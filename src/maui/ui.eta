@@ -1,0 +1,40 @@
+;;; maui/ui.eta -- Maui's own UI elements. Eta draws them through
+;;; ui:register-widget! and knows nothing about chess.
+
+(module maui.ui
+  (import std.core std.fs std.ui)
+  (export maui:board maui:list)
+  (begin
+
+    ;; Each element's folder holds its script and what that loads, and nothing
+    ;; else: pages can fetch anything in it.
+    (defun script (folder file)
+      (fs:path-normalize (fs:path-join (fs:module-source-path 'maui.ui) ".." folder file)))
+
+    (ui:register-widget! 'maui/board (script "board" "board.js"))
+    (ui:register-widget! 'maui/list (script "list" "list.js"))
+
+    ;; A chess board with its players. `squares` is 64 numbers (see
+    ;; actor/live.eta). Props: 'from 'to (the last move's squares), 'white
+    ;; 'black (names), 'white-ms 'black-ms 'turn 'playing (clocks), 'eval
+    ;; (centipawns for white), 'note, 'moves 'first-move 'black-first (a move
+    ;; list beside the board), 'on-click, and 'width, 'height or 'flex.
+    (defun maui:board (squares . args) (apply ui:node 'maui/board 'squares squares args))
+
+    ;; A plain table. `columns` is a list of (label align), align being "left",
+    ;; "right", "wide" (takes the room there is) or "icon" (its cells say
+    ;; "folder" or "file"); `rows` is a list of lists of text. Props: 'title,
+    ;; 'selected (a row's index), 'on-select and 'on-delete (called with the
+    ;; index; a row's trash can asks once more first), 'max-height (scrolls
+    ;; beyond it), and 'width, 'height or 'flex.
+    (defun maui:list (columns rows . args)
+      (apply ui:node 'maui/list 'columns columns 'rows rows (with-index args)))
+
+    ;; The callbacks in a property list, called with the event's index.
+    (defun with-index (args)
+      (if (null? args)
+        '()
+        (let ((key (car args)) (v (cadr args)))
+          (cons key
+            (cons (if (or (eq? key 'on-select) (eq? key 'on-delete)) (lambda (ev) (v (exact (ui:event-ref ev "index" 0)))) v)
+              (with-index (cdr (cdr args))))))))))

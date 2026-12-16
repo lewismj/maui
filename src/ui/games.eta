@@ -1,0 +1,96 @@
+;;; ui/games.eta -- The middle of a page: the games being played, as a grid of
+;;; small boards. Clicking one enlarges it, with its moves and evaluations.
+
+(module ui.games
+  (import std.core std.collections std.ui std.chart maui.ui ui.session)
+  (export games-view)
+  (begin
+
+    (defun of (slot key) (assoc-ref key (hash-map-ref slot 'data)))
+
+    ;; The two sides of a run, shortly: the first has white in game 1.
+    (defun sides (kind slot)
+      (let ((names (if (string=? kind "sprt") '("New" "Base") '("Plus" "Minus"))))
+        (if (= 1 (hash-map-ref slot 'game)) names (reverse names))))
+
+    (defun result-note (slot)
+      (let ((r (hash-map-ref slot 'result)))
+        (cond ((not r) #f)
+          ((not (car r)) "Stopped")
+          (else
+            (string-append
+              (case (car r) ((white) "White wins") ((black) "Black wins") (else "Draw"))
+              ": " (symbol->string (cadr r)))))))
+
+    (defun last-eval (slot)
+      (let ((v (of slot 'evals))) (if (= 0 (vector-length v)) 0 (vector-ref v (- (vector-length v) 1)))))
+
+    (defun board (kind slot . props)
+      (let ((names (sides kind slot)))
+        (apply maui:board (of slot 'squares)
+          'from (of slot 'from) 'to (of slot 'to)
+          'white (car names) 'black (cadr names)
+          'white-ms (of slot 'white-ms) 'black-ms (of slot 'black-ms)
+          'turn (symbol->string (of slot 'turn))
+          'playing (not (hash-map-ref slot 'result))
+          'eval (last-eval slot)
+          'note (result-note slot)
+          props)))
+
+    (defun columns-for (n) (cond ((<= n 4) 2) ((<= n 6) 3) ((<= n 8) 4) ((= n 9) 3) ((<= n 12) 4) (else 5)))
+
+    (defun chunks (xs n) (if (null? xs) '() (cons (take (min n (length xs)) xs) (chunks (drop (min n (length xs)) xs) n))))
+
+    (defun grid (s kind slots)
+      (let* ((n (columns-for (length slots)))
+             (numbered (map-indexed cons slots)))
+        (map
+          (lambda (row)
+            (ui:row 'flex 0
+              (append
+                (map
+                  (lambda (entry)
+                    (board kind (cdr entry) 'flex 1 'on-click (lambda (ev) (ui:set! s 'board (car entry)))))
+                  row)
+                ;; Keep a short last row's boards the size of the others.
+                (map (lambda (i) (ui:column 'flex 1)) (iota (- n (length row)))))))
+          (chunks numbered n))))
+
+    (defun eval-chart (slot)
+      (let* ((evals (vector->list (cdr (hash-map-ref slot 'charted)))) (n (length evals)))
+        (chart:plot
+          'title "Evaluation, in pawns for white"
+          'height 175
+          'x (chart:axis "Half-moves" 'format "int" 'min 0 'max (max 10 n))
+          'y (chart:axis "Pawns" 'format "num" 'zero #t)
+          (chart:line (list 0 (max 10 n)) '(0 0) 'label "Level" 'width 1 'slot 6)
+          (chart:line (iota n) (map (lambda (cp) (/ cp 100.0)) evals) 'label "Score of the side that moved" 'slot 0))))
+
+    (defun enlarged (s kind slots)
+      (let* ((at (ui:get s 'board)) (slot (list-ref slots at)))
+        (list
+          (ui:row 'flex 0 'align "center"
+            (ui:button "All boards" 'on-click (lambda (ev) (ui:set! s 'board #f)))
+            (ui:button "Previous" 'on-click (lambda (ev) (ui:set! s 'board (modulo (- at 1) (length slots)))))
+            (ui:button "Next" 'on-click (lambda (ev) (ui:set! s 'board (modulo (+ at 1) (length slots)))))
+            (ui:text
+              (string-append "Pair " (number->string (+ 1 (hash-map-ref slot 'pair))) ", game "
+                (number->string (hash-map-ref slot 'game)))
+              'muted #t))
+          (ui:panel
+            (board kind slot 'width 750 'moves (of slot 'sans) 'first-move (of slot 'first-move) 'black-first (of slot 'black-first)))
+          (eval-chart slot))))
+
+    (defun waiting (s kind)
+      (ui:panel 'title "Games"
+        (ui:text
+          (if (playing? s kind)
+            "Checking the engines and their files; the boards appear when the first games start."
+            "The boards show here while a run plays. Choose the engines on the left and press Start.")
+          'muted #t)))
+
+    (defun games-view (s kind)
+      (let ((slots (if (equal? kind (ui:get s 'slots-kind #f)) (ui:get s 'slots) '())))
+        (cond ((null? slots) (waiting s kind))
+          ((and (ui:get s 'board) (< (ui:get s 'board) (length slots))) (enlarged s kind slots))
+          (else (grid s kind slots)))))))

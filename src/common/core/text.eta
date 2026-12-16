@@ -1,0 +1,49 @@
+;;; common/core/text.eta -- Small helpers for numbers, paths and messages.
+
+(module common.core.text
+  (import std.core std.collections std.regex)
+  (export fixed plus-minus percent folder-of file-name error-text parse-options options->text stamp-text)
+  (begin
+
+    ;; "2026-12-16T10:38:05+00:00" as "2026-12-16 10:38".
+    (defun stamp-text (t) (string-append (substring t 0 10) " " (substring t 11 16)))
+
+    ;; A number with `places` decimals: (fixed -1.005 2) -> "-1.00".
+    (defun fixed (x places)
+      (let* ((unit (exact (round (pow 10 places))))
+             (n (exact (round (* (abs x) unit))))
+             (whole (exact (floor (/ n unit))))
+             (part (number->string (- n (* whole unit)))))
+        (string-append (if (and (< x 0) (> n 0)) "-" "") (number->string whole)
+          (if (= places 0) "" (string-append "." (substring "000000" 0 (- places (string-length part))) part)))))
+
+    ;; (estimate . error) or #f.
+    (defun plus-minus (e) (if e (string-append (fixed (car e) 2) " +/- " (fixed (cdr e) 2)) "n/a"))
+
+    (defun percent (x) (string-append (fixed (* 100.0 x) 2) "%"))
+
+    (defun folder-of (path)
+      (let ((m (regex:search "^(.*)[/\\\\][^/\\\\]*$" path)))
+        (if (and m (> (string-length (regex-match-group m 1)) 0)) (regex-match-group m 1) ".")))
+
+    ;; The last part of a path, without .exe.
+    (defun file-name (path)
+      (let ((m (regex:search "([^/\\\\]+?)(?:\\.exe)?$" path))) (if m (regex-match-group m 1) path)))
+
+    ;; The message of a caught error.
+    (defun error-text (e)
+      (cond ((string? e) e)
+        ((and (pair? e) (pair? (cdr e)) (pair? (cdr (cdr e))) (string? (caddr e))) (caddr e))
+        (else "unknown error")))
+
+    ;; "Hash=16, Move Overhead=10" as an alist of strings.
+    (defun parse-options (text)
+      (map
+        (lambda (part)
+          (let ((m (regex:search "^\\s*([^=]*[^=\\s])\\s*=\\s*(.*?)\\s*$" part)))
+            (unless m (error (string-append "expected Name=value, not \"" part "\"")))
+            (cons (regex-match-group m 1) (or (regex-match-group m 2) ""))))
+        (filter (lambda (part) (regex:search "\\S" part)) (vector->list (regex:split "[,\n]" text)))))
+
+    (defun options->text (options)
+      (join-with (map (lambda (o) (string-append (car o) "=" (cdr o))) options) ", "))))

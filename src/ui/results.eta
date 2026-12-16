@@ -1,0 +1,188 @@
+;;; ui/results.eta -- The right column: what a run has shown so far, and the
+;;; runs saved earlier.
+
+(module ui.results
+  (import std.core std.collections std.ui std.chart common.core.text domain.spsa actor.run maui.ui ui.session)
+  (export results-view runs-table status-text)
+  (begin
+
+    (defun of (alist key) (assoc-ref key alist))
+
+    (defun status-text (status)
+      (cond ((string=? status "h1") "H1 accepted: the new engine is better")
+        ((string=? status "h0") "H0 accepted: no gain")
+        ((string=? status "undecided") "Undecided at the most games")
+        ((string=? status "done") "Finished")
+        ((string=? status "running") "Not finished")
+        (else "Stopped")))
+
+    (defun unfinished? (status) (or (string=? status "running") (string=? status "stopped")))
+
+    (defun known (x places) (if (number? x) (fixed x places) "n/a"))
+
+    (defun progress (s kind view)
+      (let ((pairs (/ (of (view-ref view 'summary) 'games) 2)) (total (run-total (view-ref view 'config))))
+        (ui:progress (if (playing? s kind) "Pairs" (status-text (view-ref view 'status)))
+          'value (/ (* 1.0 pairs) total)
+          'detail (string-append (number->string (exact pairs)) " / " (number->string total)))))
+
+    (defun run-panel (s kind view)
+      (ui:panel
+        'title (string-append "Run " (number->string (view-ref view 'id)))
+        (ui:text (config-title (view-ref view 'config)))
+        (progress s kind view)
+        (if (or (job-kind s) (= 0 (of (view-ref view 'summary) 'games)))
+          #f
+          (ui:row 'flex 0
+            (if (unfinished? (view-ref view 'status))
+              (ui:button "Resume" 'variant "primary" 'on-click (lambda (ev) (resume-run! s kind)))
+              #f)
+            (ui:button "Save games as PGN" 'on-click (lambda (ev) (export-games! s kind)))))))
+
+    ;; Games in this run that an engine lost by misbehaving.
+    (defun faults (kind summary)
+      (let ((names (if (string=? kind "sprt") '("New" "Base") '("Plus" "Minus"))))
+        (if (null? (of summary 'faults))
+          #f
+          (maui:list '(("Engine" "left") ("Lost by" "wide") ("Games" "right"))
+            (map
+              (lambda (f)
+                (list (if (car (car f)) (car names) (cadr names)) (symbol->string (cdr (car f))) (number->string (cdr f))))
+              (of summary 'faults))
+            'title "Engine faults in this run"
+            'max-height 150
+            'flex 0))))
+
+    (defun wdl-text (summary) (join-with (map number->string (of summary 'wdl)) " / "))
+
+    (defun speed (s kind view)
+      (if (playing? s kind)
+        (list (cons "Games a minute" (number->string (exact (round (games-a-minute view))))))
+        '()))
+
+    ;; --- SPRT ----------------------------------------------------------
+
+    (defun llr-chart (view)
+      (let* ((summary (view-ref view 'summary))
+             (history (reverse (cdr (view-ref view 'charted))))
+             (end (max 10 (if (null? history) 0 (car (car (cdr (view-ref view 'charted)))))))
+             (limit (lambda (y label slot) (chart:line (list 0 end) (list y y) 'label label 'width 1 'slot slot))))
+        (chart:plot
+          'title "Log likelihood ratio"
+          'subtitle "The test ends when the line reaches a limit"
+          'height 250
+          'x (chart:axis "Pairs" 'format "int" 'min 0 'max end)
+          'y (chart:axis "LLR" 'format "num" 'zero #t)
+          (limit (of summary 'upper) "H1: better" 5)
+          (limit (of summary 'lower) "H0: no gain" 7)
+          (chart:line (cons 0 (map car history)) (cons 0.0 (map cdr history)) 'label "LLR" 'slot 0))))
+
+    (defun engines-table (view)
+      (let ((rows (view-ref view 'engines)))
+        (if (null? rows)
+          #f
+          (maui:list '(("Engine" "wide") ("Depth" "right") ("ms a move" "right") ("Knodes/s" "right"))
+            (map2
+              (lambda (name r)
+                (list name (known (of r 'depth) 1) (known (of r 'ms) 0)
+                  (if (number? (of r 'nps)) (fixed (/ (of r 'nps) 1000.0) 0) "n/a")))
+              (take (length rows) '("New" "Base"))
+              rows)
+            'title "Engines"
+            'flex 0))))
+
+    (defun sprt-results (s view)
+      (let* ((u (view-ref view 'summary)) (games (of u 'games)) (level (caddr (of u 'counts))) (test (of (view-ref view 'config) 'test)))
+        (list
+          (llr-chart view)
+          (ui:panel 'title "Result"
+            (ui:row 'flex 0
+              (ui:stat "LLR" (fixed (of u 'llr) 2))
+              (ui:stat "Elo" (if (of u 'elo) (fixed (car (of u 'elo)) 1) "n/a"))
+              (ui:stat "LOS" (string-append (fixed (* 100.0 (of u 'los)) 1) "%")))
+            (ui:kv
+              (append
+                (list
+                  (cons "Question" (string-append (number->string (car test)) " or " (number->string (cadr test)) " nElo"))
+                  (cons "Elo" (plus-minus (of u 'elo)))
+                  (cons "Normalised Elo" (plus-minus (of u 'nelo)))
+                  (cons "Games" (number->string games))
+                  (cons "Won / drawn / lost" (wdl-text u))
+                  (cons "Points" (string-append (fixed (of u 'points) 1) " (" (percent (if (= games 0) 0.5 (/ (of u 'points) games))) ")"))
+                  (cons "Pairs scoring 0, 0.5, 1, 1.5, 2" (join-with (map number->string (of u 'counts)) ", "))
+                  (cons "Level pairs"
+                    (string-append (percent (of u 'level)) ": " (number->string (of u 'traded)) " win + loss, "
+                      (number->string (- level (of u 'traded))) " two draws"))
+                  (cons "Pairs won for each lost" (known (of u 'ratio) 2)))
+                (speed s "sprt" view))))
+          (faults "sprt" u)
+          (engines-table view))))
+
+    ;; --- SPSA ----------------------------------------------------------
+
+    (defun shown (p x) (if (param-integer? p) (fixed x 1) (fixed x 4)))
+
+    ;; Every parameter on one chart: steps of its own C_end from its start.
+    (defun values-chart (view params)
+      (let* ((history (reverse (cdr (view-ref view 'charted)))) (end (max 10 (if (null? history) 0 (car (car (cdr (view-ref view 'charted))))))))
+        (chart:plot
+          'title "Parameters"
+          'subtitle "How far each has moved from its start, in steps of its C_end"
+          'height 300
+          'x (chart:axis "Pairs" 'format "int" 'min 0 'max end)
+          'y (chart:axis "C_end steps" 'format "num" 'zero #t)
+          (map-indexed
+            (lambda (i p)
+              (chart:line (cons 0 (map car history))
+                (cons 0.0
+                  (map (lambda (h) (/ (- (list-ref (cdr h) i) (param-start p)) (* 1.0 (param-c-end p)))) history))
+                'label (param-name p) 'slot (modulo i 8) 'key (param-name p)))
+            params))))
+
+    (defun spsa-results (s view)
+      (let* ((u (view-ref view 'summary)) (params (parse-params (of (view-ref view 'config) 'params))) (now (of u 'now)))
+        (list
+          (values-chart view params)
+          (maui:list '(("Parameter" "wide") ("Start" "right") ("Now" "right") ("Range" "right"))
+            (map2
+              (lambda (p v)
+                (list (param-name p) (shown p (param-start p)) (shown p v)
+                  (string-append (number->string (param-min p)) " to " (number->string (param-max p)))))
+              params now)
+            'title "Values"
+            'flex 0)
+          (ui:panel 'title "Games"
+            (ui:kv (append (list (cons "Games" (number->string (of u 'games))) (cons "Plus side won / drawn / lost" (wdl-text u))) (speed s "spsa" view))))
+          (faults "spsa" u)
+          (if (playing? s "spsa")
+            #f
+            (ui:panel 'title "Values to copy"
+              (ui:input "In the same format" 'multiline #t 'rows (max 2 (length params)) 'value (params->text params now)))))))
+
+    ;; --- saved runs ----------------------------------------------------
+
+    (defun runs-table (s kind)
+      (let ((runs (runs-of s kind)) (view (view-of s kind)))
+        (if (or (null? runs) (job-kind s))
+          #f
+          (maui:list '(("Run" "left") ("Started" "left") ("Games" "right") ("Status" "left") ("Engines" "wide"))
+            (map
+              (lambda (r)
+                (list (number->string (of r 'id)) (stamp-text (of r 'started)) (number->string (* 2 (of r 'pairs)))
+                  (status-text (of r 'status)) (of r 'title)))
+              runs)
+            'title "Saved runs"
+            'selected (and view (index-of (view-ref view 'id) (map (lambda (r) (of r 'id)) runs) 0))
+            'flex 0
+            'max-height 400
+            'on-delete (lambda (i) (delete-run! s (of (list-ref runs i) 'id)))
+            'on-select (lambda (i) (open-run! s (of (list-ref runs i) 'id)))))))
+
+    (defun index-of (x xs i) (cond ((null? xs) #f) ((equal? x (car xs)) i) (else (index-of x (cdr xs) (+ i 1)))))
+
+    (defun results-view (s kind)
+      (let ((view (view-of s kind)))
+        (ui:column 'width 500
+          (if view
+            (list (run-panel s kind view) (if (string=? kind "sprt") (sprt-results s view) (spsa-results s view)))
+            (ui:panel 'title "Results" (ui:text "Nothing has been played yet." 'muted #t))))))))

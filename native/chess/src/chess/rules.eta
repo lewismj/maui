@@ -1,0 +1,80 @@
+;;; chess/rules.eta -- The rules of chess, from chess-library through Maui's
+;;; sidecar.
+;;;
+;;; A board remembers its moves, so it can see repetitions. It belongs to the
+;;; actor that made it: send FENs and moves between actors, not boards.
+;;; Moves are UCI strings ("e2e4", "e7e8q", castling as "e1g1").
+
+(module chess.rules
+  (export chess:start-fen
+    chess:board
+    chess:fen
+    chess:turn
+    chess:legal-moves
+    chess:play!
+    chess:status
+    chess:check?
+    chess:san
+    chess:perft
+    chess:read-pgn
+    chess:halfmoves
+    chess:move-number
+    chess:read-openings
+    pgn-headers
+    pgn-header
+    pgn-fen
+    pgn-moves
+    pgn-last-comment
+    pgn-error)
+  (begin
+
+    (define chess:start-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+
+    ;; A board set up from a FEN. An invalid FEN is an error.
+    (defun chess:board (fen) (%chess-board fen))
+
+    (defun chess:fen (board) (%chess-fen board))
+
+    ;; 'white or 'black.
+    (defun chess:turn (board) (%chess-turn board))
+
+    (defun chess:legal-moves (board) (%chess-legal-moves board))
+
+    ;; Play a move: #t, or #f (and no change) if it is not legal.
+    (defun chess:play! (board move) (%chess-play! board move))
+
+    ;; 'playing, or why the game is over: 'checkmate, 'stalemate,
+    ;; 'repetition, 'fifty-moves or 'insufficient-material.
+    (defun chess:status (board) (%chess-status board))
+
+    (defun chess:check? (board) (%chess-check? board))
+
+    ;; Half-moves since the last capture or pawn move.
+    (defun chess:halfmoves (board) (%chess-halfmoves board))
+
+    (defun chess:move-number (board) (%chess-move-number board))
+
+    ;; A legal move as people write it ("Nf3", "O-O"), before it is played;
+    ;; #f if it is not legal.
+    (defun chess:san (board move) (%chess-san board move))
+
+    ;; The number of positions after `depth` moves: a test of the rules.
+    (defun chess:perft (board depth) (%chess-perft board depth))
+
+    ;; Up to `limit` games of a PGN file, after the first `skip`. Read the
+    ;; results with the pgn- accessors below.
+    (defun chess:read-pgn (path skip limit) (%chess-read-pgn path skip limit))
+
+    ;; `limit` openings, each (fen . moves), from an EPD or PGN book after the
+    ;; first `skip`, starting again when the book runs out. Seed 0 keeps the
+    ;; book's order; any other seed shuffles it, always the same way.
+    (defun chess:read-openings (path seed skip limit) (%chess-read-openings path seed skip limit))
+
+    (defun pgn-headers (game) (vector-ref game 0))
+    (defun pgn-header (game name)
+      (let ((entry (assoc name (pgn-headers game)))) (and (pair? entry) (cdr entry))))
+    (defun pgn-fen (game) (vector-ref game 1))
+    (defun pgn-moves (game) (vector-ref game 2))
+    (defun pgn-last-comment (game) (vector-ref game 3))
+    ;; #f, or what is wrong with the game; its moves stop before the mistake.
+    (defun pgn-error (game) (vector-ref game 4))))

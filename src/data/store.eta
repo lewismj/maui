@@ -1,0 +1,199 @@
+;;; data/store.eta -- Runs, games and moves in one DuckDB file.
+;;;
+;;; A pair is written in one transaction when it finishes, so the file never
+;;; holds half a pair and a crash loses only pairs still being played.
+;;; DuckDB lets one process at a time open the file.
+
+(module data.store
+  (import std.core std.collections std.regex std.time db.duckdb actor.game)
+  (export store-open store-close!
+    store-new-run! store-delete-run! store-finish-run! store-run store-runs store-last-run
+    store-add-pair! store-results store-spsa-state store-spsa-history
+    store-games store-moves store-engine-stats)
+  (begin
+
+    (define schema
+      '("create table if not exists runs (id integer primary key, started varchar, kind varchar, status varchar, title varchar, config varchar, files varchar)"
+        "create table if not exists pairs (run integer, pair integer, finished integer, spsa varchar, primary key (run, pair))"
+        "create table if not exists games (run integer, pair integer, game integer, winner varchar, reason varchar, fen varchar, opening varchar, primary key (run, pair, game))"
+        ;; by_first: the run's first engine moved. cp and mate are from the
+        ;; mover's side.
+        "create table if not exists moves (run integer, pair integer, game integer, ply integer, by_first boolean, uci varchar, cp integer, mate integer, depth integer, ms integer, nodes bigint)"))
+
+    (defun store-open (path)
+      (let ((conn (catch (duckdb:open path))))
+        (unless (number? conn)
+          (error (string-append "could not open " path " (is another Maui using it?): " (caddr conn))))
+        (for-each (lambda (sql) (duckdb:exec conn sql)) schema)
+        conn))
+
+    (defun store-close! (conn) (duckdb:close! conn))
+
+    (defun cell (row name) (assoc-ref name row))
+    (defun one (conn sql params) (let ((rows (duckdb:query conn sql params))) (if (null? rows) #f (car rows))))
+
+    (defun datum->text (x) (let ((p (open-output-string))) (write x p) (get-output-string p)))
+
+    ;; --- runs ----------------------------------------------------------
+
+    ;; `config` and `files` are plain data. Returns the run's number.
+    (defun store-new-run! (conn kind title config files)
+      (let ((id (+ 1 (cell (one conn "select coalesce(max(id), 0) as id from runs" '()) 'id))))
+        (duckdb:query conn "insert into runs values (?, ?, ?, 'running', ?, ?, ?)"
+          (list id (time:format-iso8601-local (time:now-ms)) kind title (datum->text config) (datum->text files)))
+        id))
+
+    (defun store-delete-run! (conn run)
+      (duckdb:exec conn "begin transaction")
+      (let ((r (catch
+                 (begin
+                   (for-each (lambda (sql) (duckdb:query conn sql (list run)))
+                     '("delete from moves where run = ?" "delete from games where run = ?"
+                       "delete from pairs where run = ?" "delete from runs where id = ?"))
+                   (duckdb:exec conn "commit")
+                   'ok))))
+        (unless (eq? r 'ok)
+          (catch (duckdb:exec conn "rollback"))
+          (raise r))))
+
+    (defun store-finish-run! (conn run status)
+      (duckdb:query conn "update runs set status = ? where id = ?" (list status run)))
+
+    ;; A run as an alist: id, started, kind, status, title, config, files; #f
+    ;; if there is none.
+    (defun store-run (conn run)
+      (let ((row (one conn "select * from runs where id = ?" (list run))))
+        (and row
+          (map
+            (lambda (c) (if (or (eq? (car c) 'config) (eq? (car c) 'files)) (cons (car c) (string->datum (cdr c))) c))
+            row))))
+
+    ;; The number of the newest run, only an unfinished one if asked; or #f.
+    (defun store-last-run (conn unfinished?)
+      (let ((id (cell
+                  (one conn
+                    (if unfinished?
+                      "select max(id) as id from runs where status in ('running', 'stopped')"
+                      "select max(id) as id from runs")
+                    '())
+                  'id)))
+        (and (number? id) id)))
+
+    (defun store-runs (conn)
+      (duckdb:query conn
+        "select id, started, kind, status, title, (select count(*) from pairs where run = id) as pairs from runs order by id"
+        '()))
+
+    ;; --- pairs ---------------------------------------------------------
+
+    (defun shown (x) (if (number? x) (number->string (exact x)) ""))
+
+    ;; One move as "uci,cp,mate,depth,ms,nodes"; a missing number is empty.
+    (defun write-move (m port)
+      (let ((score (cadr m)))
+        (for-each (lambda (s) (write-string s port))
+          (list (car m)
+            "," (if (and score (eq? (car score) 'cp)) (shown (cadr score)) "")
+            "," (if (and score (eq? (car score) 'mate)) (shown (cadr score)) "")
+            "," (shown (caddr m)) "," (shown (list-ref m 3)) "," (shown (list-ref m 4))))))
+
+    (defun moves->text (moves)
+      (let ((port (open-output-string)))
+        (let loop ((ms moves))
+          (write-move (car ms) port)
+          (if (null? (cdr ms))
+            (get-output-string port)
+            (begin (write-string " " port) (loop (cdr ms)))))))
+
+    ;; All moves of a game in one statement; DuckDB splits the text.
+    (define insert-moves
+      "insert into moves select ?, ?, ?, i, (i % 2 = 1) = ?, s[1], try_cast(s[2] as integer), try_cast(s[3] as integer), try_cast(s[4] as integer), try_cast(s[5] as integer), try_cast(s[6] as bigint) from (select i, string_split(t, ',') as s from (select unnest(range(1, len(r) + 1)) as i, unnest(r) as t from (select string_split(?, ' ') as r)))")
+
+    ;; Whether the first engine, white in game 1, makes a game's first move
+    ;; after the opening.
+    (defun first-engine-starts? (n opening)
+      (let* ((white-in-fen? (if (regex:search "^\\S+ w " (car opening)) #t #f))
+             (white-starts? (eq? white-in-fen? (= 0 (modulo (length (cdr opening)) 2)))))
+        (eq? white-starts? (= n 1))))
+
+    (defun add-game! (conn run pair n game)
+      (duckdb:query conn "insert into games values (?, ?, ?, ?, ?, ?, ?)"
+        (list run pair n (symbol->string (game-winner game)) (symbol->string (game-reason game))
+          (car (game-opening game)) (join-with (cdr (game-opening game)) " ")))
+      (unless (null? (game-moves game))
+        (duckdb:query conn insert-moves
+          (list run pair n (first-engine-starts? n (game-opening game)) (moves->text (game-moves game))))))
+
+    ;; Save a finished pair. `spsa` is plain data to resume tuning from, or #f.
+    (defun store-add-pair! (conn run pair games spsa)
+      (duckdb:exec conn "begin transaction")
+      (let ((r (catch
+                 (begin
+                   (duckdb:query conn
+                     "insert into pairs select ?, ?, (select count(*) from pairs where run = ?), ?"
+                     (list run pair run (datum->text spsa)))
+                   (add-game! conn run pair 1 (car games))
+                   (add-game! conn run pair 2 (cadr games))
+                   (duckdb:exec conn "commit")
+                   'ok))))
+        (unless (eq? r 'ok)
+          (catch (duckdb:exec conn "rollback"))
+          (raise r))))
+
+    (defun words (text) (if (string=? text "") '() (vector->list (regex:split " " text))))
+
+    (defun row->game (row)
+      (list (string->symbol (cell row 'winner)) (string->symbol (cell row 'reason)) '()
+        (cons (cell row 'fen) (words (cell row 'opening)))))
+
+    ;; Finished pairs in the order they finished, as (pair game1 game2), the
+    ;; games without their moves.
+    (defun store-results (conn run)
+      (let loop ((rows (duckdb:query conn
+                         "select g.* from games g join pairs p on g.run = p.run and g.pair = p.pair where g.run = ? order by p.finished, g.game"
+                         (list run)))
+                 (out '()))
+        (if (null? rows)
+          (reverse out)
+          (loop (cdr (cdr rows))
+            (cons (list (cell (car rows) 'pair) (row->game (car rows)) (row->game (cadr rows))) out)))))
+
+    ;; What the last finished pair saved, or #f.
+    (defun store-spsa-state (conn run)
+      (let ((row (one conn "select spsa from pairs where run = ? order by finished desc limit 1" (list run))))
+        (and row (string->datum (cell row 'spsa)))))
+
+    ;; ((pairs . values) ...): the values after that many pairs had finished.
+    (defun store-spsa-history (conn run)
+      (map (lambda (r) (cons (+ 1 (cell r 'finished)) (car (string->datum (cell r 'spsa)))))
+        (duckdb:query conn "select finished, spsa from pairs where run = ? order by finished" (list run))))
+
+    ;; --- reading games -------------------------------------------------
+
+    ;; Every game of a run as (pair number game), without its moves.
+    (defun store-games (conn run)
+      (map (lambda (r) (list (cell r 'pair) (cell r 'game) (row->game r)))
+        (duckdb:query conn "select * from games where run = ? order by pair, game" (list run))))
+
+    (defun number-or-false (x) (and (number? x) x))
+
+    ;; The moves of one game, as the game had them: (uci score depth ms nodes).
+    (defun store-moves (conn run pair game)
+      (map
+        (lambda (r)
+          (list (cell r 'uci)
+            (cond ((number? (cell r 'cp)) (list 'cp (cell r 'cp)))
+              ((number? (cell r 'mate)) (list 'mate (cell r 'mate)))
+              (else #f))
+            (number-or-false (cell r 'depth))
+            (cell r 'ms)
+            (number-or-false (cell r 'nodes))))
+        (duckdb:query conn "select * from moves where run = ? and pair = ? and game = ? order by ply"
+          (list run pair game))))
+
+    ;; For the first engine, then the second, an alist: moves, depth and ms
+    ;; (averages a move) and nps.
+    (defun store-engine-stats (conn run)
+      (duckdb:query conn
+        "select by_first, count(*) as moves, avg(depth) as depth, avg(ms) as ms, 1000.0 * sum(nodes)::double / nullif(sum(ms) filter (nodes is not null), 0)::double as nps from moves where run = ? group by by_first order by by_first desc"
+        (list run)))))

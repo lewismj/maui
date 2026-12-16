@@ -1,0 +1,76 @@
+;;; ui/shell.eta -- Maui's window: a home screen with a card for SPRT and one
+;;; for SPSA. Opening one shows its page, with a way back home.
+
+(module ui.shell
+  (import std.core std.collections std.ui actor.run ui.session ui.setup ui.games ui.results ui.picker)
+  (export run-maui maui-view)
+  (begin
+
+    ;; (kind title about icon)
+    (define sections
+      (list
+        (list "sprt" "SPRT"
+          "Is the new engine better? Plays it against the old one and stops as soon as the evidence is enough."
+          "shield-check")
+        (list "spsa" "SPSA"
+          "Tune an engine's parameters by playing it against itself with slightly different values."
+          "settings")))
+
+    (defun section (kind) (find-section kind sections))
+    (defun find-section (kind ss) (if (string=? kind (car (car ss))) (car ss) (find-section kind (cdr ss))))
+
+    (defun open-page! (s page) (ui:set! s 'picker #f) (ui:set! s 'page page))
+
+    (define card-width 340)
+
+    (defun home-view (s)
+      (ui:column 'align "center"
+        (ui:column 'width (+ card-width 12 card-width)
+          (ui:heading "Maui")
+          (ui:text "Test and tune chess engines" 'muted #t)
+          (ui:row 'flex 0
+            (map
+              (lambda (sec)
+                (ui:card 'title (cadr sec) 'icon (list-ref sec 3) 'width card-width
+                  'on-click (lambda (ev) (open-page! s (car sec)))
+                  (ui:text (caddr sec) 'muted #t)))
+              sections))
+          (if (or (ui:get s 'failure) (ui:get s 'problem)) (ui:text (or (ui:get s 'failure) (ui:get s 'problem)) 'tone "critical") #f))))
+
+    (defun page-view (s kind)
+      (list
+        (ui:row 'flex 0 'align "center"
+          (ui:button "\x2190;" 'variant "highlight" 'on-click (lambda (ev) (open-page! s "home")))
+          (ui:heading (cadr (section kind))))
+        (ui:row
+          (setup-view s kind)
+          (ui:column (if (ui:get s 'picker) (picker-view s) (list (games-view s kind) (runs-table s kind))))
+          (results-view s kind))))
+
+    ;; The run being played, when its own page is not on screen.
+    (defun progress-box (s)
+      (let* ((kind (job-kind s)) (view (and kind (view-of s kind))))
+        (if (and kind (not (equal? kind (ui:get s 'page))))
+          (ui:float 'title (string-append (cadr (section kind)) " is playing")
+            (if view
+              (let ((pairs (exact (/ (assoc-ref 'games (view-ref view 'summary)) 2))) (total (run-total (view-ref view 'config))))
+                (ui:progress "Pairs" 'value (/ (* 1.0 pairs) total)
+                  'detail (string-append (number->string pairs) " / " (number->string total))))
+              (ui:progress "Starting"))
+            (ui:button "Open" 'on-click (lambda (ev) (open-page! s kind))))
+          #f)))
+
+    (defun maui-view (s)
+      (let ((page (ui:get s 'page)))
+        (ui:window (if (string=? page "home") "Maui" (string-append "Maui - " (cadr (section page))))
+          'id "eta.app.maui" 'show-title #f 'window-width 1760 'window-height 1000
+          (if (string=? page "home") (home-view s) (page-view s page))
+          (progress-box s))))
+
+    ;; Open the app on the database at path `db`; returns when its last page
+    ;; has closed and any run has been saved.
+    (defun run-maui (db)
+      (let ((s (session-state db)))
+        (start-session! s)
+        (ui:run maui-view s 'on-tick session-tick! 'tick-ms 100)
+        (end-session! s)))))

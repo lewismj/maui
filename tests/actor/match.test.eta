@@ -1,0 +1,122 @@
+;;; tests/actor/match.test.eta -- Whole games and matches with real engine
+;;; processes: tests/fake_engine.eta run by the Eta interpreter.
+
+(module maui.actor.tests
+  (import std.test std.core std.collections std.os std.process std.fs std.time common.core.rng common.core.text chess.rules
+    domain.sprt domain.spsa domain.clock domain.adjudicate actor.engine actor.game actor.match actor.jobs)
+  (begin
+
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
+
+    ;; An engine is one program without arguments, so wrap the interpreter
+    ;; in a script.
+    (defun make-launcher ()
+      (unless (file-exists? dir) (fs:make-directory dir))
+      (let* ((script (fs:path-normalize (fs:path-join (current-directory) "tests" "fake_engine.eta")))
+             (windows? (process:windows?))
+             (path (fs:path-join dir (if windows? "engine.cmd" "engine.sh")))
+             (out (open-output-file path)))
+        (write-string
+          (if windows?
+            (string-append "@etai \"" script "\"\r\n")
+            (string-append "#!/bin/sh\nexec etai '" script "'\n"))
+          out)
+        (close-port out)
+        (unless windows? (process:run "chmod" (list "+x" path)))
+        path))
+    (defun process:windows? () (if (os:getenv "SystemRoot") #t #f))
+
+    (define launcher (make-launcher))
+    (defun fake options (make-spec "fake" launcher options))
+    (define fast (parse-limit "20+1"))
+    (define start (list chess:start-fen))
+    (defun never () #f)
+
+    ;; The result and reason of one game.
+    (defun outcome (white black limit)
+      (let* ((w (engine-start! white)) (b (engine-start! black)) (g (play-game w b limit 0 default-rules start #f)))
+        (engine-quit! w)
+        (engine-quit! b)
+        (list (game-winner g) (game-reason g) (length (game-moves g)))))
+
+    (define test-game
+      (make-test "a game ends by the rules, and misbehaving loses it"
+        (lambda ()
+          (assert-equal '(draw repetition 8) (outcome (fake) (fake) fast))
+          (assert-equal '(black disconnected 4) (outcome (fake '("Behave" . "crash")) (fake) fast))
+          (assert-equal '(black illegal-move 4) (outcome (fake '("Behave" . "illegal")) (fake) fast))
+          (assert-equal '(black time-forfeit 4) (outcome (fake '("Behave" . "hang")) (fake) (parse-limit "movetime=0.5"))))))
+
+    (define test-outside
+      (make-test "engines that stop together are nobody's loss"
+        (lambda ()
+          (let ((r (catch (outcome (fake '("Behave" . "crash")) (fake '("Behave" . "leave")) fast))))
+            (assert-equal "both engines of a game stopped at once, so something outside Maui ended them" (error-text r))))))
+
+    (defun start-error (spec) (let ((r (catch (engine-start! spec)))) (if (vector? r) 'started (caddr r))))
+
+    (define test-start
+      (make-test "an engine that cannot be used is refused by name"
+        (lambda ()
+          (assert-equal "x (C:/none.exe): no such file" (start-error (make-spec "x" "C:/none.exe" '())))
+          (assert-equal (string-append "fake (" launcher "): has no option Nope") (start-error (fake '("Nope" . "1"))))
+          (assert-equal (string-append "fake (" launcher "): option Hash does not accept 65") (start-error (fake '("Hash" . "65")))))))
+
+    (defun conditions (at-once) (make-conditions fast 0 default-rules #f 1 at-once #f))
+
+    (define test-sprt
+      (make-test "an SPRT counts pairs, blames the engine at fault and stops when asked"
+        (lambda ()
+          (let* ((seen (vector 0))
+                 (r (run-sprt! (fake) (fake '("Behave" . "crash")) (conditions 3) '(0.0 5.0 0.05 0.05) 5 '()
+                      (lambda (id tally games) (vector-set! seen 0 (+ 1 (vector-ref seen 0))))
+                      never)))
+            (assert-equal 5 (vector-ref seen 0))
+            (assert-equal '(0 0 0 0 5) (tally-counts (cdr r)))
+            (assert-equal '(10 0 0) (tally-wdl (cdr r)))
+            (assert-equal '(((#f . disconnected) . 10)) (tally-faults (cdr r))))
+          (let* ((seen (vector 0))
+                 (r (run-sprt! (fake) (fake) (conditions 2) '(0.0 5.0 0.05 0.05) 1000 '()
+                      (lambda (id tally games) (vector-set! seen 0 (+ 1 (vector-ref seen 0))))
+                      (lambda () (>= (vector-ref seen 0) 2)))))
+            (assert-equal 'stopped (car r))
+            (assert-true (< (tally-pairs (cdr r)) 5))))))
+
+    (define test-verdict
+      (make-test "an SPRT ends by itself once the evidence is enough"
+        (lambda ()
+          (let ((r (run-sprt! (fake) (fake '("Behave" . "crash")) (conditions 4) '(0.0 200.0 0.05 0.05) 100 '()
+                     (lambda (id t g) #f) never)))
+            (assert-equal 'h1 (car r))
+            (assert-true (< (tally-pairs (cdr r)) 100))))))
+
+    (define test-failure
+      (make-test "a match whose engine cannot start ends with the reason"
+        (lambda ()
+          (let ((r (catch (run-sprt! (fake) (make-spec "x" "C:/none.exe" '()) (conditions 2) '(0.0 5.0 0.05 0.05) 5 '()
+                            (lambda (id t g) #f) never))))
+            (assert-equal "x (C:/none.exe): no such file" (caddr r))))))
+
+    (define test-spsa
+      (make-test "SPSA plays every iteration, and drawn pairs change nothing"
+        (lambda ()
+          (let* ((s (make-spsa (parse-params "Level, int, 10, 0, 100, 2, 0.1") 4))
+                 (pairs (vector 0))
+                 (r (run-spsa! (fake) (conditions 2) s 1 (rng-new 1) '()
+                      (lambda (id tally games s) (vector-set! pairs 0 (tally-pairs tally))) never)))
+            (assert-equal 'done (car r))
+            (assert-equal 4 (vector-ref pairs 0))
+            (assert-equal '(10.0) (spsa-values (caddr r)))))))
+
+    (define book "tests/data/endings.pgn")
+    (define test-book
+      (make-test "a book gives the same openings for a seed, in blocks or at once, and starts again"
+        (lambda ()
+          (let ((all (chess:read-openings book 7 0 28)))
+            (assert-equal 28 (length all))
+            (assert-equal (take 14 all) (drop 14 all))
+            (assert-equal (take 5 (drop 3 all)) (chess:read-openings book 7 3 5))
+            (assert-false (equal? all (chess:read-openings book 8 0 28)))))))
+
+    (define suite (make-group "match" (list test-game test-outside test-start test-sprt test-verdict test-failure test-spsa test-book)))
+    (print-tap (run suite))))

@@ -1,0 +1,86 @@
+;;; actor/live.eta -- Shows a game to another actor while it is played.
+;;;
+;;; The watcher lives long and Eta keeps every different string for as long as
+;;; an actor lives, so positions go out as numbers; the only text is moves
+;;; such as "Nf3", of which there are few. At most ten messages a second are
+;;; sent for a game, so a fast match does not flood the watcher.
+
+(module actor.live
+  (import std.core std.collections std.actor std.time chess.rules)
+  (export live-start! live-move! live-end! fen->squares)
+  (begin
+
+    (define gap-ms 100)
+
+    ;; 64 numbers from a8 to h1: 0 empty, 1-6 white P N B R Q K, 7-12 black.
+    (defun fen->squares (fen)
+      (let ((squares (make-vector 64 0)) (letters "PNBRQKpnbrqk"))
+        (let loop ((i 0) (at 0))
+          (if (>= at 64)
+            squares
+            (let* ((c (substring fen i (+ i 1))) (n (string->number c)))
+              (cond (n (loop (+ i 1) (+ at (exact n))))
+                ((string=? c "/") (loop (+ i 1) at))
+                (else
+                  (vector-set! squares at (+ 1 (letter-index letters c 0)))
+                  (loop (+ i 1) (+ at 1)))))))))
+
+    (defun letter-index (letters c i)
+      (if (string=? c (substring letters i (+ i 1))) i (letter-index letters c (+ i 1))))
+
+    ;; "e4" -> 36.
+    (defun square-of (text)
+      (+ (* 8 (- 8 (exact (string->number (substring text 1 2)))))
+        (letter-index "abcdefgh" (substring text 0 1) 0)))
+
+    ;; #(watcher pair game board evals sans last-sent first-move black-first?)
+    ;; Returns #f, and everything below does nothing, without a watcher.
+    (defun live-start! (watcher pair game opening clocks)
+      (and watcher
+        (let* ((board (chess:board (car opening)))
+               (l (vector watcher pair game board '() '() 0 (chess:move-number board) (eq? 'black (chess:turn board)))))
+          (for-each
+            (lambda (m)
+              (vector-set! l 5 (cons (chess:san board m) (vector-ref l 5)))
+              (vector-set! l 4 (cons 0 (vector-ref l 4)))
+              (chess:play! board m))
+            (cdr opening))
+          (send-position! l #f clocks)
+          l)))
+
+    (defun centipawns (score white?)
+      (and score
+        (let ((x (if (eq? (car score) 'mate) (if (< (cadr score) 0) -1000 1000) (max -1000 (min 1000 (cadr score))))))
+          (if white? x (- 0 x)))))
+
+    ;; A move just played: `score` is the mover's, `clocks` (white . black) in
+    ;; ms, each #f with no clock.
+    (defun live-move! (l uci score clocks)
+      (when l
+        (let* ((board (vector-ref l 3)) (cp (centipawns score (eq? 'white (chess:turn board)))) (evals (vector-ref l 4)))
+          (vector-set! l 5 (cons (chess:san board uci) (vector-ref l 5)))
+          (vector-set! l 4 (cons (or cp (if (null? evals) 0 (car evals))) evals))
+          (chess:play! board uci)
+          (when (>= (- (time:monotonic-ms) (vector-ref l 6)) gap-ms) (send-position! l uci clocks)))))
+
+    ;; ('live pair game alist)
+    (defun send-position! (l uci clocks)
+      (vector-set! l 6 (time:monotonic-ms))
+      (send (vector-ref l 0)
+        (list 'live (vector-ref l 1) (vector-ref l 2)
+          (list (cons 'squares (fen->squares (chess:fen (vector-ref l 3))))
+            (cons 'from (if uci (square-of (substring uci 0 2)) -1))
+            (cons 'to (if uci (square-of (substring uci 2 4)) -1))
+            (cons 'turn (chess:turn (vector-ref l 3)))
+            (cons 'white-ms (car clocks))
+            (cons 'black-ms (cdr clocks))
+            (cons 'evals (list->vector (reverse (vector-ref l 4))))
+            (cons 'sans (reverse (vector-ref l 5)))
+            (cons 'first-move (vector-ref l 7))
+            (cons 'black-first (vector-ref l 8))))))
+
+    ;; The last position, then ('live-over pair game winner reason).
+    (defun live-end! (l winner reason last-uci clocks)
+      (when l
+        (send-position! l last-uci clocks)
+        (send (vector-ref l 0) (list 'live-over (vector-ref l 1) (vector-ref l 2) winner reason))))))

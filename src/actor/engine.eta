@@ -1,0 +1,154 @@
+;;; actor/engine.eta -- A running UCI engine: starting it, asking it for moves
+;;; and stopping it.
+;;;
+;;; Every wait has a time limit, so a silent engine cannot hold its actor.
+;;; While an engine thinks, its actor also looks for a 'stop message. An
+;;; engine belongs to the actor that started it.
+
+(module actor.engine
+  (import std.core std.collections std.process std.regex std.time std.actor common.core.text domain.uci)
+  (export make-spec spec-name spec-path spec-options
+    engine-start!
+    engine-id
+    engine-options
+    engine-new-game!
+    engine-go!
+    engine-gone?
+    engine-quit!)
+  (begin
+
+    ;; What to run: a display name, the program, and its UCI options as an
+    ;; alist of strings. Plain data, to send between actors.
+    (defun make-spec (name path options) (list name path options))
+    (define spec-name car)
+    (define spec-path cadr)
+    (define spec-options caddr)
+
+    (define start-ms 20000)
+    (define ready-ms 20000)
+    ;; How often a thinking engine's actor looks for 'stop.
+    (define slice-ms 200)
+
+    ;; #(spec handle id options)
+    (defun engine-spec (e) (vector-ref e 0))
+    (defun engine-handle (e) (vector-ref e 1))
+    ;; The name the engine gives itself, such as "tiki 0.0.9".
+    (defun engine-id (e) (vector-ref e 2))
+    (defun engine-options (e) (vector-ref e 3))
+
+    (defun fail (spec why) (error (string-append (spec-name spec) " (" (spec-path spec) "): " why)))
+
+    ;; One string per write: a command is never split across two pipe writes.
+    (defun say! (e command) (write-string (string-append command "\n") (process:stdin-port (engine-handle e))))
+
+    ;; Pass lines to `keep` until one of `kind` arrives, and return that
+    ;; line; 'timeout after `ms`, #f if the engine has gone.
+    (defun wait-for (e kind ms keep)
+      (let ((end (+ (time:monotonic-ms) ms)))
+        (let loop ()
+          (let* ((left (- end (time:monotonic-ms)))
+                 (line (if (> left 0) (process:read-line (engine-handle e) (exact left)) 'timeout)))
+            (cond ((not (string? line)) line)
+              ((eq? kind (uci-line-kind line)) line)
+              (else (keep line) (loop)))))))
+
+    (defun ignore (line) #f)
+
+    (defun ready! (e)
+      (say! e "isready")
+      (let ((answer (wait-for e 'readyok ready-ms ignore)))
+        (unless (string? answer)
+          (fail (engine-spec e) (if answer "did not answer isready" "stopped while getting ready")))))
+
+    (defun find-option (options name)
+      (cond ((null? options) #f) ((string=? name (option-name (car options))) (car options))
+        (else (find-option (cdr options) name))))
+
+    ;; Maui sets these for every engine, and a simple one may not offer them:
+    ;; then it has one thread, and no hash table to size.
+    (defun may-be-missing? (name value)
+      (or (string=? name "Hash") (and (string=? name "Threads") (string=? value "1"))))
+
+    (defun set-option! (e name value)
+      (let ((option (find-option (engine-options e) name)))
+        (cond
+          ((and (not option) (may-be-missing? name value)) #f)
+          ((not option) (fail (engine-spec e) (string-append "has no option " name)))
+          ((not (option-accepts? option value))
+           (fail (engine-spec e) (string-append "option " name " does not accept " value)))
+          (else (say! e (setoption-command name value))))))
+
+    ;; Run `thunk`; if it fails, stop the engine before passing the error on.
+    (defun or-stop! (e thunk)
+      (let ((r (catch (cons 'ok (thunk)))))
+        (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (begin (process:kill (engine-handle e)) (raise r)))))
+
+    ;; Start an engine, set its options and wait until it is ready. Fails with
+    ;; a message that names the engine.
+    (defun engine-start! (spec)
+      (unless (file-exists? (spec-path spec)) (fail spec "no such file"))
+      (let* ((handle (catch (process:spawn (spec-path spec) '()
+                              (list (cons 'cwd (folder-of (spec-path spec))) '(stderr . null)))))
+             (id (vector (spec-name spec)))
+             (options (vector '())))
+        (unless (process:handle? handle) (fail spec "could not be started"))
+        (let ((e (vector spec handle #f '())))
+          (or-stop! e
+            (lambda ()
+              (say! e "uci")
+              (let ((answer (wait-for e 'uciok start-ms
+                              (lambda (line)
+                                (let ((m (regex:search "^id\\s+name\\s+(.*)$" line)) (o (and (eq? 'option (uci-line-kind line)) (parse-option line))))
+                                  (when m (vector-set! id 0 (regex-match-group m 1)))
+                                  (when o (vector-set! options 0 (cons o (vector-ref options 0)))))))))
+                (unless (string? answer) (fail spec "is not answering as a UCI engine")))
+              (vector-set! e 2 (vector-ref id 0))
+              (vector-set! e 3 (reverse (vector-ref options 0)))
+              (for-each (lambda (o) (set-option! e (car o) (cdr o))) (spec-options spec))
+              (ready! e)
+              e)))))
+
+    (defun engine-new-game! (e) (say! e "ucinewgame") (ready! e))
+
+    (defun stop-asked? () (let ((m (receive-after 0))) (and m (or (eq? m 'stop) (stop-asked?)))))
+
+    (define scored " score (?:cp|mate) ")
+
+    ;; Ask for a move. `position` and `go` are UCI commands; `ms` is when to
+    ;; give up. Returns one of
+    ;;   ('move uci ms info)   uci is #f for "bestmove (none)"; info is the last
+    ;;                         line with a score, unparsed, or #f
+    ;;   ('timeout ms)  ('gone)  ('stopped)
+    (defun engine-go! (e position go ms)
+      (let ((sent (if (stop-asked?) 'stop (catch (begin (say! e position) (say! e go) 'ok))))
+            (start (time:monotonic-ms)))
+        (if (not (eq? sent 'ok))
+          (if (eq? sent 'stop) '(stopped) '(gone))
+          (let loop ((info #f))
+            (let* ((spent (- (time:monotonic-ms) start))
+                   (line (process:read-line (engine-handle e) (exact (max 1 (min slice-ms (- ms spent)))))))
+              (cond ((not line) '(gone))
+                ((eq? line 'timeout)
+                 (cond ((stop-asked?) '(stopped))
+                   ((>= (- (time:monotonic-ms) start) ms) (list 'timeout (- (time:monotonic-ms) start)))
+                   (else (loop info))))
+                (else
+                  (case (uci-line-kind line)
+                    ((bestmove) (list 'move (parse-bestmove line) (- (time:monotonic-ms) start) info))
+                    ((info) (loop (if (regex:search scored line) line info)))
+                    (else (loop info))))))))))
+
+    ;; Whether an engine's program has ended, or does within `ms`.
+    (defun engine-gone? (e ms)
+      (let ((end (+ (time:monotonic-ms) ms)))
+        (let loop ()
+          (cond ((not (process:alive? (engine-handle e))) #t)
+            ((>= (time:monotonic-ms) end) #f)
+            (else (time:sleep-ms 20) (loop))))))
+
+    ;; Ask an engine to leave, and make sure that it does.
+    (defun engine-quit! (e)
+      (let ((h (engine-handle e)))
+        (catch (begin (say! e "stop") (say! e "quit")))
+        (unless (catch (process:wait h 1000)) (process:kill h))
+        'ok))))

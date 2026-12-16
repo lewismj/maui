@@ -1,0 +1,157 @@
+;;; actor/jobs.eta -- The two jobs Maui runs: SPRT and SPSA. Each decides
+;;; which pairs to play and what their results mean; match.eta plays them.
+
+(module actor.jobs
+  (import std.core std.collections common.core.rng chess.rules
+    domain.sprt domain.spsa domain.adjudicate actor.engine actor.game actor.match)
+  (export make-conditions
+    run-sprt!
+    tally-counts tally-wdl tally-faults tally-traded tally-pairs saved-tally saved-score
+    run-spsa!)
+  (begin
+
+    ;; How games are played, for either job. `book` is a path or #f (the
+    ;; start position); seed 0 takes its openings in order. `watcher` is an
+    ;; actor to show the games to, or #f.
+    (define-record-type %conditions
+      (make-conditions limit margin rules book seed at-once watcher)
+      conditions?
+      (limit cond-limit)
+      (margin cond-margin)
+      (rules cond-rules)
+      (book cond-book)
+      (seed cond-seed)
+      (at-once cond-at-once)
+      (watcher cond-watcher))
+
+    (define openings-read 200)
+
+    ;; (f i) -> opening number i. Reads the book a block at a time.
+    (defun opening-source (conditions)
+      (let ((block (vector #f '())) (book (cond-book conditions)))
+        (lambda (i)
+          (if (not book)
+            (list chess:start-fen)
+            (let ((start (* openings-read (exact (floor (/ i openings-read))))))
+              (unless (equal? start (vector-ref block 0))
+                (vector-set! block 1
+                  (list->vector (chess:read-openings book (cond-seed conditions) start openings-read)))
+                (vector-set! block 0 start))
+              (vector-ref (vector-ref block 1) (- i start)))))))
+
+    (defun pair-for (conditions a b opening)
+      (make-pair a b (cond-limit conditions) (cond-margin conditions) (cond-rules conditions) opening
+        (cond-watcher conditions)))
+
+    ;; --- tally: what has happened so far, from the first engine's side ---
+
+    ;; (pair-counts (wins draws losses) faults traded)
+    (define empty-tally (list no-pairs '(0 0 0) '() 0))
+    (define tally-counts car)
+    (define tally-wdl cadr)
+    ;; Games an engine lost by misbehaving: ((first-engine? . reason) . n).
+    (define tally-faults caddr)
+    ;; Level pairs that were a win and a loss, not two draws.
+    (defun tally-traded (t) (list-ref t 3))
+    (defun tally-pairs (t) (pair-total (tally-counts t)))
+
+    (defun add-game (wdl game side)
+      (let ((w (game-winner game)))
+        (map2 + wdl (cond ((eq? w 'draw) '(0 1 0)) ((eq? w side) '(1 0 0)) (else '(0 0 1))))))
+
+    (defun add-fault (faults game side)
+      (if (not (engine-at-fault? game))
+        faults
+        (let ((key (cons (not (eq? (game-winner game) side)) (game-reason game))))
+          (let loop ((left faults) (seen '()))
+            (cond ((null? left) (cons (cons key 1) faults))
+              ((equal? key (car (car left)))
+               (append (reverse seen) (cons (cons key (+ 1 (cdr (car left)))) (cdr left))))
+              (else (loop (cdr left) (cons (car left) seen))))))))
+
+    (defun add-games (tally games)
+      (list
+        (add-pair (tally-counts tally) (pair-score games))
+        (add-game (add-game (tally-wdl tally) (car games) 'white) (cadr games) 'black)
+        (add-fault (add-fault (tally-faults tally) (car games) 'white) (cadr games) 'black)
+        (+ (tally-traded tally)
+          (if (and (= 2 (pair-score games)) (not (eq? 'draw (game-winner (car games))))) 1 0))))
+
+    ;; --- pairs played before this session ------------------------------
+
+    ;; `saved` is ((id game game) ...) in the order they finished.
+    (defun saved-tally (saved) (foldl (lambda (t s) (add-games t (cdr s))) empty-tally saved))
+    (defun saved-score (s) (pair-score (cdr s)))
+    (defun saved-ids (saved) (foldl (lambda (h s) (hash-map-assoc h (car s) #t)) (hash-map) saved))
+
+    ;; --- SPRT ----------------------------------------------------------
+
+    ;; Test `new` against `base` until the evidence is enough, or `max-pairs`
+    ;; are played, `saved` included. `test` is (elo0 elo1 alpha beta). Calls
+    ;; (on-update id tally games) after each pair. Returns (verdict . tally),
+    ;; the verdict being 'h1, 'h0, 'undecided or 'stopped.
+    (defun run-sprt! (new base conditions test max-pairs saved on-update stop?)
+      (let* ((opening (opening-source conditions))
+             (played (saved-ids saved))
+             (tally (vector (saved-tally saved)))
+             (decide (lambda () (apply sprt-verdict (tally-counts (vector-ref tally 0)) test)))
+             (verdict (vector (decide)))
+             (end
+               (if (not (eq? 'continue (vector-ref verdict 0)))
+                 'ended
+                 (run-pairs! (cond-at-once conditions)
+                   (lambda (id)
+                     (cond ((>= id max-pairs) #f)
+                       ((hash-map-ref played id #f) 'skip)
+                       (else (pair-for conditions new base (opening id)))))
+                   (lambda (id games)
+                     (vector-set! tally 0 (add-games (vector-ref tally 0) games))
+                     (on-update id (vector-ref tally 0) games)
+                     (vector-set! verdict 0 (decide))
+                     (not (eq? 'continue (vector-ref verdict 0))))
+                   stop?))))
+        (cons
+          (case end ((stopped) 'stopped) ((done) 'undecided) (else (vector-ref verdict 0)))
+          (vector-ref tally 0))))
+
+    ;; --- SPSA ----------------------------------------------------------
+
+    (defun with-options (spec params chosen)
+      (let ((tuned (map2 (lambda (p v) (cons (param-name p) (number->string v))) params chosen)))
+        (make-spec (spec-name spec) (spec-path spec)
+          (append
+            (filter (lambda (o) (not (any? (lambda (t) (string=? (car t) (car o))) tuned))) (spec-options spec))
+            tuned))))
+
+    ;; Tune an engine: `spsa` says what and for how many iterations, each of
+    ;; `pairs-per` pairs. Every pair has its own perturbation, drawn from
+    ;; `rng`. Calls (on-update id tally games spsa) after each pair; the tally
+    ;; is of the plus side. Returns ('done or 'stopped, tally, spsa).
+    (defun run-spsa! (engine conditions spsa pairs-per rng saved on-update stop?)
+      (let* ((opening (opening-source conditions))
+             (played (saved-ids saved))
+             (params (spsa-params spsa))
+             (total (* pairs-per (spsa-iterations spsa)))
+             ;; spsa, tally, and the trials being played, by pair
+             (state (vector spsa (saved-tally saved) (hash-map)))
+             (end
+               (run-pairs! (cond-at-once conditions)
+                 (lambda (id)
+                   (cond ((>= id total) #f)
+                     ((hash-map-ref played id #f) 'skip)
+                     (else
+                       (let ((trial (spsa-perturb (vector-ref state 0) (+ 1 (exact (floor (/ id pairs-per)))) rng)))
+                         (vector-set! state 2 (hash-map-assoc (vector-ref state 2) id trial))
+                         (pair-for conditions
+                           (with-options engine params (trial-plus trial))
+                           (with-options engine params (trial-minus trial))
+                           (opening id))))))
+                 (lambda (id games)
+                   (let ((trial (hash-map-ref (vector-ref state 2) id)))
+                     (vector-set! state 2 (hash-map-dissoc (vector-ref state 2) id))
+                     (vector-set! state 0 (spsa-update (vector-ref state 0) trial (pair-wins-less-losses games)))
+                     (vector-set! state 1 (add-games (vector-ref state 1) games))
+                     (on-update id (vector-ref state 1) games (vector-ref state 0))
+                     #f))
+                 stop?)))
+        (list end (vector-ref state 1) (vector-ref state 0))))))

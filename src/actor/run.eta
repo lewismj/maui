@@ -1,0 +1,132 @@
+;;; actor/run.eta -- A saved run: starting one, playing it, and carrying on
+;;; with it later. The command line and the UI both play runs through here.
+;;;
+;;; What to play is a config, an alist of plain data kept with the run:
+;;;   kind                         "sprt" or "spsa"
+;;;   new, base                    SPRT: the engines' specs
+;;;   engine                       SPSA: the engine's spec
+;;;   tc margin rules book seed at-once     how games are played
+;;;   test pairs                   SPRT: (elo0 elo1 alpha beta), the most pairs
+;;;   params iterations pairs-per  SPSA: OpenBench's input text, and the length
+
+(module actor.run
+  (import std.core std.collections std.digest std.fs common.core.rng common.core.text
+    domain.clock domain.spsa domain.uci actor.engine actor.jobs data.store)
+  (export create-run! play-run! run-total side-names config-title with-defaults)
+  (begin
+
+    (defun of (config key) (assoc-ref key config))
+
+    (defun sprt? (config) (string=? "sprt" (of config 'kind)))
+
+    (defun specs (config) (if (sprt? config) (list (of config 'new) (of config 'base)) (list (of config 'engine))))
+
+    ;; The most pairs the run can have.
+    (defun run-total (config)
+      (if (sprt? config) (of config 'pairs) (* (of config 'iterations) (of config 'pairs-per))))
+
+    ;; UCI options over Maui's defaults; later ones replace earlier ones.
+    (defun with-defaults (options)
+      (foldl
+        (lambda (acc o) (append (filter (lambda (x) (not (string=? (car x) (car o)))) acc) (list o)))
+        '(("Hash" . "16") ("Threads" . "1"))
+        options))
+
+    ;; The names of the two sides.
+    (defun side-names (config)
+      (if (sprt? config)
+        (list (file-name (spec-path (of config 'new))) (file-name (spec-path (of config 'base))))
+        (let ((name (file-name (spec-path (of config 'engine)))))
+          (list (string-append name " plus") (string-append name " minus")))))
+
+    (defun config-title (config)
+      (if (sprt? config) (join-with (side-names config) " v ") (file-name (spec-path (of config 'engine)))))
+
+    (defun conditions (config watcher)
+      (make-conditions (parse-limit (of config 'tc)) (of config 'margin) (of config 'rules)
+        (of config 'book) (of config 'seed) (of config 'at-once) watcher))
+
+    ;; --- the files a result depends on ---------------------------------
+
+    (defun a-file? (path) (and (file-exists? path) (not (fs:directory? path))))
+
+    ;; The file that a string option names, such as a network, or #f: the
+    ;; value set or the engine's default, as it stands or beside the engine.
+    (defun option-file (spec option)
+      (let* ((set (filter (lambda (o) (string=? (car o) (option-name option))) (spec-options spec)))
+             (value (if (null? set) (option-default option) (cdr (car set)))))
+        (and (string? value) (not (string=? value ""))
+          (let ((beside (fs:path-join (folder-of (spec-path spec)) value)))
+            (cond ((a-file? value) value) ((a-file? beside) beside) (else #f))))))
+
+    ;; Starts the engine once, so a wrong setting is found before any game.
+    (defun files-of (spec)
+      (let* ((e (engine-start! spec))
+             (options (filter (lambda (o) (eq? 'string (option-type o))) (engine-options e))))
+        (engine-quit! e)
+        (cons (spec-path spec) (filter string? (map (lambda (o) (option-file spec o)) options)))))
+
+    (defun distinct (xs)
+      (foldl (lambda (acc x) (if (any? (lambda (y) (string=? x y)) acc) acc (append acc (list x)))) '() xs))
+
+    ;; ((path . sha256) ...) of the engines, the files they use and the book.
+    (defun fingerprints (config)
+      (let ((book (of config 'book)))
+        (when (and book (not (a-file? book))) (error (string-append "no such book: " book)))
+        (map (lambda (p) (cons p (digest:sha256-file p)))
+          (distinct (append (apply append (map files-of (specs config))) (if book (list book) '()))))))
+
+    (defun check-unchanged! (run)
+      (let* ((now (fingerprints (of run 'config)))
+             (changed (filter (lambda (f) (not (any? (lambda (g) (equal? f g)) now))) (of run 'files))))
+        (unless (null? changed)
+          (error
+            (string-append "cannot carry on with run " (number->string (of run 'id)) ": " (car (car changed))
+              " has changed since it started, so old and new games would not compare")))))
+
+    ;; --- runs ----------------------------------------------------------
+
+    ;; Check that everything can be played, and save a new run. Returns its
+    ;; number.
+    (defun create-run! (conn config title)
+      (store-new-run! conn (of config 'kind) title config (fingerprints config)))
+
+    ;; Play run `id`, from where it stopped if it has games already. After
+    ;; each pair calls (on-pair tally games spsa), spsa being #f in an SPRT.
+    ;; `watcher` is an actor to show the games to (see live.eta), or #f.
+    ;; Returns (status tally spsa). The status is 'h1, 'h0 or 'undecided
+    ;; (SPRT), 'done (SPSA) or 'stopped; only a stopped run can be continued.
+    (defun play-run! (conn id watcher on-pair stop?)
+      (let* ((run (or (store-run conn id) (error (string-append "there is no run " (number->string id)))))
+             (config (of run 'config))
+             (saved (store-results conn id)))
+        (unless (or (string=? "running" (of run 'status)) (string=? "stopped" (of run 'status)))
+          (error (string-append "run " (number->string id) " is finished: " (of run 'status))))
+        (check-unchanged! run)
+        (store-finish-run! conn id "running")
+        (let ((result ((if (sprt? config) play-sprt! play-spsa!) conn id config (conditions config watcher) saved on-pair stop?)))
+          (store-finish-run! conn id (symbol->string (car result)))
+          result)))
+
+    (defun play-sprt! (conn id config conditions saved on-pair stop?)
+      (let ((r (run-sprt! (of config 'new) (of config 'base) conditions (of config 'test)
+                 (of config 'pairs) saved
+                 (lambda (pair tally games)
+                   (store-add-pair! conn id pair games #f)
+                   (on-pair tally games #f))
+                 stop?)))
+        (list (car r) (cdr r) #f)))
+
+    ;; With each pair goes what is needed to carry on: the values so far and
+    ;; the state of the random numbers.
+    (defun play-spsa! (conn id config conditions saved on-pair stop?)
+      (let* ((state (store-spsa-state conn id))
+             (start (make-spsa (parse-params (of config 'params)) (of config 'iterations)))
+             (rng (rng-new (if state (- (cadr state) 1) (+ 1 (of config 'seed))))))
+        (run-spsa! (of config 'engine) conditions
+          (if state (spsa-with-values start (car state)) start)
+          (of config 'pairs-per) rng saved
+          (lambda (pair tally games spsa)
+            (store-add-pair! conn id pair games (list (spsa-values spsa) (rng-state rng)))
+            (on-pair tally games spsa))
+          stop?)))))

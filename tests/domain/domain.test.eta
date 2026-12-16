@@ -1,0 +1,120 @@
+;;; tests/domain/domain.test.eta -- SPRT against fastchess's own reports;
+;;; SPSA, clocks, UCI text and adjudication.
+
+(module maui.domain.tests
+  (import std.test std.core std.collections std.io common.core.rng
+    domain.sprt domain.spsa domain.clock domain.uci domain.adjudicate)
+  (begin
+
+    ;; Each line: five pair counts, elo0, elo1, then the LLR, nElo, its
+    ;; error, Elo and its error as fastchess printed them.
+    (defun read-rows (path)
+      (let ((port (open-input-file path)))
+        (let loop ((out '()))
+          (let ((line (read-line port)))
+            (if line (loop (cons (string->datum line) out)) (begin (close-port port) out))))))
+
+    (define test-sprt
+      (make-test "LLR, nElo and Elo agree with fastchess to its two decimals"
+        (lambda ()
+          (let ((reports (read-rows "tests/data/fastchess_reports.txt")))
+            (assert-equal 60 (length reports))
+            (for-each
+              (lambda (r)
+                (let* ((c (take 5 r)) (at (lambda (i) (list-ref r i))) (n (nelo-estimate c)) (e (elo-estimate c)))
+                  (assert-approx-equal (at 7) (sprt-llr c (at 5) (at 6)) 0.0051)
+                  (assert-approx-equal (at 8) (car n) 0.0051)
+                  (assert-approx-equal (at 9) (cdr n) 0.0051)
+                  (assert-approx-equal (at 10) (car e) 0.0051)
+                  (assert-approx-equal (at 11) (cdr e) 0.0051)))
+              reports))
+          ;; Five pair counts, then LOS %, DrawRatio % and PairsRatio.
+          (for-each
+            (lambda (r)
+              (let ((c (take 5 r)))
+                (assert-approx-equal (list-ref r 5) (* 100.0 (los c)) 0.0051)
+                (assert-approx-equal (list-ref r 6) (* 100.0 (level-share c)) 0.0051)
+                (assert-approx-equal (list-ref r 7) (pairs-ratio c) 0.0051)))
+            (read-rows "tests/data/fastchess_ratios.txt"))
+          (assert-equal 'h1 (sprt-verdict '(4 131 517 198 25) 0.0 5.0 0.05 0.05))
+          (assert-equal 'h0 (sprt-verdict '(25 198 517 131 4) 0.0 5.0 0.05 0.05))
+          (assert-equal 'continue (sprt-verdict no-pairs 0.0 5.0 0.05 0.05))
+          (assert-equal '(0 0 0 1 0) (add-pair no-pairs 3)))))
+
+    (define text "Margin, int, 80, 10, 200, 8, 0.002\r\nScale, float, 1.5, 0.5, 3.0, 0.2, 0.002\n")
+
+    (define test-spsa
+      (make-test "SPSA reads OpenBench's input, stays in range and finds a known best value"
+        (lambda ()
+          (let* ((params (parse-params text)) (s (make-spsa params 1000)) (r (rng-new 5)))
+            (assert-equal '("Margin" "Scale") (map param-name params))
+            ;; At the last iteration C and R are C_end and R_end.
+            (assert-approx-equal 8.0 (car (spsa-scale s (car params) 1000)) 1e-9)
+            (assert-approx-equal 0.002 (cdr (spsa-scale s (car params) 1000)) 1e-9)
+            (assert-true (not (= (car (trial-plus (spsa-perturb s 1 r))) (car (trial-minus (spsa-perturb s 1 r))))))
+            ;; A simulated engine that is best at Margin 120 and Scale 1.0:
+            ;; the side nearer to that wins more often.
+            (let* ((badness (lambda (v) (+ (pow (/ (- (car v) 120.0) 40.0) 2) (pow (/ (- (cadr v) 1.0) 0.5) 2))))
+                   (play (lambda (t)
+                           (let ((p (/ 1.0 (+ 1.0 (exp (- (badness (trial-plus t)) (badness (trial-minus t))))))))
+                             (if (< (rng-uniform! r) p) 2 -2))))
+                   (end (let loop ((s (make-spsa params 4000)) (k 1))
+                          (if (> k 4000) s (let ((t (spsa-perturb s k r))) (loop (spsa-update s t (play t)) (+ k 1)))))))
+              (assert-approx-equal 120.0 (car (spsa-values end)) 12.0)
+              (assert-approx-equal 1.0 (cadr (spsa-values end)) 0.2)
+              (assert-equal 2 (length (parse-params (params->text params (spsa-values end)))))))
+          (for-each
+            (lambda (bad) (assert-false (eq? 'ok (catch (begin (parse-params bad) 'ok))) bad))
+            '("" "A, int, 5" "A, int, 5, 6, 9, 1, 1" "A, word, 5, 1, 9, 1, 1" "A, int, 5, 1, 9, 1, 1\nA, int, 5, 1, 9, 1, 1")))))
+
+    (define test-clock
+      (make-test "time controls parse, run down and fall like fastchess's"
+        (lambda ()
+          (let ((l (parse-limit "8+0.08")) (m (parse-limit "2/10")))
+            (assert-equal '(clock 0 8000 80) l)
+            (assert-equal '(8080 . 0) (new-clock l))
+            (assert-equal '(7160 . 0) (clock-after l '(8080 . 0) 1000 0))
+            (assert-false (clock-after l '(50 . 0) 51 0))
+            (assert-equal '(80 . 0) (clock-after l '(50 . 0) 55 10))
+            (assert-equal '(19000 . 2) (clock-after m '(10000 . 1) 1000 0))
+            (assert-equal "go wtime 8080 btime 500 winc 80 binc 80" (go-command l '(8080 . 0) '(500 . 0) #t)))
+          (assert-equal '(nodes 20000) (parse-limit "nodes=20000"))
+          (assert-equal '(movetime 500) (parse-limit "movetime=0.5"))
+          (for-each (lambda (bad) (assert-false (parse-limit bad) bad)) '("" "fast" "0" "nodes=0" "8+")))))
+
+    (define test-uci
+      (make-test "options, search reports and moves are read from UCI text"
+        (lambda ()
+          (let ((o (parse-option "option name Hash type spin default 16 min 1 max 1024")))
+            (assert-equal "Hash" (option-name o))
+            (assert-true (option-accepts? o "64"))
+            (assert-false (option-accepts? o "0")))
+          (let ((o (parse-option "option name Analysis Contempt type combo default Both var Off var White Side var Both")))
+            (assert-equal "Analysis Contempt" (option-name o))
+            (assert-equal "Both" (option-default o))
+            (assert-equal '("Off" "White Side" "Both") (option-choices o)))
+          (assert-equal "" (option-default (parse-option "option name EvalFile type string default <empty>")))
+          (let ((i (parse-info "info depth 12 score cp -33 upperbound nodes 12 pv e2e4 e7e5")))
+            (assert-equal '(cp -33) (assoc-ref 'score i))
+            (assert-equal 12 (assoc-ref 'nodes i))
+            (assert-equal '("e2e4" "e7e5") (assoc-ref 'pv i)))
+          (assert-equal "e7e8q" (parse-bestmove "bestmove e7e8q ponder a2a3"))
+          (assert-false (parse-bestmove "bestmove (none)"))
+          (assert-equal '("+0.05" "-1.30" "0.00" "#-3") (map score->text '((cp 5) (cp -130) (cp 0) (mate -3)))))))
+
+    (defun after (n score halfmoves)
+      (let loop ((i 0) (t new-tracker)) (if (= i n) t (loop (+ i 1) (track default-rules t score halfmoves)))))
+
+    (define test-adjudicate
+      (make-test "games end early only when both engines have agreed for long enough"
+        (lambda ()
+          (assert-equal 'draw (verdict default-rules (after 16 '(cp 5) 20) '(cp 5) 40))
+          (assert-false (verdict default-rules (after 15 '(cp 5) 20) '(cp 5) 40))
+          (assert-false (verdict default-rules (after 16 '(cp 5) 20) '(cp 5) 39))
+          (assert-equal 'mover-loses (verdict default-rules (after 6 '(cp -700) 3) '(cp -700) 20))
+          (assert-equal 'mover-wins (verdict default-rules (after 6 '(mate 4) 3) '(mate 4) 20))
+          (assert-false (verdict default-rules (after 5 '(cp -700) 3) '(cp -700) 20))
+          (assert-false (verdict no-rules (after 50 '(cp 0) 20) '(cp 0) 90)))))
+
+    (define suite (make-group "domain" (list test-sprt test-spsa test-clock test-uci test-adjudicate)))
+    (print-tap (run suite))))

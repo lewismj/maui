@@ -1,0 +1,129 @@
+;;; actor/match.eta -- Plays pairs of games, several at once.
+;;;
+;;; Each pair has an actor of its own, which starts two engines, plays both
+;;; games and ends. Besides containing crashes, that keeps memory flat: Eta
+;;; frees the text an actor has read, and engines send a great deal of it,
+;;; only when the actor exits. The caller is the coordinator; what to play
+;;; and when to stop are its callbacks.
+
+(module actor.match
+  (import std.core std.collections std.actor std.time common.core.text domain.adjudicate actor.engine actor.game)
+  (export make-pair run-pairs! pair-score pair-wins-less-losses)
+  (begin
+
+    ;; A pair to play, as plain data. `a` and `b` are engine specs; `a` has
+    ;; white in the first game. `watcher` is an actor to show the games to, or
+    ;; #f.
+    (defun make-pair (a b limit margin rules opening watcher) (list a b limit margin rules opening watcher))
+
+    (defun points (game side)
+      (cond ((eq? (game-winner game) 'draw) 1) ((eq? (game-winner game) side) 2) (else 0)))
+
+    ;; What `a` scored over the pair, in half points: 0 to 4.
+    (defun pair-score (games) (+ (points (car games) 'white) (points (cadr games) 'black)))
+    (defun pair-wins-less-losses (games) (- (pair-score games) 2))
+
+    ;; --- a pair's own actor --------------------------------------------
+
+    ;; An engine that lost by misbehaving is replaced before the next game.
+    (defun fresh! (box game)
+      (when (engine-at-fault? game)
+        (engine-quit! (vector-ref box 0))
+        (vector-set! box 0 #f)
+        (vector-set! box 0 (engine-start! (vector-ref box 1)))))
+
+    (defun play-pair (id pair)
+      (let ((a (vector #f (car pair))) (b (vector #f (cadr pair))))
+        (let ((r (catch
+                   (begin
+                     (vector-set! a 0 (engine-start! (car pair)))
+                     (vector-set! b 0 (engine-start! (cadr pair)))
+                     (let* ((watcher (list-ref pair 6))
+                            (play (lambda (n white black)
+                                    (apply play-game (vector-ref white 0) (vector-ref black 0)
+                                      (append (take 4 (drop 2 pair)) (list (and watcher (list watcher id n)))))))
+                            (first (play 1 a b)))
+                       (if (not (game-winner first))
+                         'stopped
+                         (begin
+                           (fresh! a first)
+                           (fresh! b first)
+                           (let ((second (play 2 b a)))
+                             (if (game-winner second) (list 'played first second) 'stopped)))))))))
+          (for-each (lambda (box) (when (vector-ref box 0) (engine-quit! (vector-ref box 0)))) (list a b))
+          r)))
+
+    (defun start-pair! (id pair)
+      (let* ((parent (self))
+             (pid (spawn
+                    (lambda ()
+                      (let ((r (play-pair id pair)))
+                        (send parent
+                          (cond ((eq? r 'stopped) (list 'pair-stopped id))
+                            ((and (pair? r) (eq? (car r) 'played)) (list 'pair-played id (cdr r)))
+                            (else (list 'pair-failed id (error-text r))))))))))
+        (list id pid (monitor pid) pair)))
+
+    ;; --- the coordinator -----------------------------------------------
+
+    (define max-tries 3)
+
+    (defun by (key position actives)
+      (cond ((null? actives) #f) ((equal? key (list-ref (car actives) position)) (car actives))
+        (else (by key position (cdr actives)))))
+
+    (defun without (active actives) (filter (lambda (a) (not (= (car a) (car active)))) actives))
+
+    ;; End the pairs still playing: ask, then insist.
+    (defun stop-all! (actives)
+      (for-each (lambda (a) (send (cadr a) 'stop)) actives)
+      (let loop ((left actives) (end (+ (time:monotonic-ms) 15000)))
+        (when (pair? left)
+          (let ((m (receive-after (exact (max 1 (- end (time:monotonic-ms)))))))
+            (cond ((and (pair? m) (eq? (car m) 'DOWN))
+                   (loop (filter (lambda (a) (not (equal? (caddr a) (cadr m)))) left) end))
+              ((< (time:monotonic-ms) end) (loop left end))
+              (else (for-each (lambda (a) (kill (cadr a))) left)))))))
+
+    ;; Play pairs, `at-once` at a time, in the calling actor.
+    ;;   (next-pair id)          the pair numbered `id` (from 0); #f: no more;
+    ;;                         'skip: this one has been played already
+    ;;   (on-pair id games)      a finished pair; a true result ends the run
+    ;;   (stop?)                 looked at twice a second; true ends the run
+    ;; A 'stop message ends the run too.
+    ;; Returns 'done (no more pairs), 'ended (by on-pair) or 'stopped. A pair
+    ;; that fails for a reason other than an engine's play is tried again; if
+    ;; it keeps failing, all is stopped and the error raised.
+    (defun run-pairs! (at-once next-pair on-pair stop?)
+      (let loop ((id 0) (more? #t) (actives '()) (tries (hash-map)))
+        (cond
+          ((stop?) (stop-all! actives) 'stopped)
+          ((and more? (< (length actives) at-once))
+           (let ((pair (next-pair id)))
+             (cond ((not pair) (loop id #f actives tries))
+               ((eq? pair 'skip) (loop (+ id 1) #t actives tries))
+               (else (loop (+ id 1) #t (cons (start-pair! id pair) actives) tries)))))
+          ((null? actives) 'done)
+          (else
+            (let* ((m (receive-after 500))
+                   (kind (and (pair? m) (car m)))
+                   (active (cond ((eq? kind 'DOWN) (by (cadr m) 2 actives)) (kind (by (cadr m) 0 actives)) (else #f))))
+              (cond
+                ((eq? m 'stop) (stop-all! actives) 'stopped)
+                ((not active) (loop id more? actives tries))
+                ((eq? kind 'pair-played)
+                 (demonitor (caddr active) #t)
+                 (let ((left (without active actives)))
+                   (if (on-pair (car active) (caddr m))
+                     (begin (stop-all! left) 'ended)
+                     (loop id more? left tries))))
+                (else
+                  (demonitor (caddr active) #t)
+                  (let* ((n (+ 1 (hash-map-ref tries (car active) 0)))
+                         (left (without active actives))
+                         (problem (if (eq? kind 'pair-failed) (caddr m) "a game's actor ended unexpectedly")))
+                    (if (>= n max-tries)
+                      (begin (stop-all! left) (error problem))
+                      (loop id more?
+                        (cons (start-pair! (car active) (list-ref active 3)) left)
+                        (hash-map-assoc tries (car active) n)))))))))))))

@@ -1,0 +1,57 @@
+;;; data/pgn.eta -- A saved run's games as PGN, with scores, depths and times
+;;; as comments, the way fastchess writes them: {+0.31/14 0.022s}.
+
+(module data.pgn
+  (import std.core std.collections std.io chess.rules domain.uci actor.game data.store)
+  (export write-game export-run!)
+  (begin
+
+    (defun result-text (winner) (case winner ((white) "1-0") ((black) "0-1") (else "1/2-1/2")))
+
+    (defun put (port . parts) (for-each (lambda (s) (write-string s port)) parts))
+
+    (defun ms->text (ms)
+      (let ((n (number->string (exact (+ 1000 (modulo ms 1000))))))
+        (string-append (number->string (exact (floor (/ ms 1000)))) "." (substring n 1 4) "s")))
+
+    (defun write-comment (port m)
+      (put port " {" (if (cadr m) (score->text (cadr m)) "0.00") "/" (number->string (or (caddr m) 0))
+        " " (ms->text (list-ref m 3)) "}"))
+
+    ;; `moves` is a list of (uci score depth ms nodes).
+    (defun write-game (port event round white black game moves)
+      (let ((board (chess:board (car (game-opening game)))) (result (result-text (game-winner game))))
+        (for-each (lambda (t) (put port "[" (car t) " \"" (cdr t) "\"]\n"))
+          (list (cons "Event" event) (cons "Round" round) (cons "White" white) (cons "Black" black)
+            (cons "Result" result) (cons "SetUp" "1") (cons "FEN" (car (game-opening game)))
+            (cons "Termination" (symbol->string (game-reason game)))))
+        (put port "\n")
+        ;; Opening moves have no comment: no engine chose them.
+        (let loop ((left (append (map list (cdr (game-opening game))) moves)) (first? #t))
+          (unless (null? left)
+            (let ((m (car left)) (white? (eq? 'white (chess:turn board))))
+              (when (or white? first?)
+                (put port (number->string (chess:move-number board)) (if white? ". " "... ")))
+              (put port (chess:san board (car m)))
+              (unless (null? (cdr m)) (write-comment port m))
+              (put port "\n")
+              (chess:play! board (car m))
+              (loop (cdr left) #f))))
+        (put port result "\n\n")))
+
+    ;; Write every game of a run to `path`; returns how many. `first` and
+    ;; `second` are the engines' names.
+    (defun export-run! (conn run event first second path)
+      (let ((port (open-output-file path)) (games (store-games conn run)))
+        (for-each
+          (lambda (g)
+            (let* ((pair (car g)) (n (cadr g)) (first-white? (= n 1)))
+              (write-game port event
+                (string-append (number->string (+ pair 1)) "." (number->string n))
+                (if first-white? first second)
+                (if first-white? second first)
+                (caddr g)
+                (store-moves conn run pair n))))
+          games)
+        (close-port port)
+        (length games)))))

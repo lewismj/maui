@@ -1,0 +1,38 @@
+;;; domain/adjudicate.eta -- Ending a game early when both engines agree.
+;;; The rules, and the defaults, are the ones the fastchess runs use.
+
+(module domain.adjudicate
+  (import std.core)
+  (export default-rules no-rules new-tracker track verdict)
+  (begin
+
+    ;; (draw-from-move draw-moves draw-score resign-moves resign-score):
+    ;; a draw from move 40 on once both scores have stayed within 0.10 for 8
+    ;; moves each; a loss once both engines have agreed on 6.00 for 3 moves.
+    ;; 0 moves turns a rule off.
+    (define default-rules '(40 8 10 3 600))
+    (define no-rules '(0 0 0 0 0))
+
+    ;; (quiet . decided): how many half-moves in a row each rule has held.
+    (define new-tracker '(0 . 0))
+
+    ;; After a move with `score` (('cp n), ('mate n) or #f if the engine gave
+    ;; none). `halfmoves` is the fifty-move counter: a capture or pawn move
+    ;; starts the draw count again.
+    (defun track (rules tracker score halfmoves)
+      (let* ((cp (and score (eq? (car score) 'cp) (abs (cadr score))))
+             (mate (and score (eq? (car score) 'mate)))
+             (quiet (if (= halfmoves 0) 0 (car tracker))))
+        (cons
+          (if (and cp (<= cp (caddr rules))) (+ quiet 1) 0)
+          (if (or mate (and cp (>= cp (list-ref rules 4)))) (+ (cdr tracker) 1) 0))))
+
+    ;; 'draw, 'mover-wins, 'mover-loses or #f, for the engine that has just
+    ;; moved and gave `score`.
+    (defun verdict (rules tracker score move-number)
+      (let ((draw-moves (cadr rules)) (resign-moves (list-ref rules 3)))
+        (cond
+          ((and (> resign-moves 0) (>= (cdr tracker) (* 2 resign-moves)))
+           (if (< (cadr score) 0) 'mover-loses 'mover-wins))
+          ((and (> draw-moves 0) (>= move-number (car rules)) (>= (car tracker) (* 2 draw-moves))) 'draw)
+          (else #f))))))

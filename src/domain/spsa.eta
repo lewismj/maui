@@ -1,0 +1,178 @@
+;;; domain/spsa.eta -- Tuning an engine's parameters by simultaneous
+;;; perturbation (SPSA), with OpenBench's inputs and scaling.
+;;;
+;;; Each iteration moves every parameter up or down at random, plays the
+;;; engine moved one way against the engine moved the other way, and takes a
+;;; step towards the side that won. Parameters are whatever options the
+;;; engine offers; nothing here knows any engine.
+
+(module domain.spsa
+  (import std.core std.collections std.regex common.core.rng)
+  (export make-param
+    param-name
+    param-integer?
+    param-start
+    param-min
+    param-max
+    param-c-end
+    param-r-end
+    parse-params
+    params->text
+    make-spsa
+    spsa-params
+    spsa-iterations
+    spsa-values
+    spsa-with-values
+    spsa-perturb
+    trial-plus
+    trial-minus
+    spsa-update
+    spsa-scale)
+  (begin
+
+    ;; c-end is how far a parameter is moved by the last iteration, r-end how
+    ;; big a step it then takes.
+    (define-record-type %param
+      (make-param name integer? start min max c-end r-end)
+      param?
+      (name param-name)
+      (integer? param-integer?)
+      (start param-start)
+      (min param-min)
+      (max param-max)
+      (c-end param-c-end)
+      (r-end param-r-end))
+
+    (define-record-type %spsa
+      (%make-spsa params iterations alpha gamma a-ratio current)
+      spsa?
+      (params spsa-params)
+      (iterations spsa-iterations)
+      (alpha spsa-alpha)
+      (gamma spsa-gamma)
+      (a-ratio spsa-a-ratio)
+      (current spsa-values))
+
+    ;; One iteration's trial: what each side plays with, and what is needed
+    ;; to apply its result later, when other iterations may have finished.
+    (define-record-type %trial
+      (make-trial plus minus steps)
+      trial?
+      (plus trial-plus)
+      (minus trial-minus)
+      (steps trial-steps))
+
+    ;; --- input ---------------------------------------------------------
+
+    (define line-break "\r?\n")
+    (define comma "\\s*,\\s*")
+    (define edge-space "^\\s+|\\s+$")
+
+    (defun trim (s) (regex:replace edge-space s ""))
+
+    (defun bad-line (line why) (error (string-append "SPSA parameter \"" line "\": " why)))
+
+    (defun parse-param (line)
+      (let ((fields (vector->list (regex:split comma line))))
+        (unless (= 7 (length fields))
+          (bad-line line "expected name, int or float, value, min, max, C_end, R_end"))
+        (let ((kind (cadr fields)) (numbers (map string->number (drop 2 fields))))
+          (unless (or (string=? kind "int") (string=? kind "float")) (bad-line line "the type must be int or float"))
+          (unless (every? number? numbers) (bad-line line "value, min, max, C_end and R_end must be numbers"))
+          (let ((p (apply make-param (car fields) (string=? kind "int") numbers)))
+            (unless (and (<= (param-min p) (param-start p)) (<= (param-start p) (param-max p)))
+              (bad-line line "the value must lie between min and max"))
+            (unless (and (> (param-c-end p) 0) (> (param-r-end p) 0)) (bad-line line "C_end and R_end must be positive"))
+            p))))
+
+    (defun duplicate-name (params)
+      (cond ((null? params) #f)
+        ((any? (lambda (q) (string=? (param-name q) (param-name (car params)))) (cdr params))
+         (param-name (car params)))
+        (else (duplicate-name (cdr params)))))
+
+    ;; Parameters from OpenBench's SPSA input, one a line:
+    ;;   name, int|float, value, min, max, C_end, R_end
+    (defun parse-params (text)
+      (let* ((lines (filter (lambda (l) (not (string=? l ""))) (map trim (vector->list (regex:split line-break text)))))
+             (params (map parse-param lines))
+             (twice (duplicate-name params)))
+        (when (null? params) (error "SPSA: no parameters given"))
+        (when twice (error (string-append "SPSA: parameter given twice: " twice)))
+        params))
+
+    (defun nearest (x) (exact (floor (+ x 0.5))))
+
+    (defun shown (p x) (number->string (if (param-integer? p) (nearest x) x)))
+
+    ;; The parameters with new values, in the same format.
+    (defun params->text (params current)
+      (apply string-append
+        (map2
+          (lambda (p v)
+            (join-with
+              (list (param-name p) (if (param-integer? p) "int" "float") (shown p v)
+                (shown p (param-min p)) (shown p (param-max p))
+                (number->string (param-c-end p)) (string-append (number->string (param-r-end p)) "\n"))
+              ", "))
+          params
+          current)))
+
+    ;; --- the algorithm -------------------------------------------------
+
+    ;; The usual settings: alpha 0.602, gamma 0.101, A a tenth of the
+    ;; iterations.
+    (defun make-spsa (params iterations)
+      (%make-spsa params iterations 0.602 0.101 0.1 (map (lambda (p) (* 1.0 (param-start p))) params)))
+
+    (defun spsa-with-values (s current)
+      (%make-spsa (spsa-params s) (spsa-iterations s) (spsa-alpha s) (spsa-gamma s) (spsa-a-ratio s) current))
+
+    ;; (c . r) for parameter `p` at iteration k (from 1): how far to move it,
+    ;; and the share of that distance one won game is worth. An integer moves
+    ;; by at least a half, or both sides could round to the same value.
+    (defun spsa-scale (s p k)
+      (let* ((n (spsa-iterations s))
+             (big-a (* n (spsa-a-ratio s)))
+             (c (max
+                  (* (param-c-end p) (pow (/ (* 1.0 n) k) (spsa-gamma s)))
+                  (if (param-integer? p) 0.5 0.0)))
+             (a (* (param-r-end p) (param-c-end p) (param-c-end p)
+                  (pow (/ (+ big-a n) (+ big-a k)) (spsa-alpha s)))))
+        (cons c (/ a (* c c)))))
+
+    (defun clamp (p x) (max (param-min p) (min (param-max p) x)))
+
+    ;; The trial for iteration k. Integers round up with a probability equal
+    ;; to their fraction, with one draw for both sides: the rounding is right
+    ;; on average, and the sides stay apart.
+    (defun spsa-perturb (s k rng)
+      (let loop ((ps (spsa-params s)) (vs (spsa-values s)) (plus '()) (minus '()) (steps '()))
+        (if (null? ps)
+          (make-trial (reverse plus) (reverse minus) (reverse steps))
+          (let* ((p (car ps))
+                 (scale (spsa-scale s p k))
+                 (flip (rng-sign! rng))
+                 (draw (rng-uniform! rng))
+                 (move (* flip (car scale)))
+                 (played (lambda (x)
+                           (let ((x (clamp p (if (param-integer? p) (floor (+ x draw)) x))))
+                             (if (param-integer? p) (exact x) x)))))
+            (loop
+              (cdr ps)
+              (cdr vs)
+              (cons (played (+ (car vs) move)) plus)
+              (cons (played (- (car vs) move)) minus)
+              (cons (* (cdr scale) move) steps))))))
+
+    ;; The state after a trial in which the plus side won `result` more games
+    ;; than it lost. Trials may finish in any order.
+    (defun spsa-update (s trial result)
+      (let loop ((ps (spsa-params s)) (vs (spsa-values s)) (steps (trial-steps trial)) (out '()))
+        (if (null? ps)
+          (spsa-with-values s (reverse out))
+          (loop
+            (cdr ps)
+            (cdr vs)
+            (cdr steps)
+            (cons (clamp (car ps) (+ (car vs) (* result (car steps)))) out)))))))

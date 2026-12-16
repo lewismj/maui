@@ -1,0 +1,338 @@
+;;; ui/session.eta -- What the app knows, and what it can do: the forms, the
+;;; run being played, saved runs, and the games on screen.
+;;;
+;;; One job plays at a time, in its own actor (actor/job.eta). While it plays
+;;; it has the database, so saved runs are read only between jobs. `kind` is
+;;; "sprt" or "spsa" throughout.
+
+(module ui.session
+  (import std.core std.collections std.actor std.fs std.os std.time std.ui common.core.text
+    domain.adjudicate domain.clock domain.spsa actor.engine actor.job actor.run data.store data.pgn)
+  (export session-state start-session! session-tick! end-session!
+    form-ref form-set! start-run! resume-run! stop-run! open-run! delete-run! export-games!
+    job-kind playing? stopping?
+    view-of view-ref games-a-minute runs-of
+    most-at-once)
+  (begin
+
+    (defun of (alist key) (assoc-ref key alist))
+
+    ;; --- forms ---------------------------------------------------------
+
+    ;; Games at once: the physical cores, taking two threads a core.
+    (define most-at-once
+      (let ((n (string->number (let ((v (os:getenv "NUMBER_OF_PROCESSORS"))) (if (string? v) v "16")))))
+        (max 1 (exact (floor (/ (or n 16) 2))))))
+
+    (define shared-form
+      (list 'options "" 'tc "1+0.01" 'margin "20" 'book "" 'seed "1" 'at-once (max 1 (- most-at-once 1)) 'adjudicate #t))
+    (define new-sprt
+      (apply hash-map
+        (append (list 'new "" 'base "" 'new-options "" 'base-options "" 'elo0 "0" 'elo1 "5" 'games "2000") shared-form)))
+    (define new-spsa
+      (apply hash-map (append (list 'engine "" 'params "" 'iterations "200" 'pairs-per "1") shared-form)))
+
+    (defun form-key (kind) (if (string=? kind "sprt") 'form-sprt 'form-spsa))
+    (defun form-ref (s kind key) (hash-map-ref (ui:get s (form-key kind)) key))
+    (defun form-set! (s kind key v)
+      (ui:update! s (form-key kind) (lambda (f) (hash-map-assoc f key v))))
+
+    (defun form-number (s kind key what least)
+      (let ((n (string->number (form-ref s kind key))))
+        (unless (and n (or (not least) (and (integer? n) (>= n least))))
+          (error (string-append what " must be a " (if least (string-append "whole number, at least " (number->string least)) "number"))))
+        (if least (exact n) (* 1.0 n))))
+
+    (defun form-path (s kind key what)
+      (let ((path (form-ref s kind key))) (if (string=? path "") (error (string-append "choose " what)) path)))
+
+    (defun form-engine (s kind key what own-key)
+      (make-spec (symbol->string key) (form-path s kind key what)
+        (with-defaults
+          (append (parse-options (form-ref s kind 'options)) (if own-key (parse-options (form-ref s kind own-key)) '())))))
+
+    (defun form->config (s kind)
+      (unless (parse-limit (form-ref s kind 'tc))
+        (error "the time control must look like 1+0.01, 40/10, movetime=0.1, nodes=20000 or depth=8"))
+      (let ((book (form-ref s kind 'book)))
+        (append
+          (list (cons 'kind kind) (cons 'tc (form-ref s kind 'tc))
+            (cons 'margin (form-number s kind 'margin "the time margin" 0))
+            (cons 'rules (if (form-ref s kind 'adjudicate) default-rules no-rules))
+            (cons 'book (if (string=? book "") #f book))
+            (cons 'seed (form-number s kind 'seed "the seed" 0))
+            (cons 'at-once (form-ref s kind 'at-once)))
+          (if (string=? kind "sprt") (sprt-part s) (spsa-part s)))))
+
+    (defun sprt-part (s)
+      (let ((elo0 (form-number s "sprt" 'elo0 "the lower bound" #f)) (elo1 (form-number s "sprt" 'elo1 "the upper bound" #f)))
+        (unless (< elo0 elo1) (error "the lower bound must be below the upper bound"))
+        (list (cons 'new (form-engine s "sprt" 'new "the new engine" 'new-options))
+          (cons 'base (form-engine s "sprt" 'base "the base engine" 'base-options))
+          (cons 'test (list elo0 elo1 0.05 0.05))
+          (cons 'pairs (exact (floor (/ (form-number s "sprt" 'games "the most games" 2) 2)))))))
+
+    (defun spsa-part (s)
+      (parse-params (form-ref s "spsa" 'params))
+      (list (cons 'engine (form-engine s "spsa" 'engine "the engine" #f))
+        (cons 'params (form-ref s "spsa" 'params))
+        (cons 'iterations (form-number s "spsa" 'iterations "the iterations" 1))
+        (cons 'pairs-per (form-number s "spsa" 'pairs-per "the pairs in an iteration" 1))))
+
+    ;; Options both engines share go in the shared field.
+    (defun own-options (mine other)
+      (filter (lambda (o) (not (any? (lambda (x) (equal? x o)) other))) mine))
+    (defun common-options (mine other)
+      (filter (lambda (o) (any? (lambda (x) (equal? x o)) other)) mine))
+
+    ;; Fill the form with what a run was played with.
+    (defun config->form! (s config)
+      (let* ((kind (of config 'kind)) (set (lambda (k v) (form-set! s kind k v))))
+        (set 'tc (of config 'tc))
+        (set 'margin (number->string (of config 'margin)))
+        (set 'book (or (of config 'book) ""))
+        (set 'seed (number->string (of config 'seed)))
+        (set 'at-once (of config 'at-once))
+        (set 'adjudicate (not (equal? no-rules (of config 'rules))))
+        (if (string=? kind "sprt")
+          (let ((new (of config 'new)) (base (of config 'base)))
+            (set 'new (spec-path new))
+            (set 'base (spec-path base))
+            (set 'options (options->text (common-options (spec-options new) (spec-options base))))
+            (set 'new-options (options->text (own-options (spec-options new) (spec-options base))))
+            (set 'base-options (options->text (own-options (spec-options base) (spec-options new))))
+            (set 'elo0 (number->string (car (of config 'test))))
+            (set 'elo1 (number->string (cadr (of config 'test))))
+            (set 'games (number->string (* 2 (of config 'pairs)))))
+          (begin
+            (set 'engine (spec-path (of config 'engine)))
+            (set 'options (options->text (spec-options (of config 'engine))))
+            (set 'params (of config 'params))
+            (set 'iterations (number->string (of config 'iterations)))
+            (set 'pairs-per (number->string (of config 'pairs-per)))))))
+
+    ;; --- state ---------------------------------------------------------
+
+    ;; db is the database's path; job is #f or a hash of pid, ref, kind,
+    ;; stopping; runs are rows of store-runs; slots are the boards (below).
+    (defun session-state (db)
+      (ui:state 'page "home" 'db db 'form-sprt new-sprt 'form-spsa new-spsa 'picker #f
+        'job #f 'runs '() 'view-sprt #f 'view-spsa #f 'slots '() 'board #f
+        ;; problem and notice are passing messages, shown until the time in
+        ;; message-ends; failure is why a run ended, shown until the next action.
+        'problem #f 'notice #f 'message-ends 0 'failure #f))
+
+    (defun job-kind (s) (let ((job (ui:get s 'job))) (and job (hash-map-ref job 'kind))))
+    (defun playing? (s kind) (equal? kind (job-kind s)))
+    (defun stopping? (s) (let ((job (ui:get s 'job))) (and job (hash-map-ref job 'stopping))))
+
+    (define message-ms 12000)
+    (defun tell! (s key text)
+      (ui:set! s key text)
+      (ui:set! s 'message-ends (+ (time:monotonic-ms) message-ms)))
+    (defun clear-messages! (s)
+      (for-each (lambda (key) (when (ui:get s key) (ui:set! s key #f))) '(problem notice)))
+
+    ;; Run `thunk`; if it fails, show why.
+    (defun guarded! (s thunk)
+      (clear-messages! s)
+      (when (ui:get s 'failure) (ui:set! s 'failure #f))
+      (let ((r (catch (cons 'ok (thunk)))))
+        (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (begin (tell! s 'problem (error-text r)) #f))))
+
+    (defun with-store (s f)
+      (when (ui:get s 'job) (error "saved runs can be opened once the run being played has ended"))
+      (let* ((conn (store-open (ui:get s 'db))) (r (catch (cons 'ok (f conn)))))
+        (store-close! conn)
+        (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (error (error-text r)))))
+
+    ;; --- saved runs ----------------------------------------------------
+
+    (defun runs-of (s kind)
+      (reverse (filter (lambda (r) (string=? kind (of r 'kind))) (ui:get s 'runs))))
+
+    (defun view-key (kind) (if (string=? kind "sprt") 'view-sprt 'view-spsa))
+    ;; The run on a page, or #f: a hash of id, config, status, summary,
+    ;; history (newest first), charted (the history as the chart has it), engines,
+    ;; pairs (recent ones, newest first),
+    ;; started and before (when this session began, and the games by then).
+    (defun view-of (s kind) (ui:get s (view-key kind)))
+    (defun view-ref (view key) (hash-map-ref view key #f))
+
+    ;; A chart starts its animation again whenever its data changes, so data
+    ;; that changes faster than that never gets drawn. Charts are therefore
+    ;; given new data at most once a second: (time . data). `old` is what the
+    ;; chart has, or #f to show `data` at once.
+    (define chart-ms 1000)
+    (defun charted (data old)
+      (let ((now (time:monotonic-ms))) (if (and old (< (- now (car old)) chart-ms)) old (cons now data))))
+
+    ;; `v` is (config status summary history engines) from run-view.
+    (defun show-run! (s id v)
+      (let ((config (car v)))
+        (ui:set! s (view-key (of config 'kind))
+          (hash-map 'charted (charted (reverse (list-ref v 3)) #f) 'id id 'config config 'status (cadr v) 'summary (caddr v) 'history (reverse (list-ref v 3))
+            'engines (list-ref v 4) 'pairs '() 'started (time:monotonic-ms) 'before (of (caddr v) 'games)))
+        (config->form! s config)))
+
+    (defun load! (s id) (show-run! s id (with-store s (lambda (conn) (run-view conn id)))))
+
+    (defun open-run! (s id) (guarded! s (lambda () (load! s id) (ui:set! s 'slots '()) (ui:set! s 'board #f))))
+
+    (defun refresh-runs! (s) (ui:set! s 'runs (with-store s store-runs)))
+
+    ;; Delete a run with its games, and take it off the page.
+    (defun delete-run! (s id)
+      (guarded! s
+        (lambda ()
+          (with-store s (lambda (conn) (store-delete-run! conn id)))
+          (for-each
+            (lambda (kind)
+              (let ((view (view-of s kind)))
+                (when (and view (= id (view-ref view 'id)))
+                  (ui:set! s (view-key kind) #f)
+                  (when (equal? kind (ui:get s 'slots-kind #f)) (ui:set! s 'slots '()) (ui:set! s 'board #f)))))
+            '("sprt" "spsa"))
+          (refresh-runs! s)
+          (tell! s 'notice (string-append "Deleted run " (number->string id))))))
+
+    ;; Show the newest run of each kind.
+    (defun start-session! (s)
+      (guarded! s
+        (lambda ()
+          (refresh-runs! s)
+          (for-each
+            (lambda (kind) (let ((runs (runs-of s kind))) (when (pair? runs) (load! s (of (car runs) 'id)))))
+            '("sprt" "spsa")))))
+
+    (defun export-games! (s kind)
+      (guarded! s
+        (lambda ()
+          (let* ((view (view-of s kind))
+                 (number (number->string (view-ref view 'id)))
+                 (names (side-names (view-ref view 'config)))
+                 (path (fs:path-join (folder-of (ui:get s 'db)) (string-append "run-" number ".pgn")))
+                 (n (with-store s
+                      (lambda (conn)
+                        (export-run! conn (view-ref view 'id) (string-append "Maui run " number) (car names) (cadr names) path)))))
+            (tell! s 'notice (string-append "Wrote " (number->string n) " games to " path))))))
+
+    ;; --- playing -------------------------------------------------------
+
+    (defun begin-job! (s kind id config)
+      (when (ui:get s 'job) (error "a run is being played already"))
+      (ui:set! s 'slots '())
+      (ui:set! s 'slots-kind kind)
+      (ui:set! s 'board #f)
+      (ui:set! s 'picker #f)
+      (let ((pid (start-job! (ui:get s 'db) id config)))
+        (ui:set! s 'job (hash-map 'pid pid 'ref (monitor pid) 'kind kind 'stopping #f))))
+
+    (defun start-run! (s kind) (guarded! s (lambda () (begin-job! s kind #f (form->config s kind)))))
+    (defun resume-run! (s kind) (guarded! s (lambda () (begin-job! s kind (view-ref (view-of s kind) 'id) #f))))
+
+    (defun stop-run! (s)
+      (let ((job (ui:get s 'job)))
+        (when (and job (not (hash-map-ref job 'stopping)))
+          (stop-job! (hash-map-ref job 'pid))
+          (ui:set! s 'job (hash-map-assoc job 'stopping #t)))))
+
+    (defun games-a-minute (view)
+      (let ((minutes (/ (- (time:monotonic-ms) (view-ref view 'started)) 60000.0))
+            (games (- (of (view-ref view 'summary) 'games) (view-ref view 'before))))
+        (if (and (> games 0) (> minutes 0)) (/ games minutes) 0)))
+
+    (defun finish-job! (s)
+      (let ((job (ui:get s 'job)))
+        (when job (demonitor (hash-map-ref job 'ref) #t))
+        (ui:set! s 'job #f)
+        (catch (refresh-runs! s))))
+
+    (defun update-view! (s kind f) (ui:update! s (view-key kind) (lambda (v) (if v (f v) v))))
+
+    (define most-points 800)
+    (defun every-other (xs) (if (or (null? xs) (null? (cdr xs))) xs (cons (car xs) (every-other (cdr (cdr xs))))))
+    (defun add-point (history p)
+      (cons p (if (> (length history) most-points) (every-other history) history)))
+
+    (defun add-pair! (s kind summary point games engines)
+      (update-view! s kind
+        (lambda (v)
+          (let* ((v (hash-map-assoc v 'summary summary))
+                 (v (hash-map-assoc v 'history (add-point (view-ref v 'history) point)))
+                 (v (hash-map-assoc v 'charted (charted (view-ref v 'history) (view-ref v 'charted))))
+                 (v (hash-map-assoc v 'pairs (take 12 (cons (cons (car point) games) (view-ref v 'pairs))))))
+            (if engines (hash-map-assoc v 'engines engines) v)))))
+
+    ;; --- boards --------------------------------------------------------
+
+    ;; A slot is a board on screen: a hash of pair, game, data (an alist from
+    ;; live.eta), charted (the evals as the chart has them) and result, #f or
+    ;; (winner reason). A pair keeps its slot, and
+    ;; a new pair takes the slot of one that has ended, so boards stay put.
+    (defun slot-ended? (slot) (and (hash-map-ref slot 'result) (= 2 (hash-map-ref slot 'game))))
+
+    (defun replace-first (p new xs)
+      (cond ((null? xs) #f) ((p (car xs)) (cons new (cdr xs)))
+        (else (let ((rest (replace-first p new (cdr xs)))) (and rest (cons (car xs) rest))))))
+
+    (defun show-game! (s pair game data)
+      (let* ((slots (ui:get s 'slots))
+             (before (filter (lambda (x) (and (= pair (hash-map-ref x 'pair)) (= game (hash-map-ref x 'game)))) slots))
+             (slot
+               (hash-map 'pair pair 'game game 'data data 'result #f
+                 'charted (charted (of data 'evals) (and (pair? before) (hash-map-ref (car before) 'charted))))))
+        (ui:set! s 'slots
+          (or (replace-first (lambda (x) (= pair (hash-map-ref x 'pair))) slot slots)
+            (replace-first slot-ended? slot slots)
+            (append slots (list slot))))))
+
+    (defun end-game! (s pair game result)
+      (ui:update! s 'slots
+        (lambda (slots)
+          (map
+            (lambda (x)
+              (if (and (= pair (hash-map-ref x 'pair)) (= game (hash-map-ref x 'game)))
+                (hash-map-assoc (hash-map-assoc x 'result result) 'charted (charted (of (hash-map-ref x 'data) 'evals) #f))
+                x))
+            slots))))
+
+    ;; --- messages ------------------------------------------------------
+
+    (defun handle! (s m)
+      (let ((kind (job-kind s)) (what (and (pair? m) (car m))))
+        (when kind
+          (case what
+            ((live) (show-game! s (cadr m) (caddr m) (list-ref m 3)))
+            ((live-over) (end-game! s (cadr m) (caddr m) (drop 3 m)))
+            ((job-started) (show-run! s (cadr m) (caddr m)) (update-view! s kind (lambda (v) (hash-map-assoc v 'status "running"))))
+            ((job-pair) (apply add-pair! s kind (cdr m)))
+            ((job-ended)
+             (update-view! s kind
+               (lambda (v)
+                 (hash-map-assoc
+                   (hash-map-assoc (hash-map-assoc v 'status (symbol->string (cadr m))) 'engines (caddr m))
+                   'charted (charted (view-ref v 'history) #f))))
+             (finish-job! s))
+            ((job-failed) (ui:set! s 'failure (cadr m)) (finish-job! s))
+            ((DOWN)
+             (when (equal? (cadr m) (hash-map-ref (ui:get s 'job) 'ref))
+               (ui:set! s 'failure "the run ended unexpectedly; what had finished is saved, and it can be resumed")
+               (finish-job! s)))
+            (else #f)))))
+
+    (defun session-tick! (s)
+      (when (> (time:monotonic-ms) (ui:get s 'message-ends)) (clear-messages! s))
+      (let loop ((n 0))
+        (let ((m (receive-after 0)))
+          (when m
+            (handle! s m)
+            (when (< n 400) (loop (+ n 1)))))))
+
+    ;; The last page has closed: stop the run and wait until it is saved.
+    (defun end-session! (s)
+      (stop-run! s)
+      (let loop ((end (+ (time:monotonic-ms) 30000)))
+        (when (and (ui:get s 'job) (< (time:monotonic-ms) end))
+          (let ((m (receive-after 500))) (when m (handle! s m)))
+          (loop end))))))

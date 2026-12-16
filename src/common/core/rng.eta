@@ -1,0 +1,23 @@
+;;; common/core/rng.eta -- Repeatable random numbers.
+;;;
+;;; Park-Miller "minimal standard" generator: products stay below 2^46, so the
+;;; arithmetic is exact. The same seed always gives the same stream.
+
+(module common.core.rng
+  (import std.core)
+  (export rng-new rng-state rng-uniform! rng-sign!)
+  (begin
+
+    (defun rng-new (seed) (vector (+ 1 (modulo seed 2147483646))))
+
+    ;; Saved with a run; (rng-new (- state 1)) continues the stream.
+    (defun rng-state (r) (vector-ref r 0))
+
+    ;; Uniform on (0, 1), never 0 or 1.
+    (defun rng-uniform! (r)
+      (let ((v (modulo (* 16807 (vector-ref r 0)) 2147483647)))
+        (vector-set! r 0 v)
+        (/ v 2147483647.0)))
+
+    ;; +1 or -1.
+    (defun rng-sign! (r) (if (< (rng-uniform! r) 0.5) -1 1))))

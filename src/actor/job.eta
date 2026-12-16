@@ -1,0 +1,121 @@
+;;; actor/job.eta -- Plays a run in an actor of its own, for the UI.
+;;;
+;;; The job's actor holds the database while it plays. It tells its owner:
+;;;   ('job-started id config view)   the run exists, with what it has so far
+;;;   ('job-pair view-pair)           a pair has finished
+;;;   ('job-ended status)             'h1 'h0 'undecided 'done or 'stopped
+;;;   ('job-failed text)
+;;; and the owner gets live.eta's messages straight from the games.
+
+(module actor.job
+  (import std.core std.collections std.actor std.time common.core.text
+    domain.sprt domain.spsa actor.game actor.jobs actor.run data.store)
+  (export start-job! stop-job! run-view)
+  (begin
+
+    ;; The figures of an SPRT so far, as an alist of numbers.
+    (defun sprt-summary (tally test)
+      (let* ((c (tally-counts tally))
+             (wdl (tally-wdl tally))
+             (games (* 2 (pair-total c)))
+             (limits (apply sprt-limits (cddr* test))))
+        (list (cons 'games games) (cons 'wdl wdl) (cons 'counts c)
+          (cons 'points (+ (car wdl) (/ (cadr wdl) 2.0)))
+          (cons 'elo (elo-estimate c)) (cons 'nelo (nelo-estimate c)) (cons 'los (los c))
+          (cons 'level (level-share c)) (cons 'traded (tally-traded tally)) (cons 'ratio (pairs-ratio c))
+          (cons 'llr (sprt-llr c (car test) (cadr test)))
+          (cons 'lower (car limits)) (cons 'upper (cdr limits))
+          (cons 'faults (tally-faults tally)))))
+
+    (defun cddr* (x) (cdr (cdr x)))
+
+    (defun spsa-summary (tally now)
+      (let ((wdl (tally-wdl tally)))
+        (list (cons 'games (* 2 (tally-pairs tally))) (cons 'wdl wdl) (cons 'now now)
+          (cons 'faults (tally-faults tally)))))
+
+    (defun summary (config tally spsa)
+      (if (assoc-ref 'test config)
+        (sprt-summary tally (assoc-ref 'test config))
+        (spsa-summary tally
+          (if spsa (spsa-values spsa)
+            (map (lambda (p) (* 1.0 (param-start p))) (parse-params (assoc-ref 'params config)))))))
+
+    ;; What the charts plot after `pairs` pairs: (pairs . llr), or (pairs . list
+    ;; of values).
+    (defun point (summary)
+      (cons (exact (/ (assoc-ref 'games summary) 2))
+        (if (assoc-ref 'now summary) (assoc-ref 'now summary) (assoc-ref 'llr summary))))
+
+    ;; At most this many points are worked out for a run opened again.
+    (define past-points 150)
+
+    ;; LLR as it was after the first pairs, sampled.
+    (defun sprt-history (saved test)
+      (let ((step (max 1 (exact (ceiling (/ (length saved) past-points))))))
+        (let loop ((left saved) (n 0) (counts no-pairs) (out '()))
+          (if (null? left)
+            (reverse out)
+            (let ((counts (add-pair counts (saved-score (car left)))) (n (+ n 1)))
+              (loop (cdr left) n counts
+                (if (or (= 0 (modulo n step)) (null? (cdr left)))
+                  (cons (cons n (sprt-llr counts (car test) (cadr test))) out)
+                  out)))))))
+
+    ;; A run as the UI shows it: (config status summary history engines).
+    (defun run-view (conn id)
+      (let* ((run (or (store-run conn id) (error (string-append "there is no run " (number->string id)))))
+             (config (assoc-ref 'config run))
+             (saved (store-results conn id))
+             (values-so-far (if (assoc-ref 'test config) '() (store-spsa-history conn id)))
+             (tally (saved-tally saved))
+             (last (if (null? values-so-far) #f (cdr (last-of values-so-far)))))
+        (list config (assoc-ref 'status run)
+          (if (assoc-ref 'test config)
+            (sprt-summary tally (assoc-ref 'test config))
+            (let ((s (summary config tally #f))) (if last (spsa-summary tally last) s)))
+          (if (assoc-ref 'test config) (sprt-history saved (assoc-ref 'test config)) values-so-far)
+          (store-engine-stats conn id))))
+
+    (defun last-of (xs) (if (null? (cdr xs)) (car xs) (last-of (cdr xs))))
+
+    ;; A game in a line of the UI's table: (winner reason moves).
+    (defun game-line (g) (list (game-winner g) (game-reason g) (length (game-moves g))))
+
+    ;; Engine figures cost a query, so they are read at most this often.
+    (define stats-ms 2000)
+
+    (defun play-job (owner db id config)
+      (let ((conn (store-open db)))
+        (let ((r (catch
+                   (let* ((id (or id (create-run! conn config (config-title config))))
+                          (view (run-view conn id))
+                          (config (car view))
+                          (asked (vector (time:monotonic-ms))))
+                     (send owner (list 'job-started id view))
+                     (let ((end (play-run! conn id owner
+                                  (lambda (tally games spsa)
+                                    (let ((s (summary config tally spsa)) (now (time:monotonic-ms)))
+                                      (send owner
+                                        (list 'job-pair s (point s) (map game-line games)
+                                          (and (> (- now (vector-ref asked 0)) stats-ms)
+                                            (begin (vector-set! asked 0 now) (store-engine-stats conn id)))))))
+                                  (lambda () #f))))
+                       (list 'job-ended (car end) (store-engine-stats conn id)))))))
+          (store-close! conn)
+          (if (and (pair? r) (eq? (car r) 'job-ended)) r (list 'job-failed (error-text r))))))
+
+    ;; Play a new run of `config`, or carry on with run `id`. `db` is the
+    ;; database's path, which must be closed. Returns the job's actor.
+    (defun start-job! (db id config)
+      (let ((owner (self)))
+        (spawn
+          (lambda ()
+            (let ((r (catch (play-job owner db id config))))
+              (send owner
+                (if (and (pair? r) (or (eq? (car r) 'job-ended) (eq? (car r) 'job-failed)))
+                  r
+                  (list 'job-failed (error-text r)))))))))
+
+    ;; Ask a job to stop. It ends its games, saves the run's state and says so.
+    (defun stop-job! (pid) (send pid 'stop))))

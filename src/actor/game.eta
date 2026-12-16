@@ -1,0 +1,94 @@
+;;; actor/game.eta -- One game between two engines, in the calling actor.
+
+(module actor.game
+  (import std.core std.collections chess.rules domain.uci domain.clock domain.adjudicate actor.engine actor.live)
+  (export play-game game-winner game-reason game-moves game-opening engine-at-fault?)
+  (begin
+
+    ;; A finished game, as plain data:
+    ;;   (winner reason moves opening)
+    ;; winner is 'white, 'black, 'draw, or #f if the game was stopped. A move
+    ;; is (uci score depth ms nodes), score from the mover's side or #f.
+    (define game-winner car)
+    (define game-reason cadr)
+    (define game-moves caddr)
+    (defun game-opening (g) (list-ref g 3))
+
+    ;; Reasons that say something is wrong with an engine.
+    (defun engine-at-fault? (g) (any? (lambda (r) (eq? r (game-reason g))) '(illegal-move disconnected time-forfeit)))
+
+    (define untimed-ms 600000)
+
+    (defun other (side) (if (eq? side 'white) 'black 'white))
+
+    ;; `opening` is (fen . moves); `margin` is the overrun in ms forgiven.
+    ;; `watch` is #f, or (watcher pair game) to show the game (live.eta).
+    (defun play-game (white black limit margin rules opening watch)
+      (engine-new-game! white)
+      (engine-new-game! black)
+      (let ((board (chess:board (car opening))))
+        (for-each
+          (lambda (m) (unless (chess:play! board m) (error (string-append "illegal move in the opening: " m))))
+          (cdr opening))
+        (let ((live (and watch
+                      (live-start! (car watch) (cadr watch) (caddr watch) opening
+                        (cons (clock-ms (new-clock limit)) (clock-ms (new-clock limit)))))))
+        (let loop ((text (position-command (car opening) (cdr opening)))
+                   (any-moves? (pair? (cdr opening)))
+                   (wc (new-clock limit))
+                   (bc (new-clock limit))
+                   (tracker new-tracker)
+                   (moves '()))
+          (let* ((side (chess:turn board))
+                 (white? (eq? side 'white))
+                 (status (chess:status board))
+                 (finish (lambda (winner reason)
+                           (live-end! live winner reason (if (null? moves) #f (car (car moves)))
+                             (cons (clock-ms wc) (clock-ms bc)))
+                           (list winner reason (reverse moves) opening))))
+            (if (not (eq? status 'playing))
+              (finish (if (eq? status 'checkmate) (other side) 'draw) status)
+              (let* ((clock (if white? wc bc))
+                     (number (chess:move-number board))
+                     (answer
+                       (engine-go! (if white? white black) text (go-command limit wc bc white?)
+                         (search-deadline limit clock margin untimed-ms))))
+                (case (car answer)
+                  ((stopped) (finish #f 'stopped))
+                  ((gone)
+                   ;; An engine that stops loses. If its opponent, which was only
+                   ;; waiting, stops too, neither is to blame: an error, so that
+                   ;; match.eta plays the pair again.
+                   (if (engine-gone? (if white? black white) 500)
+                     (error "both engines of a game stopped at once, so something outside Maui ended them")
+                     (finish (other side) 'disconnected)))
+                  ((timeout) (finish (other side) 'time-forfeit))
+                  (else
+                    (let* ((uci (cadr answer))
+                           (ms (caddr answer))
+                           (info (let ((line (list-ref answer 3))) (if line (parse-info line) '())))
+                           (score (assoc-ref 'score info))
+                           (left (clock-after limit clock ms margin)))
+                      (cond
+                        ((not (and uci (chess:play! board uci))) (finish (other side) 'illegal-move))
+                        ((not left) (finish (other side) 'time-forfeit))
+                        (else
+                          (let* ((halfmoves (chess:halfmoves board))
+                                 (now (track rules tracker score halfmoves))
+                                 (over (and (eq? 'playing (chess:status board))
+                                         (verdict rules now score (chess:move-number board))))
+                                 (moves (cons (list uci score (assoc-ref 'depth info) ms (assoc-ref 'nodes info)) moves)))
+                            (live-move! live uci score
+                              (cons (clock-ms (if white? left wc)) (clock-ms (if white? bc left))))
+                            (if over
+                              (let ((winner (case over ((draw) 'draw) ((mover-wins) side) (else (other side)))))
+                                (live-end! live winner 'adjudication uci
+                                  (cons (clock-ms (if white? left wc)) (clock-ms (if white? bc left))))
+                                (list winner 'adjudication (reverse moves) opening))
+                              (loop
+                                (string-append text (if any-moves? " " " moves ") uci)
+                                #t
+                                (if white? left wc)
+                                (if white? bc left)
+                                now
+                                moves)))))))))))))))))
