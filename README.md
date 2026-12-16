@@ -9,11 +9,14 @@ written in [Eta](https://github.com/lewismj/eta).
   plays them against each other and stops as soon as the evidence is enough.
 - **SPSA**: tune an engine's parameters by playing it against itself with
   slightly different values. Works with the options of any UCI engine, and
-  takes its parameters in OpenBench's format.
+  takes its parameters in OpenBench's format. One button then sets up an SPRT
+  of the tuned values.
 - **Match**: play one engine against several in a gauntlet, or all against all
   in a round robin, with live standings.
 - **Live boards**: every game in progress, with clocks and evaluations. Click
   one to enlarge it, with its moves and a chart of its evaluations.
+- **Replay**: list a run's games by engine and result, such as every loss, and
+  play them through move by move.
 - **Compute**: choose how many games play at once and what each engine may use,
   add other machines to play on, and see what every actor is doing.
 - **Saved runs**: every finished pair of games is saved, so a run can be

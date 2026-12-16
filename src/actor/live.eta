@@ -1,4 +1,5 @@
-;;; actor/live.eta -- Shows a game to another actor while it is played.
+;;; actor/live.eta -- Shows a game to another actor while it is played, or a
+;;; saved one.
 ;;;
 ;;; The watcher lives long and Eta keeps every different string for as long as
 ;;; an actor lives, so positions go out as numbers; the only text is moves
@@ -7,7 +8,7 @@
 
 (module actor.live
   (import std.core std.collections std.actor std.actor.node std.time chess.rules)
-  (export live-start! live-move! live-end! fen->squares)
+  (export live-start! live-move! live-end! fen->squares send-replay!)
   (begin
 
     (define gap-ms 100)
@@ -86,4 +87,31 @@
     (defun live-end! (l winner reason last-uci clocks)
       (when l
         (send-position! l last-uci clocks)
-        (send (vector-ref l 0) (list 'live-over (vector-ref l 1) (vector-ref l 2) winner reason))))))
+        (send (vector-ref l 0) (list 'live-over (vector-ref l 1) (vector-ref l 2) winner reason))))
+
+    ;; --- saved games ---------------------------------------------------
+
+    ;; Work out a saved game's positions in an actor of its own, which takes
+    ;; their FENs with it when it ends, and send ('replay tag data): data is an
+    ;; alist of positions, a vector of (squares from to turn) from the start to
+    ;; the end, and of evals, sans, first-move and black-first as above; or #f
+    ;; if the game cannot be played through.
+    (defun send-replay! (watcher tag opening moves)
+      (spawn
+        (lambda ()
+          (let ((r (catch (cons 'ok (replay opening moves)))))
+            (send watcher (list 'replay tag (and (pair? r) (eq? (car r) 'ok) (cdr r))))))))
+
+    (defun position (board uci)
+      (list (fen->squares (chess:fen board)) (if uci (square-of (substring uci 0 2)) -1) (if uci (square-of (substring uci 2 4)) -1)
+        (chess:turn board)))
+
+    (defun replay (opening moves)
+      (let* ((board (chess:board (car opening))) (first-move (chess:move-number board)) (black-first (eq? 'black (chess:turn board))))
+        (let loop ((left (append (map (lambda (m) (list m #f)) (cdr opening)) moves)) (positions (list (position board #f))) (sans '()) (evals '()))
+          (if (null? left)
+            (list (cons 'positions (list->vector (reverse positions))) (cons 'sans (reverse sans)) (cons 'evals (list->vector (reverse evals)))
+              (cons 'first-move first-move) (cons 'black-first black-first))
+            (let* ((uci (car (car left))) (san (chess:san board uci)) (cp (centipawns (cadr (car left)) (eq? 'white (chess:turn board)))))
+              (unless (chess:play! board uci) (error (string-append "illegal move: " uci)))
+              (loop (cdr left) (cons (position board uci) positions) (cons san sans) (cons cp evals)))))))))

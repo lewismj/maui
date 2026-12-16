@@ -15,7 +15,7 @@
 (module actor.run
   (import std.core std.collections std.digest std.fs common.core.rng common.core.text
     domain.clock domain.match domain.spsa domain.uci actor.engine actor.jobs actor.machines actor.match data.store)
-  (export create-run! play-run! run-total config-pairings side-names side-labels engine-labels engine-stats config-title with-defaults distinct-names)
+  (export create-run! play-run! run-total config-pairings side-names side-labels engine-labels engine-stats find-games config-title with-defaults distinct-names)
   (begin
 
     (defun of (config key) (assoc-ref key config))
@@ -78,6 +78,12 @@
       (if (match? config)
         (let ((ps (config-pairings config))) (store-engine-stats conn id (map car ps) (map cdr ps)))
         (store-engine-stats conn id '(0) '(1))))
+
+    ;; See store-find-games; `engine` is a position in engine-labels.
+    (defun find-games (conn id config engine which limit)
+      (let* ((ps (if (match? config) (config-pairings config) '((0 . 1))))
+             (where (lambda (side) (filter (lambda (i) (= engine (side (list-ref ps i)))) (iota (length ps))))))
+        (store-find-games conn id (length ps) (where car) (where cdr) which limit)))
 
     (defun config-title (config)
       (cond ((sprt? config) (join-with (side-names config 0) " v "))

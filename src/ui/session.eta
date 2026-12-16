@@ -7,12 +7,14 @@
 
 (module ui.session
   (import std.core std.collections std.actor std.fs std.time std.ui common.core.text
-    domain.adjudicate domain.clock domain.spsa actor.engine actor.job actor.machines actor.run actor.worker data.store data.pgn)
+    domain.adjudicate domain.clock domain.spsa actor.engine actor.game actor.job actor.live actor.machines actor.run actor.worker data.store data.pgn)
   (export session-state start-session! session-tick! end-session!
     form-ref form-set! start-run! resume-run! stop-run! open-run! delete-run! export-games!
     own-options shared-options add-engines! entrant entrant-ref entrant-set! remove-entrant! make-first!
     kind-title job-kind playing? stopping?
     view-of view-ref games-a-minute runs-of
+    find-games! open-replay! close-replay! replay-of replay-ref replay-go! replay-step! replay-auto! replay-neighbour!
+    test-values!
     compute-ref compute-set!
     add-machine! remove-machine! check-machines! machine-text games-away)
   (begin
@@ -141,21 +143,26 @@
     (defun common-options (mine other)
       (filter (lambda (o) (any? (lambda (x) (equal? x o)) other)) mine))
 
-    ;; A run's options without those the Compute page gives anyway.
     ;; The options that all of `specs` have alike.
     (defun shared-options (specs)
       (foldl (lambda (acc e) (common-options acc (spec-options e))) (spec-options (car specs)) (cdr specs)))
+    ;; A run's options without those the Compute page gives anyway.
     (defun beyond-compute (s options) (own-options options (compute-options s)))
 
-    ;; Fill the form with what a run was played with.
-    (defun config->form! (s config)
-      (let* ((kind (of config 'kind)) (set (lambda (k v) (form-set! s kind k v))))
+    ;; Fill a form with the conditions a run was played under, of any kind.
+    (defun config->conditions! (s kind config)
+      (let ((set (lambda (k v) (form-set! s kind k v))))
         (set 'tc (of config 'tc))
         (set 'margin (number->string (of config 'margin)))
         (set 'book (or (of config 'book) ""))
         (set 'seed (number->string (of config 'seed)))
         (set 'at-once (min (of config 'at-once) (compute-ref s 'games)))
-        (set 'adjudicate (not (equal? no-rules (of config 'rules))))
+        (set 'adjudicate (not (equal? no-rules (of config 'rules))))))
+
+    ;; Fill the form with what a run was played with.
+    (defun config->form! (s config)
+      (let* ((kind (of config 'kind)) (set (lambda (k v) (form-set! s kind k v))))
+        (config->conditions! s kind config)
         (cond
           ((string=? kind "match")
            (let* ((specs (of config 'engines))
@@ -192,6 +199,8 @@
     (defun session-state (db)
       (ui:state 'page "home" 'db db 'form-sprt new-sprt 'form-spsa new-spsa 'form-match new-match 'entrant #f 'picker #f
         'job #f 'runs '() 'view-sprt #f 'view-spsa #f 'view-match #f 'slots '() 'board #f
+        ;; the saved game on the board, or #f (below)
+        'replay #f
         ;; problem and notice are passing messages, shown until the time in
         ;; message-ends; failure is why a run ended, shown until the next action.
         'problem #f 'notice #f 'message-ends 0 'failure #f
@@ -299,7 +308,8 @@
     (defun view-key (kind) (case (string->symbol kind) ((sprt) 'view-sprt) ((spsa) 'view-spsa) (else 'view-match)))
     ;; The run on a page, or #f: a hash of id, config, status, summary,
     ;; history (newest first), charted (the history as the chart has it), engines,
-    ;; pairs (recent ones, newest first),
+    ;; pairs (recent ones, newest first), found (its games that fit engine and
+    ;; which, as find-games gives them, or #f),
     ;; started and before (when this session began, and the games by then).
     (defun view-of (s kind) (ui:get s (view-key kind)))
     (defun view-ref (view key) (hash-map-ref view key #f))
@@ -318,12 +328,126 @@
         (when (string=? "spsa" (of config 'kind)) (ui:set! s 'parameter #f))
         (ui:set! s (view-key (of config 'kind))
           (hash-map 'charted (charted (reverse (list-ref v 3)) #f) 'id id 'config config 'status (cadr v) 'summary (caddr v) 'history (reverse (list-ref v 3))
-            'engines (list-ref v 4) 'pairs '() 'started (time:monotonic-ms) 'before (of (caddr v) 'games)))
+            'engines (list-ref v 4) 'pairs '() 'found #f 'engine 0 'which "all" 'started (time:monotonic-ms) 'before (of (caddr v) 'games)))
         (config->form! s config)))
 
-    (defun load! (s id) (show-run! s id (with-store s (lambda (conn) (run-view conn id)))))
+    (defun load! (s id)
+      (with-store s
+        (lambda (conn)
+          (let ((v (run-view conn id)))
+            (show-run! s id v)
+            (find! s conn (of (car v) 'kind))))))
 
-    (defun open-run! (s id) (guarded! s (lambda () (load! s id) (ui:set! s 'slots '()) (ui:set! s 'board #f))))
+    (defun open-run! (s id)
+      (guarded! s (lambda () (load! s id) (ui:set! s 'slots '()) (ui:set! s 'board #f) (close-replay! s))))
+
+    ;; --- its games -----------------------------------------------------
+
+    (define most-found 200)
+
+    (defun find! (s conn kind)
+      (update-view! s kind
+        (lambda (v)
+          (hash-map-assoc v 'found
+            (find-games conn (view-ref v 'id) (view-ref v 'config) (view-ref v 'engine) (view-ref v 'which) most-found)))))
+
+    ;; Change `key` ('engine or 'which) and find the games that fit now.
+    (defun find-games! (s kind key value)
+      (guarded! s
+        (lambda ()
+          (with-store s
+            (lambda (conn)
+              (update-view! s kind (lambda (v) (hash-map-assoc v key value)))
+              (find! s conn kind))))))
+
+    ;; The saved game on the board is a hash of kind, tag (run pair game),
+    ;; result (winner reason), moves (the engines', a vector), book (how many
+    ;; moves came before them), data (see send-replay!; #f until it comes), at
+    ;; (how many moves are on the board) and next: when to play one more, or #f.
+    (defun replay-of (s kind) (let ((r (ui:get s 'replay))) (and r (string=? kind (replay-ref r 'kind)) r)))
+    (defun replay-ref (r key) (hash-map-ref r key #f))
+    (defun close-replay! (s) (ui:set! s 'replay #f))
+
+    (defun open-replay! (s kind pair game)
+      (guarded! s
+        (lambda ()
+          (with-store s
+            (lambda (conn)
+              (let* ((run (view-ref (view-of s kind) 'id)) (g (store-game conn run pair game)) (tag (list run pair game)))
+                (unless g (error "this game was not saved"))
+                (let ((moves (store-moves conn run pair game)) (book (length (cdr (game-opening g)))))
+                  (ui:set! s 'replay
+                    (hash-map 'kind kind 'tag tag 'result (list (game-winner g) (game-reason g)) 'moves (list->vector moves)
+                      'book book 'data #f 'at book 'next #f))
+                  (send-replay! (self) tag (game-opening g) moves))))))))
+
+    (defun show-replay! (s tag data)
+      (let ((r (ui:get s 'replay)))
+        (when (and r (equal? tag (replay-ref r 'tag)))
+          (if data
+            (ui:set! s 'replay (hash-map-assoc r 'data data))
+            (begin (close-replay! s) (tell! s 'problem "this game cannot be played through"))))))
+
+    (defun last-move (r) (- (vector-length (of (replay-ref r 'data) 'positions)) 1))
+
+    ;; Show the position after `n` moves, or the nearest there is.
+    (defun replay-go! (s n)
+      (let ((r (ui:get s 'replay)))
+        (when (and r (replay-ref r 'data))
+          (ui:set! s 'replay (hash-map-assoc (hash-map-assoc r 'at (max 0 (min (last-move r) n))) 'next #f)))))
+    (defun replay-step! (s by) (replay-go! s (+ by (replay-ref (ui:get s 'replay) 'at))))
+
+    (define step-ms 700)
+    (defun play-on! (s)
+      (ui:update! s 'replay (lambda (r) (if (= (replay-ref r 'at) (last-move r)) r (hash-map-assoc r 'next (+ (time:monotonic-ms) step-ms))))))
+
+    ;; Play the game through, from the start if it is at its end; or pause.
+    (defun replay-auto! (s)
+      (let ((r (ui:get s 'replay)))
+        (when (and r (replay-ref r 'data))
+          (cond ((replay-ref r 'next) (ui:set! s 'replay (hash-map-assoc r 'next #f)))
+            (else
+              (when (= (replay-ref r 'at) (last-move r)) (replay-go! s 0))
+              (play-on! s))))))
+
+    (defun replay-tick! (s)
+      (let ((r (ui:get s 'replay)))
+        (when (and r (replay-ref r 'next) (>= (time:monotonic-ms) (replay-ref r 'next)))
+          (replay-step! s 1)
+          (play-on! s))))
+
+    ;; Open the game `by` places further on among those found.
+    (defun replay-neighbour! (s by)
+      (let* ((r (ui:get s 'replay)) (kind (replay-ref r 'kind)) (found (view-ref (view-of s kind) 'found)) (games (if found (cadr found) '()))
+             (at (place-of (cdr (replay-ref r 'tag)) games 0)))
+        (when (pair? games)
+          (let ((g (list-ref games (if at (modulo (+ at by) (length games)) 0)))) (open-replay! s kind (car g) (cadr g))))))
+
+    (defun place-of (pair-game games i)
+      (cond ((null? games) #f) ((equal? pair-game (take 2 (car games))) i) (else (place-of pair-game (cdr games) (+ i 1)))))
+
+    ;; --- from tuning to testing ----------------------------------------
+
+    ;; Fill in an SPRT of the tuned values on the SPSA page against those the
+    ;; tuning began with, under the same conditions, and go to it.
+    (defun test-values! (s)
+      (guarded! s
+        (lambda ()
+          (let* ((view (view-of s "spsa")) (config (view-ref view 'config)) (engine (of config 'engine)) (params (parse-params (of config 'params)))
+                 (names (map param-name params))
+                 (tuned (values->options params (of (view-ref view 'summary) 'now)))
+                 (start (values->options params (map param-start params)))
+                 (others (filter (lambda (o) (not (member (car o) names))) (spec-options engine))))
+            (when (equal? tuned start) (error "no value has changed, so there is nothing to test"))
+            (config->conditions! s "sprt" config)
+            (for-each (lambda (f) (form-set! s "sprt" (car f) (cdr f)))
+              (list (cons 'new (spec-path engine)) (cons 'base (spec-path engine)) (cons 'options (options->text (beyond-compute s others)))
+                (cons 'new-options (options->text tuned)) (cons 'base-options (options->text start))))
+            (ui:set! s 'picker #f)
+            (ui:set! s 'page "sprt")
+            (tell! s 'notice
+              (string-append "Filled in from SPSA run " (number->string (view-ref view 'id))
+                ": the tuned values against those it started from."))))))
 
     (defun refresh-runs! (s) (ui:set! s 'runs (with-store s store-runs)))
 
@@ -337,6 +461,7 @@
               (let ((view (view-of s kind)))
                 (when (and view (= id (view-ref view 'id)))
                   (ui:set! s (view-key kind) #f)
+                  (when (replay-of s kind) (close-replay! s))
                   (when (equal? kind (ui:get s 'slots-kind #f)) (ui:set! s 'slots '()) (ui:set! s 'board #f)))))
             kinds)
           (refresh-runs! s)
@@ -374,6 +499,7 @@
       (ui:set! s 'slots '())
       (ui:set! s 'slots-kind kind)
       (ui:set! s 'board #f)
+      (close-replay! s)
       (ui:set! s 'picker #f)
       (let ((pid (start-job! (ui:get s 'db) id config (key-path s) (compute-ref s 'machines))))
         (ui:set! s 'job (hash-map 'pid pid 'ref (monitor pid) 'kind kind 'stopping #f))))
@@ -393,9 +519,10 @@
         (if (and (> games 0) (> minutes 0)) (/ games minutes) 0)))
 
     (defun finish-job! (s)
-      (let ((job (ui:get s 'job)))
+      (let ((job (ui:get s 'job)) (kind (job-kind s)))
         (when job (demonitor (hash-map-ref job 'ref) #t))
         (ui:set! s 'job #f)
+        (when kind (catch (with-store s (lambda (conn) (find! s conn kind)))))
         (catch (save-compute! s))
         (catch (refresh-runs! s))))
 
@@ -453,6 +580,7 @@
     (defun handle! (s m)
       (let ((kind (job-kind s)) (what (and (pair? m) (car m))))
         (when (eq? what 'machine) (apply set-machine-state! s (cdr m)))
+        (when (eq? what 'replay) (apply show-replay! s (cdr m)))
         (when kind
           (case what
             ((live) (show-game! s (cadr m) (caddr m) (list-ref m 3)))
@@ -475,6 +603,7 @@
 
     (defun session-tick! (s)
       (when (> (time:monotonic-ms) (ui:get s 'message-ends)) (clear-messages! s))
+      (replay-tick! s)
       (let loop ((n 0))
         (let ((m (receive-after 0)))
           (when m

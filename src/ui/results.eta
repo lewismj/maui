@@ -191,7 +191,9 @@
           (if (playing? s "spsa")
             #f
             (ui:panel 'title "Values to copy"
-              (ui:input "In the same format" 'multiline #t 'rows (max 2 (min 12 (length params))) 'value (params->text params now)))))))
+              (ui:input "In the same format" 'multiline #t 'rows (max 2 (min 12 (length params))) 'value (params->text params now))
+              (ui:button "Test these values" 'variant "primary" 'on-click (lambda (ev) (test-values! s)))
+              (ui:text "Sets up an SPRT of the tuned values against those the tuning began with." 'muted #t))))))
 
     ;; --- match ---------------------------------------------------------
 

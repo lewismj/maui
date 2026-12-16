@@ -18,6 +18,7 @@
     param-r-end
     parse-params
     params->text
+    values->options
     make-spsa
     spsa-params
     spsa-iterations
@@ -104,6 +105,9 @@
     (defun nearest (x) (exact (floor (+ x 0.5))))
 
     (defun shown (p x) (number->string (if (param-integer? p) (nearest x) x)))
+
+    ;; Values as UCI options: ((name . text) ...).
+    (defun values->options (params current) (map2 (lambda (p v) (cons (param-name p) (shown p v))) params current))
 
     ;; The parameters with new values, in the same format.
     (defun params->text (params current)

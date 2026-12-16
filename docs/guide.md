@@ -22,6 +22,7 @@ The screenshots use builds of [tiki](https://github.com/lewismj/tiki).
 - [SPRT: is the new engine better?](#sprt-is-the-new-engine-better)
 - [Watching a game](#watching-a-game)
 - [Reading the result](#reading-the-result)
+- [Going through the games](#going-through-the-games)
 - [Saved runs](#saved-runs)
 - [SPSA: tuning parameters](#spsa-tuning-parameters)
 - [Match: gauntlets and round robins](#match-gauntlets-and-round-robins)
@@ -108,6 +109,28 @@ stronger at this time control. So few games say little more than that.
 | **Level pairs** | Pairs that ended 1-1, as a win and a loss or as two draws |
 | **Engines** | Average depth, time a move and speed. A large difference in speed can explain a result |
 
+## Going through the games
+
+When nothing is playing, **Games of this run** lists the games of the run on the
+page. Choose an engine and a result to see, for example, only the games it lost,
+or those that ended by a fault such as running out of time. The list has up to
+200 games at once.
+
+Click a game to play it through.
+
+![A saved game](img/replay.png)
+
+- **Back** and **Forward**, or the left and right arrow keys, go one move at a
+  time. **Start** and **End**, or the Home and End keys, go to either end.
+- **Play** goes through the moves by itself.
+- Click a move in the list to go to it.
+- Under the board is what the engine said of its move: the score in pawns, where
+  above 0 is better for White, the depth and the time.
+- **Previous** and **Next** go through the other games in the list.
+
+A board that is still on screen after a run has **Play it through** too, once it
+is enlarged.
+
 ## Saved runs
 
 Below the boards is every run saved so far. Click one to open it: its results
@@ -164,8 +187,10 @@ not. At the end,
 **Values to copy** has the tuned values in the same format.
 
 Treat them as a suggestion. A run as short as this one is mostly noise: use more
-iterations, then **confirm the result with an SPRT**. Choose the same engine as
-*New* and *Base*, and put the tuned values in *Options for the new engine only*.
+iterations, then **confirm the result with an SPRT**. **Test these values** sets
+one up: the same engine on both sides, with the tuned values as *New* and the
+values you started from as *Base*, under the same conditions. Check the bounds
+and press **Start**.
 
 ## Match: gauntlets and round robins
 

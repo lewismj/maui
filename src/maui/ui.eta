@@ -35,8 +35,10 @@
     ;; actor/live.eta). Props: 'from 'to (the last move's squares), 'white
     ;; 'black (names), 'white-ms 'black-ms 'turn 'playing (clocks), 'eval
     ;; (centipawns for white), 'note, 'moves 'first-move 'black-first (a move
-    ;; list beside the board), 'on-click, and 'width, 'height or 'flex.
-    (defun maui:board (squares . args) (apply ui:node 'maui/board 'squares squares args))
+    ;; list beside the board), 'at (how many of those moves are on the board, if
+    ;; not all), 'on-move (called with that number when a move is clicked or an
+    ;; arrow key pressed), 'on-click, and 'width, 'height or 'flex.
+    (defun maui:board (squares . args) (apply ui:node 'maui/board 'squares squares (with-index args)))
 
     ;; A plain table. `columns` is a list of (label align), align being "left",
     ;; "right", "wide" (takes the room there is) or "icon" (its cells say
@@ -53,5 +55,5 @@
         '()
         (let ((key (car args)) (v (cadr args)))
           (cons key
-            (cons (if (or (eq? key 'on-select) (eq? key 'on-delete)) (lambda (ev) (v (exact (ui:event-ref ev "index" 0)))) v)
+            (cons (if (member key '(on-select on-delete on-move)) (lambda (ev) (v (exact (ui:event-ref ev "index" 0)))) v)
               (with-index (cdr (cdr args))))))))))

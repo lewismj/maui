@@ -10,6 +10,9 @@
 //   eval         centipawns from white's side, or null
 //   note         shown in place of white's clock, such as how the game ended
 //   moves        a list of moves ("Nf3"), shown beside the board when given
+//   at           how many of the moves are on the board, if not all
+//   on-move      called with { index }, that number, when a move is clicked or
+//                an arrow key, Home or End is pressed
 //   label, selected, on-click
 import { PIECES } from './pieces.js';
 
@@ -36,7 +39,8 @@ const CSS = `
 .mb-moves { flex: 0 0 190px; overflow: auto; font-size: var(--fs-s); height: 0; min-height: 100%;
   display: grid; grid-template-columns: 34px 1fr 1fr; gap: 3px 6px; align-content: start; }
 .mb-moves span { color: var(--text-muted); font-variant-numeric: tabular-nums; }
-.mb-moves b { font-weight: 600; color: var(--highlight); } .mb-moves i { font-style: normal; }
+.mb-moves i { font-style: normal; } .mb-moves i.on { font-weight: 600; color: var(--highlight); }
+.mb-moves.click i { cursor: pointer; } .mb-moves.click i:hover { color: var(--highlight); }
 `;
 
 function addStyle() {
@@ -88,6 +92,12 @@ export default function mount(el, props, emit) {
   const white = player('w');
   let list = null;
   let listed = [];
+  let cells = [];
+  // How many moves were last asked for, and when. Keys can come faster than
+  // answers, so for a moment after one an answer does not change this.
+  let at = 0;
+  let asked = 0;
+  const settle = 500;
 
   const pieces = new Array(64).fill(null);
   const shown = new Array(64).fill(0);
@@ -101,6 +111,23 @@ export default function mount(el, props, emit) {
       click();
     }
   });
+
+  const go = (n) => {
+    const to = Math.max(0, Math.min(listed.length, n));
+    if (to === at) return;
+    at = to;
+    asked = performance.now();
+    emit(props['on-move'], { index: at });
+  };
+  const onKey = (ev) => {
+    if (!props['on-move'] || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+    if (ev.target.closest?.('input, textarea, select')) return;
+    const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: listed.length }[ev.key];
+    if (to === undefined) return;
+    ev.preventDefault();
+    go(to);
+  };
+  window.addEventListener('keydown', onKey);
 
   function drawBoard(squares) {
     for (let i = 0; i < 64; i++) {
@@ -136,24 +163,42 @@ export default function mount(el, props, emit) {
   // Add only new moves; start again when another game is shown.
   function drawMoves(moves) {
     if (!Array.isArray(moves)) return;
-    if (!list) list = make('div', 'mb-moves', root);
+    if (!list) {
+      list = make('div', 'mb-moves', root);
+      list.addEventListener('click', (ev) => {
+        const i = cells.indexOf(ev.target);
+        if (i >= 0 && props['on-move']) go(i + 1);
+      });
+    }
+    list.classList.toggle('click', !!props['on-move']);
     const same = moves.length >= listed.length && listed.every((m, i) => m === moves[i]);
     if (!same) {
       list.replaceChildren();
       listed = [];
+      cells = [];
     }
-    if (moves.length === listed.length) return;
-    list.querySelector('b')?.replaceWith(Object.assign(document.createElement('i'), { textContent: listed.at(-1) }));
     const first = props['first-move'] ?? 1;
     const offset = props['black-first'] ? 1 : 0;
     for (let i = listed.length; i < moves.length; i++) {
       const n = i + offset;
       if (n % 2 === 0 || i === 0) make('span', '', list).textContent = `${first + Math.floor(n / 2)}.`;
       if (i === 0 && offset) make('i', '', list).textContent = '…';
-      make(i === moves.length - 1 ? 'b' : 'i', '', list).textContent = moves[i];
+      cells[i] = make('i', '', list);
+      cells[i].textContent = moves[i];
     }
     listed = moves.slice();
-    list.scrollTop = list.scrollHeight;
+    const on = props.at ?? moves.length;
+    if (!same || performance.now() - asked > settle) at = on;
+    cells.forEach((c, i) => c.classList.toggle('on', i === on - 1));
+    // Keep the move in view without moving the page.
+    const now = cells[on - 1];
+    if (!now) list.scrollTop = 0;
+    else if (on === moves.length) list.scrollTop = list.scrollHeight;
+    else {
+      const box = list.getBoundingClientRect();
+      const row = now.getBoundingClientRect();
+      if (row.top < box.top || row.bottom > box.bottom) list.scrollTop += row.top - box.top - box.height / 2;
+    }
   }
 
   function draw(next) {
@@ -185,6 +230,7 @@ export default function mount(el, props, emit) {
     update: draw,
     destroy() {
       clearInterval(timer);
+      window.removeEventListener('keydown', onKey);
     },
   };
 }

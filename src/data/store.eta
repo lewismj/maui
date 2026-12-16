@@ -10,7 +10,7 @@
     store-new-run! store-delete-run! store-finish-run! store-run store-runs store-last-run
     store-add-pair! store-results store-spsa-state store-spsa-history
     store-setting store-set-setting!
-    store-games store-moves store-engine-stats)
+    store-games store-game store-moves store-engine-stats store-find-games)
   (begin
 
     (define schema
@@ -186,6 +186,40 @@
     (defun store-games (conn run)
       (map (lambda (r) (list (cell r 'pair) (cell r 'game) (row->game r)))
         (duckdb:query conn "select * from games where run = ? order by pair, game" (list run))))
+
+    ;; One of them, or #f if it is not saved.
+    (defun store-game (conn run pair game)
+      (let ((row (one conn "select * from games where run = ? and pair = ? and game = ?" (list run pair game)))) (and row (row->game row))))
+
+    ;; Games of one engine, in order, as (total rows): how many there are, and
+    ;; up to `limit` as (pair game winner reason white? half-moves), white?
+    ;; being whether the engine had white. `turns`, `firsts` and `seconds` say
+    ;; which are its games: pairs take turns with `turns` kinds, and it is the
+    ;; first engine in some and the second in others, by number. `which` is
+    ;; "all", "won", "lost", "drawn" or "faults", those an engine lost by
+    ;; misbehaving.
+    (defun store-find-games (conn run turns firsts seconds which limit)
+      (let* ((kind (string-append "pair % " (number->string turns)))
+             (rows
+               (duckdb:query conn
+                 (string-append
+                   "with g as (select *, case when list_contains(" (numbers (cons -1 firsts)) ", " kind ") then game = 1 when list_contains("
+                   (numbers (cons -1 seconds)) ", " kind ") then game = 2 end as white from games where run = ?), "
+                   "n as (select pair, game, count(*) as moves from moves where run = ? group by pair, game) "
+                   "select g.pair, g.game, g.winner, g.reason, g.white, coalesce(n.moves, 0) as moves, count(*) over () as total "
+                   "from g left join n on g.pair = n.pair and g.game = n.game where g.white is not null"
+                   (case (string->symbol which)
+                     ((won) " and g.winner = if(g.white, 'white', 'black')")
+                     ((lost) " and g.winner = if(g.white, 'black', 'white')")
+                     ((drawn) " and g.winner = 'draw'")
+                     ((faults) " and g.reason in ('illegal-move', 'disconnected', 'time-forfeit')")
+                     (else ""))
+                   " order by g.pair, g.game limit " (number->string limit))
+                 (list run run))))
+        (list (if (null? rows) 0 (cell (car rows) 'total))
+          (map
+            (lambda (r) (list (cell r 'pair) (cell r 'game) (string->symbol (cell r 'winner)) (string->symbol (cell r 'reason)) (cell r 'white) (cell r 'moves)))
+            rows))))
 
     (defun number-or-false (x) (and (number? x) x))
 
