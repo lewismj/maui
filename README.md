@@ -1,7 +1,7 @@
 # Maui
 
 Test and tune UCI chess engines, and watch the games as they play. Maui is
-written in [Eta](https://github.com/lewismj/eta).
+written in a Lisp variant [Eta](https://github.com/lewismj/eta).
 
 ![An SPRT being played on seven boards](docs/img/playing.png)
 
@@ -139,7 +139,7 @@ enlarge it.
 | A checksum that does not match | Run `eta update` |
 | `could not open maui.duckdb (is another Maui using it?)` | Close the other Maui; only one can use a file of runs at a time |
 
-## Without the screen
+## Without the UI
 
 The same runs can be played from the command line, and opened in the app later:
 
