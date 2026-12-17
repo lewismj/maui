@@ -29,23 +29,37 @@ run step by step, with screenshots.
 
 ## Install
 
-Maui runs on Windows x64 and on Linux x64, where Eta needs Ubuntu 24.04 or a
-system as new.
+There are two ways to install Maui:
 
-**From a release**, no compiler is needed. Install
-[Eta 0.4.3](https://github.com/lewismj/eta/releases) or a later 0.4 release, and
-git. Then unpack `maui-<version>.zip` from
-[Maui's releases](https://github.com/lewismj/maui/releases) and, in its folder,
-run:
+- **[Download the pre-built release](#windows-pre-built)**: Windows x64 only for
+  now. You do not need a C++ compiler.
+- **[Build it from source](#build-from-source)**: Windows x64, or Linux x64 on
+  Ubuntu 24.04 or a system as new.
 
-```
-eta update
-eta build
-eta run
-```
+## Windows: pre-built
 
-Go on to [step 6](#6-play-something). **To build Maui yourself**, follow all the
-steps. You need:
+1. Install [Eta 0.4.3](https://github.com/lewismj/eta/releases) or a later 0.4
+   release, and git. You do not need the Eta SDK.
+2. Download `maui-<version>.zip` from
+   [Maui's releases](https://github.com/lewismj/maui/releases) and unpack it.
+3. In its folder, run:
+
+   ```
+   eta update
+   eta build
+   eta run
+   ```
+
+`eta update` downloads the DuckDB package, `eta build` prepares Maui's Eta code,
+and `eta run` opens Maui in your browser. The chess library, the only part that
+needs a C++ compiler, is already in the zip. From then on, only `eta run` is
+needed.
+
+Now [play something](#play-something).
+
+## Build from source
+
+You need:
 
 - **Eta 0.4.3** or a later 0.4 release, and the **Eta SDK** of the same version
 - **CMake 3.28** or later, **Ninja** and a **C++23 compiler**: Visual Studio 2026
@@ -108,7 +122,7 @@ eta run
 `eta build` compiles all of Maui in release mode. `eta run` opens it in your
 browser. Build again after you change or update the source.
 
-### 6. Play something
+## Play something
 
 You need at least one UCI engine, and ideally an opening book (EPD or PGN):
 without one, every game starts from the same position. For a quick first look,
@@ -116,11 +130,11 @@ open **Match**, press **Add engines...** and click two engines, choose the book,
 set *Games for each pairing* to 20, and press **Start**. Click a board to
 enlarge it.
 
-### If something goes wrong
+## If something goes wrong
 
 | Message | What to do |
 |---|---|
-| `native sidecar artifact missing for package 'maui-chess'` | Build the sidecar (step 3), then run `eta update` |
+| `native sidecar artifact missing for package 'maui-chess'` | Download the pre-built release, or [build the sidecar](#3-build-the-chess-sidecar), then run `eta update` |
 | A checksum that does not match | Run `eta update` |
 | `could not open maui.duckdb (is another Maui using it?)` | Close the other Maui; only one can use a file of runs at a time |
 
