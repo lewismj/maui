@@ -3,7 +3,7 @@
 Test and tune UCI chess engines, and watch the games as they play. Maui is
 written in a Lisp variant [Eta](https://github.com/lewismj/eta).
 
-![An SPRT being played on seven boards](docs/img/playing.png)
+![The opening page](docs/img/home.png)
 
 - **SPRT**: is the new version of an engine better than the old one? Maui
   plays them against each other and stops as soon as the evidence is enough.
@@ -24,7 +24,9 @@ written in a Lisp variant [Eta](https://github.com/lewismj/eta).
 - **Saved runs**: every finished pair of games is saved, so a run can be
   stopped, resumed, exported as PGN or deleted.
 
-![A round robin between four engines, with its standings](docs/img/match.png)
+![An SPRT being played on seven boards](docs/img/playing.png)
+
+![A round robin between four engines, with its standings and cross table](docs/img/match.png)
 
 **New here? Read [the guide](docs/guide.md)**, which goes through each kind of
 run step by step, with screenshots.

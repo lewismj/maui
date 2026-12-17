@@ -98,7 +98,7 @@ moves it up or down, and the test ends when it reaches a limit:
 - **H1 accepted**: the results fit the *Gain* bound better. Keep the change.
 - **H0 accepted**: the results fit the *No gain* bound better.
 
-Here H0 was accepted after 148 games: the new build is not 40 normalised Elo
+Here H0 was accepted after 252 games: the new build is not 40 normalised Elo
 stronger at this time control. So few games say little more than that.
 
 | Figure | Meaning |
@@ -135,6 +135,8 @@ Click a game to play it through.
 - **Download PGN** saves this game for another program. An enlarged board has it
   too, also while its game is still being played. You choose the name, and a
   folder within the [download folder](#database-where-runs-and-downloads-go).
+
+![Saving a game](img/save.png)
 
 A board that is still on screen after a run has **Play it through** too, once it
 is enlarged.
@@ -257,6 +259,8 @@ game needs the threads of one engine but the hash of two.
 doing. Every pair of games has an actor of its own.
 
 ## Database: where runs and downloads go
+
+![The Database page](img/database.png)
 
 Open **Database** from the home page.
 
