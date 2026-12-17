@@ -66,6 +66,7 @@ You need:
   on Windows, Clang 19 on Linux
 - **Boost 1.88** or later; only its headers are used
 - **git**
+- On Linux, some things that Eta needs: `sudo apt install curl libnsl2 libatomic1`
 
 ### 1. Install Eta and its SDK
 

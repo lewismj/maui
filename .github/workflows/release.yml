@@ -130,13 +130,25 @@ jobs:
           name: maui
           path: dist
 
+      # Eta needs these, and Ubuntu does not always have them.
+      - name: Install Eta's system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnsl2 libatomic1
+
       - name: Install Eta
         run: bash .github/get-eta.sh
 
       - name: Install Maui from the zip
         run: |
           cd dist
-          unzip -q "$FOLDER.zip"
+          # Windows has no unzip here, but its own tar reads zips.
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf "$FOLDER.zip"
+          else
+            unzip -q "$FOLDER.zip"
+          fi
           cd "$FOLDER"
           eta update
           eta build

@@ -181,6 +181,8 @@
       (make-test "compute settings are kept, and the next run uses them"
         (lambda ()
           (let ((s (fresh)))
+            ;; It starts lower than this on a machine with few processors.
+            (fill! s "sprt" 'at-once 3)
             (compute-set! s 'games 2)
             (compute-set! s 'hash 32)
             (assert-equal 2 (form-ref s "sprt" 'at-once))
