@@ -29,19 +29,26 @@ run step by step, with screenshots.
 
 ## Install
 
-There are two ways to install Maui:
+Maui runs on Windows x64, and on Linux x64 with Ubuntu 24.04 or a system as new.
+There are two ways to install it:
 
-- **[Download the pre-built release](#windows-pre-built)**: Windows x64 only for
-  now. You do not need a C++ compiler.
-- **[Build it from source](#build-from-source)**: Windows x64, or Linux x64 on
-  Ubuntu 24.04 or a system as new.
+- **[Download the pre-built release](#pre-built-release)**, for both systems. You
+  do not need a C++ compiler.
+- **[Build it from source](#build-from-source)**.
 
-## Windows: pre-built
+On Linux, first install what Eta needs:
+
+```
+sudo apt install curl git libnsl2 libatomic1
+```
+
+## Pre-built release
 
 1. Install [Eta 0.4.3](https://github.com/lewismj/eta/releases) or a later 0.4
    release, and git. You do not need the Eta SDK.
 2. Download `maui-<version>.zip` from
-   [Maui's releases](https://github.com/lewismj/maui/releases) and unpack it.
+   [Maui's releases](https://github.com/lewismj/maui/releases) and unpack it. The
+   same zip is for Windows and Linux.
 3. In its folder, run:
 
    ```
@@ -66,7 +73,6 @@ You need:
   on Windows, Clang 19 on Linux
 - **Boost 1.88** or later; only its headers are used
 - **git**
-- On Linux, some things that Eta needs: `sudo apt install curl libnsl2 libatomic1`
 
 ### 1. Install Eta and its SDK
 
