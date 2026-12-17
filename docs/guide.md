@@ -27,6 +27,7 @@ The screenshots use builds of [tiki](https://github.com/lewismj/tiki).
 - [SPSA: tuning parameters](#spsa-tuning-parameters)
 - [Match: gauntlets and round robins](#match-gauntlets-and-round-robins)
 - [Compute: how much of the machine to use](#compute-how-much-of-the-machine-to-use)
+- [Database: where runs and downloads go](#database-where-runs-and-downloads-go)
 - [Playing on other machines](#playing-on-other-machines)
 - [When something goes wrong](#when-something-goes-wrong)
 
@@ -132,7 +133,8 @@ Click a game to play it through.
   read the scores there, or click it to go to that move.
 - **Previous** and **Next** go through the other games in the list.
 - **Download PGN** saves this game for another program. An enlarged board has it
-  too, also while its game is still being played.
+  too, also while its game is still being played. You choose the name, and a
+  folder within the [download folder](#database-where-runs-and-downloads-go).
 
 A board that is still on screen after a run has **Play it through** too, once it
 is enlarged.
@@ -144,7 +146,8 @@ come back, and the form is filled in with its settings. Then you can:
 
 - **Resume** a run that was stopped. Maui refuses if an engine or the book has
   changed since, because old and new games would not compare.
-- **Save games as PGN**, to look at them all in another program.
+- **Save games as PGN**, to look at them all in another program. They go in the
+  download folder too.
 - **Delete** a run and its games with the trash can. It asks once more first.
 
 You can open a saved run while another one plays. **Back to it** returns to the
@@ -252,6 +255,21 @@ game needs the threads of one engine but the hash of two.
 
 **Running now** is live. While a run plays, **Actors** lists what each one is
 doing. Every pair of games has an actor of its own.
+
+## Database: where runs and downloads go
+
+Open **Database** from the home page.
+
+- **Database** has the file that runs are kept in, and how much is in it. **Open
+  another...** changes to a different one, when nothing is playing. That lasts
+  until Maui closes: to start with it, use `eta run -- --db <file>`.
+- **DuckDB** is what stores the runs. **Threads** and **Most memory** are how much
+  of the machine it may use. They start low, at 2 and 1024 MB, to leave the rest
+  to the engines. A change is saved, and used at once.
+- **Downloads** is the folder that PGN files go in, on the machine that runs Maui.
+  It starts as your own Downloads folder. When you save you can go into the
+  folders in it and make new ones, but not go out of it. Maui asks before it
+  replaces a file.
 
 ## Playing on other machines
 

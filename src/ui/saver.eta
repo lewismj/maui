@@ -1,0 +1,116 @@
+;;; ui/saver.eta -- Choosing where to save a file: a folder within the download
+;;; folder, which the Database page sets, and a name. Nothing here can lead out
+;;; of that folder: names are checked, and folders are only gone into by a name
+;;; from the list.
+
+(module ui.saver
+  (import std.core std.collections std.fs std.regex std.ui common.core.text maui.ui ui.picker)
+  (export open-saver! saver-view saver-ref saver-set! saver-enter! saver-up! saver-new-folder! saver-save! file-name-problem default-downloads)
+  (begin
+
+    ;; The Downloads folder of whoever runs Maui, or their own.
+    (defun default-downloads ()
+      (let ((folder (fs:path-join (home) "Downloads"))) (fs:path-normalize (if (folder? folder) folder (home)))))
+
+    ;; What is wrong with `name` as the name of a file or folder, or #f.
+    ;; Windows' rules, so that a file can be copied there from anywhere.
+    (defun file-name-problem (name)
+      (cond ((not (regex:search "\\S" name)) "type a name")
+        ((regex:search "[<>:\"/\\\\|?*]" name) "a name cannot have any of < > : \" / \\ | ? *")
+        ((regex:search "^\\.|[. ]$|^ " name) "a name cannot start with a dot or a space, or end with one")
+        ((regex:search "^([cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][0-9]|[lL][pP][tT][0-9])(\\.|$)" name) "Windows keeps that name for itself")
+        ((> (string-length name) 150) "the name is too long")
+        (else #f)))
+
+    ;; The dialog is a hash of title, ending (".pgn"), trail (the folders gone
+    ;; into, from the download folder), entries (as the picker's), name,
+    ;; new-folder (a name being typed), problem, sure (the file that Save may
+    ;; replace, or #f) and write.
+    (defun saver-ref (s key) (hash-map-ref (ui:get s 'saver) key))
+    (defun saver-set! (s key v) (ui:update! s 'saver (lambda (d) (hash-map-assoc d key v))))
+    (defun close! (s) (ui:set! s 'saver #f))
+
+    ;; Ask where to save. (write path) is called with the choice, and returns a
+    ;; true value if that worked.
+    (defun open-saver! (s title name ending write)
+      (unless (folder? (ui:get s 'downloads))
+        (error (string-append "the download folder " (ui:get s 'downloads) " cannot be opened: choose another on the Database page")))
+      (ui:set! s 'saver
+        (hash-map 'title title 'ending ending 'trail '() 'entries '() 'name name 'new-folder "" 'problem #f 'sure #f 'write write))
+      ;; Where the last file went, if that is still there.
+      (unless (and (pair? (ui:get s 'saver-trail '())) (show! s (ui:get s 'saver-trail '()))) (show! s '())))
+
+    (defun folder-at (s trail) (fs:path-normalize (apply fs:path-join (cons (ui:get s 'downloads) trail))))
+
+    ;; Show the folder at `trail`; #f if it cannot be read.
+    (defun show! (s trail)
+      (let ((found (catch (cons 'ok (folder-entries (folder-at s trail) (lambda (name) (ends-with? name (saver-ref s 'ending))))))))
+        (if (and (pair? found) (eq? (car found) 'ok))
+          (begin
+            (saver-set! s 'trail trail)
+            (saver-set! s 'entries (cdr found))
+            (saver-set! s 'problem #f)
+            (saver-set! s 'sure #f)
+            #t)
+          (begin (saver-set! s 'problem (string-append "Cannot open this folder: " (error-text found))) #f))))
+
+    (defun ends-with? (text end)
+      (let ((n (string-length text)) (m (string-length end))) (and (>= n m) (string=? end (substring text (- n m) n)))))
+
+    (defun saver-up! (s)
+      (let ((trail (saver-ref s 'trail))) (unless (null? trail) (show! s (take (- (length trail) 1) trail)))))
+
+    ;; Click entry `i`: go into a folder, or take a file's name.
+    (defun saver-enter! (s i)
+      (let ((e (list-ref (saver-ref s 'entries) i)))
+        (if (cadr e) (show! s (append (saver-ref s 'trail) (list (car e)))) (name! s (car e)))))
+
+    (defun name! (s name)
+      (saver-set! s 'name name)
+      (saver-set! s 'problem #f)
+      (saver-set! s 'sure #f))
+
+    (defun saver-new-folder! (s)
+      (let* ((name (saver-ref s 'new-folder)) (problem (file-name-problem name)) (trail (append (saver-ref s 'trail) (list name))))
+        (if problem
+          (saver-set! s 'problem (string-append "New folder: " problem))
+          (let ((made (if (folder? (folder-at s trail)) 'ok (catch (begin (fs:make-directory (folder-at s trail)) 'ok)))))
+            (if (eq? made 'ok)
+              (begin (saver-set! s 'new-folder "") (show! s trail))
+              (saver-set! s 'problem (string-append "Cannot make that folder: " (error-text made))))))))
+
+    ;; Save, after asking once more if that replaces a file.
+    (defun saver-save! (s)
+      (let* ((typed (saver-ref s 'name)) (ending (saver-ref s 'ending)) (name (if (ends-with? typed ending) typed (string-append typed ending)))
+             (problem (file-name-problem typed)) (trail (saver-ref s 'trail)) (path (folder-at s (append trail (list name)))))
+        (cond (problem (saver-set! s 'problem problem))
+          ((folder? path) (saver-set! s 'problem "there is a folder with that name"))
+          ((and (file-exists? path) (not (equal? path (saver-ref s 'sure))))
+           (saver-set! s 'sure path)
+           (saver-set! s 'problem (string-append name " is there already. Press Replace to overwrite it, or change the name.")))
+          (((saver-ref s 'write) path)
+           (ui:set! s 'saver-trail trail)
+           (close! s))
+          (else (saver-set! s 'problem "It was not saved.")))))
+
+    (defun saver-view (s)
+      (let ((trail (saver-ref s 'trail)) (entries (saver-ref s 'entries)))
+        (ui:panel 'title (saver-ref s 'title)
+          (ui:row 'flex 0 'align "center"
+            (ui:text (join-with (cons (ui:get s 'downloads) trail) " / "))
+            (if (null? trail) #f (ui:button "Up" 'on-click (lambda (ev) (saver-up! s)))))
+          (ui:row 'flex 0 'align "end"
+            (ui:column (ui:input "File name" 'value (saver-ref s 'name) 'on-change (lambda (v) (name! s v))))
+            (ui:button (if (saver-ref s 'sure) "Replace" "Save") 'variant "primary" 'on-click (lambda (ev) (saver-save! s)))
+            (ui:button "Cancel" 'on-click (lambda (ev) (close! s))))
+          (if (saver-ref s 'problem) (ui:text (saver-ref s 'problem) 'tone "critical") #f)
+          (ui:row 'flex 0 'align "end"
+            (ui:column (ui:input "New folder" 'value (saver-ref s 'new-folder) 'on-change (lambda (v) (saver-set! s 'new-folder v))))
+            (ui:button "Make it" 'on-click (lambda (ev) (saver-new-folder! s))))
+          (if (null? entries)
+            (ui:text "Nothing in this folder yet." 'muted #t)
+            (maui:list '(("" "icon") ("Name" "wide") ("Changed" "right"))
+              (map (lambda (e) (list (if (cadr e) "folder" "file") (car e) (caddr e))) entries)
+              'max-height 560
+              'flex 0
+              'on-select (lambda (i) (saver-enter! s i)))))))))

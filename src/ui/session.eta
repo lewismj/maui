@@ -7,7 +7,7 @@
 
 (module ui.session
   (import std.core std.collections std.actor std.fs std.time std.ui common.core.text
-    domain.adjudicate domain.clock domain.spsa actor.engine actor.game actor.job actor.live actor.machines actor.run actor.worker data.store data.pgn)
+    domain.adjudicate domain.clock domain.spsa actor.engine actor.game actor.job actor.live actor.machines actor.run actor.worker data.store data.pgn ui.saver)
   (export session-state start-session! session-tick! end-session!
     form-ref form-set! start-run! resume-run! stop-run! open-run! back-to-run! delete-run! export-games! game-pgn download-game!
     own-options shared-options add-engines! entrant entrant-ref entrant-set! remove-entrant! make-first!
@@ -16,6 +16,7 @@
     find-games! open-replay! close-replay! replay-of replay-ref replay-go! replay-step! replay-auto! replay-neighbour!
     test-values!
     compute-ref compute-set!
+    database-ref database-set! switch-database! set-downloads! read-facts!
     add-machine! remove-machine! check-machines! machine-text games-away)
   (begin
 
@@ -208,6 +209,10 @@
         'problem #f 'notice #f 'message-ends 0 'failure #f
         ;; compute is as new-compute.
         'compute new-compute
+        ;; database is as store-limits; facts has runs, games, moves and size, or
+        ;; #f; downloads is the folder that files are saved in; saver is the
+        ;; dialog for that (saver.eta), or #f.
+        'database '((threads . 1) (memory . 1024)) 'facts #f 'facts-at 0 'downloads "" 'saver #f
         ;; the SPSA parameter to chart alone, by its position, or #f.
         'parameter #f
         ;; machine-states has (games . text) by address, as machine-state gives it.
@@ -254,6 +259,44 @@
           (ui:update! s 'compute (lambda (c) (map (lambda (x) (if (eq? key (car x)) (cons key v) x)) c)))
           (keep-within! s)
           (with-store s (lambda (conn) (store-set-setting! conn "compute" (ui:get s 'compute)))))))
+
+    ;; --- database ------------------------------------------------------
+
+    (defun database-ref (s key) (of (ui:get s 'database) key))
+    (defun database-set! (s key v)
+      (guarded! s (lambda () (ui:set! s 'database (with-store s (lambda (conn) (store-limit! conn key v)))))))
+
+    (defun set-downloads! (s path)
+      (guarded! s
+        (lambda ()
+          (with-store s (lambda (conn) (store-set-setting! conn "downloads" path)))
+          (ui:set! s 'downloads path))))
+
+    (defun size-of (path) (let ((n (if (file-exists? path) (catch (fs:file-size path)) 0))) (if (number? n) n 0)))
+
+    ;; DuckDB keeps what is new in a file of its own beside the main one.
+    (defun read-facts! (s)
+      (ui:set! s 'facts-at (time:monotonic-ms))
+      (guarded! s
+        (lambda ()
+          (let ((path (ui:get s 'db)))
+            (ui:set! s 'facts
+              (cons (cons 'size (+ (size-of path) (size-of (string-append path ".wal")))) (with-store s store-facts)))))))
+
+    ;; Use the database at `path` from now on.
+    (defun switch-database! (s path)
+      (guarded! s
+        (lambda ()
+          (when (ui:get s 'job) (error "stop the run being played first: it is saved in this database"))
+          (unless (equal? path (ui:get s 'db))
+            (unless (store-ours? path) (error (string-append path " is another program's database")))
+            (for-each (lambda (key) (ui:set! s key #f)) '(view-sprt view-spsa view-match replay facts))
+            (ui:set! s 'runs '())
+            (clear-boards! s)
+            (ui:set! s 'db path)
+            (start-session! s)
+            (read-facts! s)
+            (tell! s 'notice (string-append "Opened " path))))))
 
     ;; The key shared with workers is kept beside the database.
     (defun key-path (s) (fs:path-join (folder-of (ui:get s 'db)) "maui.key"))
@@ -523,6 +566,8 @@
           (ui:set! s 'compute (with-store s (lambda (conn) (store-setting conn "compute" new-compute))))
           ;; Saved settings may lack the newest ones.
           (ui:update! s 'compute (lambda (c) (map (lambda (d) (cons (car d) (or (of c (car d)) (cdr d)))) new-compute)))
+          (ui:set! s 'database (with-store s store-limits))
+          (ui:set! s 'downloads (with-store s (lambda (conn) (store-setting conn "downloads" (default-downloads)))))
           (check-machines! s)
           (keep-within! s)
           (refresh-runs! s)
@@ -533,13 +578,14 @@
     (defun export-games! (s kind)
       (guarded! s
         (lambda ()
-          (let* ((view (view-of s kind))
-                 (number (number->string (view-ref view 'id)))
-                 (path (fs:path-join (folder-of (ui:get s 'db)) (string-append "run-" number ".pgn")))
-                 (n (with-store s
-                      (lambda (conn)
-                        (export-run! conn (view-ref view 'id) (string-append "Maui run " number) (lambda (pair) (side-names (view-ref view 'config) pair)) path)))))
-            (tell! s 'notice (string-append "Wrote " (number->string n) " games to " path))))))
+          (let* ((view (view-of s kind)) (id (view-ref view 'id)) (config (view-ref view 'config)) (title (string-append "Maui run " (number->string id))))
+            (open-saver! s (string-append "Save the games of run " (number->string id)) (string-append "run-" (number->string id) ".pgn") ".pgn"
+              (lambda (path)
+                (guarded! s
+                  (lambda ()
+                    (let ((n (with-store s (lambda (conn) (export-run! conn id title (lambda (pair) (side-names config pair)) path)))))
+                      (tell! s 'notice (string-append "Wrote " (number->string n) " games to " path))
+                      #t)))))))))
 
     ;; One game of the run on a page as PGN: as saved, or as its board has it
     ;; while it is played or waits for the other game of its pair.
@@ -555,12 +601,20 @@
             (sans->pgn event round (car sides) (cadr sides) (car result) (cadr result)
               (of data 'fen) (of data 'sans) (of data 'first-move) (of data 'black-first))))))
 
+    ;; Ask where to save it. A game being played is saved as it is now.
     (defun download-game! (s kind pair game)
       (guarded! s
         (lambda ()
-          (ui:download (game-pgn s kind pair game)
-            (string-append "run-" (number->string (view-ref (view-of s kind) 'id)) "-game-" (number->string (+ pair 1)) "." (number->string game) ".pgn")
-            "application/x-chess-pgn"))))
+          (let ((text (game-pgn s kind pair game)) (number (string-append (number->string (+ pair 1)) "." (number->string game))))
+            (open-saver! s (string-append "Save game " number) (string-append "run-" (number->string (view-ref (view-of s kind) 'id)) "-game-" number ".pgn") ".pgn"
+              (lambda (path)
+                (guarded! s
+                  (lambda ()
+                    (let ((port (open-output-file path)))
+                      (write-string text port)
+                      (close-port port))
+                    (tell! s 'notice (string-append "Saved " path))
+                    #t))))))))
 
     ;; --- playing -------------------------------------------------------
 
@@ -572,6 +626,7 @@
         (ui:set! s 'slots-kind kind)
         (close-replay! s)
         (ui:set! s 'picker #f)
+        (ui:set! s 'saver #f)
         (ui:set! s 'aside #f)
         (ui:set! s 'view-job #f)
         (ui:set! s 'job (hash-map 'pid pid 'ref (monitor pid) 'conn conn 'kind kind 'stopping #f))))
@@ -680,9 +735,13 @@
                (finish-job! s)))
             (else #f)))))
 
+    (define facts-ms 5000)
+
     (defun session-tick! (s)
       (when (> (time:monotonic-ms) (ui:get s 'message-ends)) (clear-messages! s))
       (replay-tick! s)
+      ;; Between runs the file is left alone, for the command line.
+      (when (and (job-view s) (string=? "database" (ui:get s 'page)) (> (- (time:monotonic-ms) (ui:get s 'facts-at)) facts-ms)) (read-facts! s))
       (let loop ((n 0))
         (let ((m (receive-after 0)))
           (when m

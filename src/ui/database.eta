@@ -1,0 +1,54 @@
+;;; ui/database.eta -- The Database page: where runs are kept, how much of the
+;;; machine DuckDB may use, and the folder that downloads go to.
+
+(module ui.database
+  (import std.core std.collections std.ui common.core.text actor.worker maui.ui ui.picker ui.session)
+  (export database-view)
+  (begin
+
+    (defun of (alist key) (assoc-ref key alist))
+
+    (defun size-text (bytes)
+      (cond ((>= bytes 1e9) (string-append (fixed (/ bytes 1e9) 2) " GB")) ((>= bytes 1e6) (string-append (fixed (/ bytes 1e6) 1) " MB"))
+        (else (string-append (number->string (exact (ceiling (/ bytes 1e3)))) " KB"))))
+
+    (defun file-panel (s)
+      (let ((facts (ui:get s 'facts)))
+        (ui:panel 'title "Database"
+          (ui:text (ui:get s 'db))
+          (ui:kv
+            (if facts
+              (append (list (cons "Size" (size-text (of facts 'size))))
+                (map (lambda (k) (cons (car k) (number->string (of facts (cdr k))))) '(("Runs" . runs) ("Games" . games) ("Moves" . moves))))
+              '()))
+          (ui:button "Open another..."
+            'on-click (lambda (ev) (open-picker! s "Open a database" 'database (ui:get s 'db) (lambda (path) (switch-database! s path)))))
+          (ui:text "Another one stays open until Maui closes. To start with it, use: eta run -- --db <file>" 'muted #t))))
+
+    (defun engine-panel (s)
+      (let ((set (lambda (key) (lambda (v) (database-set! s key v)))))
+        (ui:panel 'title "DuckDB"
+          (maui:dial "Threads" 'min 1 'max processors 'step 1 'whole #t 'value (database-ref s 'threads)
+            'hint "Few leave the processors to the games"
+            'on-change (set 'threads))
+          (maui:dial "Most memory (MB)" 'min 128 'max 65536 'step 1 'whole #t 'log #t 'value (database-ref s 'memory)
+            'hint "More can make long runs open sooner"
+            'on-change (set 'memory))
+          (ui:text "Saved in this database, and used at once." 'muted #t))))
+
+    (defun downloads-panel (s)
+      (ui:panel 'title "Downloads"
+        (ui:text (ui:get s 'downloads))
+        (ui:button "Choose..."
+          'on-click (lambda (ev) (open-picker! s "Download folder" 'folder (ui:get s 'downloads) (lambda (path) (set-downloads! s path)))))
+        (ui:text "Games saved as PGN go here. When you save you can go into the folders in it, but not out of it." 'muted #t)))
+
+    (defun database-view (s)
+      (if (ui:get s 'picker)
+        (picker-view s)
+        (ui:row
+          (ui:column (file-panel s)
+            (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
+            (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'muted #t) #f))
+          (ui:column (engine-panel s))
+          (ui:column (downloads-panel s)))))))

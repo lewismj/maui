@@ -32,7 +32,7 @@ const CSS = `
 .mb-eval > i { position: absolute; left: 0; right: 0; bottom: 0; height: 50%; background: #e9e5dd; transition: height 160ms linear; }
 .mb-board { position: relative; flex: 1 1 0; aspect-ratio: 1; border-radius: 4px; overflow: hidden;
   background: conic-gradient(#8a7a68 25%, #e2d7c5 0 50%, #8a7a68 0 75%, #e2d7c5 0) 0 0 / 25% 25%; }
-.mb-hot { position: absolute; width: 12.5%; height: 12.5%; background: rgba(251, 138, 167, 0.45); }
+.mb-hot { position: absolute; width: 12.5%; height: 12.5%; background: rgba(155, 199, 0, 0.41); }
 .mb-piece { position: absolute; width: 12.5%; height: 12.5%; pointer-events: none; user-select: none; }
 .mb-note { color: var(--highlight); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mb.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-l); padding: 11px 12px; box-sizing: border-box; }

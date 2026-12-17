@@ -19,6 +19,8 @@ written in a Lisp variant [Eta](https://github.com/lewismj/eta).
   play them through move by move.
 - **Compute**: choose how many games play at once and what each engine may use,
   add other machines to play on, and see what every actor is doing.
+- **Database**: choose where runs are kept, how much of the machine the database
+  may use, and the folder that PGN files are saved in.
 - **Saved runs**: every finished pair of games is saved, so a run can be
   stopped, resumed, exported as PGN or deleted.
 

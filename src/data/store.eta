@@ -11,7 +11,7 @@
   (export store-open store-close!
     store-new-run! store-delete-run! store-finish-run! store-run store-runs store-last-run
     store-add-pair! store-add-game! store-results store-halves store-spsa-state store-spsa-history
-    store-setting store-set-setting!
+    store-setting store-set-setting! store-limits store-limit! store-facts store-ours?
     store-games store-game store-moves store-engine-stats store-find-games)
   (begin
 
@@ -29,7 +29,39 @@
         (unless (number? conn)
           (error (string-append "could not open " path " (is another Maui using it?): " (caddr conn))))
         (for-each (lambda (sql) (duckdb:exec conn sql)) schema)
+        (for-each (lambda (l) (limit! conn (car l) (cdr l))) (store-limits conn))
         conn))
+
+    ;; Whether the file at `path` is one of Maui's, or has nothing in it yet:
+    ;; opening another program's would add tables to it.
+    (defun store-ours? (path)
+      (let ((conn (catch (duckdb:open path))))
+        (unless (number? conn) (error (string-append "could not open " path ": " (caddr conn))))
+        (let ((r (catch (map (lambda (r) (cell r 'name)) (duckdb:query conn "select table_name as name from information_schema.tables" '())))))
+          (duckdb:close! conn)
+          (or (null? r) (and (member "runs" r) (member "pairs" r) (member "moves" r) #t)))))
+
+    ;; --- limits --------------------------------------------------------
+
+    ;; How many threads DuckDB uses, and how many MB of memory at most. Its own
+    ;; defaults are the whole machine, which is the engines'.
+    (define default-limits '((threads . 2) (memory . 1024)))
+    (defun store-limits (conn) (store-setting conn "database" default-limits))
+
+    (defun limit! (conn key n)
+      (duckdb:exec conn
+        (if (eq? key 'threads) (string-append "set threads = " (number->string n)) (string-append "set memory_limit = '" (number->string n) "MB'"))))
+
+    ;; Change one, now and for later. Returns them all.
+    (defun store-limit! (conn key n)
+      (limit! conn key n)
+      (let ((all (map (lambda (l) (if (eq? key (car l)) (cons key n) l)) (store-limits conn))))
+        (store-set-setting! conn "database" all)
+        all))
+
+    ;; How much there is, as an alist of runs, games and moves.
+    (defun store-facts (conn)
+      (one conn "select (select count(*) from runs) as runs, (select count(*) from games) as games, (select count(*) from moves) as moves" '()))
 
     (defun store-close! (conn) (duckdb:close! conn))
 

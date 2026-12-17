@@ -219,10 +219,10 @@
                   (board kind (view-of s kind) slot 'width 750 'moves (of slot 'sans) 'first-move (of slot 'first-move)
                     'black-first (of slot 'black-first) 'at (replay-ref r 'at) 'on-move (lambda (n) (replay-go! s n)))
                   (ui:row 'flex 0 'align "center"
-                    (button "Start" (lambda () (replay-go! s 0)))
-                    (button "Back" (lambda () (replay-step! s -1)))
                     (button (if (replay-ref r 'next) "Pause" "Play") (lambda () (replay-auto! s)))
-                    (button "Forward" (lambda () (replay-step! s 1)))
+                    (button "Start" (lambda () (replay-go! s 0)))
                     (button "End" (lambda () (replay-go! s (length (of slot 'sans)))))
+                    (button "Forward" (lambda () (replay-step! s 1)))
+                    (button "Back" (lambda () (replay-step! s -1)))
                     (ui:text (move-text r) 'muted #t)))
                 (eval-chart (view-of s kind) slot 'at (replay-ref r 'at) 'on-move (lambda (n) (replay-go! s n)))))))))))

@@ -3,7 +3,7 @@
 
 (module maui.ui.tests
   (import std.test std.core std.collections std.fs std.os std.process std.regex std.time std.ui
-    ui.session ui.shell ui.picker)
+    data.store ui.session ui.shell ui.picker ui.saver)
   (begin
 
     (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
@@ -36,7 +36,7 @@
     (defun renders? (s)
       (every?
         (lambda (page) (ui:set! s 'page page) (pair? (ui:render (maui-view s))))
-        '("home" "sprt" "spsa" "match" "compute")))
+        '("home" "sprt" "spsa" "match" "compute" "database")))
 
     ;; Tick as ui:run does until `done?` or 30 s.
     (defun tick-until (s done?)
@@ -264,9 +264,74 @@
                       (assert-true (tick-until s (lambda () (= 2 (at)))))
                       (replay-auto! s)
                       (assert-false (replay-ref (replay-of s "match") 'next))))
-                  (export-games! s "match")
-                  (assert-false (ui:get s 'problem))
+                  (saving s)
                   (beside s id))))))))
+
+    (defun read-all (path)
+      (let ((in (open-input-file path)) (out (open-output-string)))
+        (let loop () (let ((c (read-char in))) (if c (begin (write-char c out) (loop)) (begin (close-port in) (get-output-string out)))))))
+
+    ;; The games of the match on the page, into a folder of the download folder.
+    (defun saving (s)
+      (let* ((base (fs:path-normalize (fs:path-join dir "downloads"))) (file (fs:path-join base "a" "games.pgn")))
+        (when (file-exists? file) (fs:delete-file file))
+        (unless (file-exists? base) (fs:make-directory base))
+        (set-downloads! s base)
+        (close-replay! s)
+        (ui:set! s 'page "match")
+        (export-games! s "match")
+        (assert-equal "run-1.pgn" (saver-ref s 'name))
+        (assert-true (pair? (ui:render (maui-view s))) "the dialog")
+        (saver-up! s)
+        (assert-equal '() (saver-ref s 'trail))
+        (for-each
+          (lambda (name) (saver-set! s 'name name) (saver-save! s) (assert-true (saver-ref s 'problem) name))
+          '("" "../out" "a/b" "a\\b" "C:x" "..\\x" "nul.pgn" "x." ".x"))
+        (saver-set! s 'new-folder "..")
+        (saver-new-folder! s)
+        (assert-true (saver-ref s 'problem))
+        (saver-set! s 'new-folder "a")
+        (saver-new-folder! s)
+        (assert-equal '("a") (saver-ref s 'trail))
+        (saver-set! s 'name "games")
+        (saver-save! s)
+        (assert-false (ui:get s 'saver))
+        (assert-true (> (string-length (read-all file)) 1000))
+        ;; One game over it, which is asked about; the folder is remembered.
+        (let ((g (car (cadr (view-ref (view-of s "match") 'found)))))
+          (download-game! s "match" (car g) (cadr g))
+          (assert-equal '("a") (saver-ref s 'trail))
+          (saver-enter! s 0)
+          (assert-equal "games.pgn" (saver-ref s 'name))
+          (saver-save! s)
+          (assert-true (saver-ref s 'sure))
+          (assert-true (> (string-length (read-all file)) 1000))
+          (saver-save! s)
+          (assert-false (ui:get s 'saver))
+          (assert-equal (game-pgn s "match" (car g) (cadr g)) (read-all file)))))
+
+    (define test-database
+      (make-test "the database's settings are kept, and only one of Maui's is opened"
+        (lambda ()
+          (let* ((s (fresh)) (first (ui:get s 'db)) (at (lambda (name) (fs:path-normalize (fs:path-join dir name)))) (other (at "other.duckdb")) (text (at "not.duckdb")))
+            (database-set! s 'threads 1)
+            (database-set! s 'memory 512)
+            (assert-equal '((threads . 1) (memory . 512)) (ui:get s 'database))
+            (read-facts! s)
+            (assert-equal 0 (assoc-ref 'runs (ui:get s 'facts)))
+            (assert-true (renders? s))
+            (for-each (lambda (p) (when (file-exists? p) (fs:delete-file p))) (list other text))
+            (let ((p (open-output-file text))) (write-string "This is not a database, but some text that is long enough to look at." p) (close-port p))
+            (switch-database! s text)
+            (assert-true (ui:get s 'problem))
+            (assert-equal first (ui:get s 'db))
+            (store-close! (store-open other))
+            (switch-database! s other)
+            (assert-false (ui:get s 'problem))
+            (assert-equal other (ui:get s 'db))
+            (assert-equal 2 (database-ref s 'threads))
+            (switch-database! s first)
+            (assert-equal 1 (database-ref s 'threads))))))
 
     ;; Another match, with the first one opened while it plays.
     (defun beside (s id)
@@ -300,5 +365,5 @@
           (assert-equal (list now "stopped") (list (view-ref (view-of s "match") 'id) (view-ref (view-of s "match") 'status)))
           (assert-true (renders? s)))))
 
-    (define suite (make-group "ui" (list test-picker test-mistakes test-sprt test-spsa test-match test-compute)))
+    (define suite (make-group "ui" (list test-picker test-mistakes test-sprt test-spsa test-match test-compute test-database)))
     (print-tap (run suite))))
