@@ -85,8 +85,11 @@ Click a board to enlarge it. It grows and shrinks with the window.
 Beside the board are the moves. Below it, the chart has one line for each
 engine: what it thought of the position each time it moved, in pawns. Above 0 is
 better for White, whichever engine has White. Where the lines part, the engines
-disagree. **Previous** and **Next** go through the other games;
-**All boards** goes back.
+disagree.
+
+The buttons above the board are **All boards**, which goes back, **Previous** and
+**Next**, which go through the other games, and **Download PGN**. Once the game
+has ended there is **Play it through** too.
 
 ## Reading the result
 

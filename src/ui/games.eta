@@ -66,20 +66,20 @@
           props)))
 
     (defun enlarged (s kind slots)
-      (let* ((at (ui:get s 'board)) (slot (list-ref slots at)))
+      (let* ((at (ui:get s 'board)) (slot (list-ref slots at)) (pair (hash-map-ref slot 'pair)) (game (hash-map-ref slot 'game)) (result (hash-map-ref slot 'result))
+             (turn (lambda (by) (lambda () (ui:set! s 'board (modulo (+ at by) (length slots)))))))
         (list
           (ui:row 'flex 0 'align "center"
-            (ui:button "All boards" 'on-click (lambda (ev) (ui:set! s 'board #f)))
-            (ui:button "Previous" 'on-click (lambda (ev) (ui:set! s 'board (modulo (- at 1) (length slots)))))
-            (ui:button "Next" 'on-click (lambda (ev) (ui:set! s 'board (modulo (+ at 1) (length slots)))))
-            (ui:text
-              (string-append "Pair " (number->string (+ 1 (hash-map-ref slot 'pair))) ", game "
-                (number->string (hash-map-ref slot 'game)))
-              'muted #t)
-            (ui:button "Download PGN" 'on-click (lambda (ev) (download-game! s kind (hash-map-ref slot 'pair) (hash-map-ref slot 'game))))
-            (if (and (hash-map-ref slot 'result) (car (hash-map-ref slot 'result)))
-              (ui:button "Play it through" 'on-click (lambda (ev) (open-replay! s kind (hash-map-ref slot 'pair) (hash-map-ref slot 'game))))
-              #f))
+            (maui:controls "Boards"
+              (append
+                (list (list "all" "All boards" #f (lambda () (ui:set! s 'board #f)))
+                  (list "previous" "Previous" #f (turn -1))
+                  (list "next" "Next" #f (turn 1))
+                  (list "download" "Download PGN" #f (lambda () (download-game! s kind pair game))))
+                ;; Once it has ended, unless it was stopped.
+                (if (and result (car result)) (list (list "play" "Play it through" #f (lambda () (open-replay! s kind pair game)))) '()))
+              'flex 0)
+            (ui:text (string-append "Pair " (number->string (+ 1 pair)) ", game " (number->string game)) 'muted #t))
           (ui:panel (large-board kind (view-of s kind) slot))
           (eval-chart (view-of s kind) slot))))
 
