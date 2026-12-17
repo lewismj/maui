@@ -78,7 +78,7 @@ later. Closing the page stops the run in the same way.
 
 ## Watching a game
 
-Click a board to enlarge it.
+Click a board to enlarge it. It grows and shrinks with the window.
 
 ![One game, enlarged](img/board.png)
 
@@ -122,9 +122,14 @@ Click a game to play it through.
 
 ![A saved game](img/replay.png)
 
+The buttons above the board are, from the left, **All games**, which goes back to
+the list, **Previous**, **Next** and **Download PGN**. Those under it are
+**Start**, **Play**, **End**, **Back** and **Forward**.
+
 - **Back** and **Forward**, or the left and right arrow keys, go one move at a
   time. **Start** and **End**, or the Home and End keys, go to either end.
-- **Play** goes through the moves by itself.
+- **Play** goes through the moves by itself, and becomes **Pause** while it does.
+  Going to another move pauses it too.
 - Click a move in the list to go to it.
 - Under the board is what the engine said of its move: the score in pawns, where
   above 0 is better for White, the depth and the time.

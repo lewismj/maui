@@ -2,12 +2,11 @@
 // thought of a game, move by move, with a mark where the board is.
 //
 // Props:
-//   white, black   the players' names
-//   first          "white" or "black": who has the first colour, so that an
-//                  engine keeps its colour whichever side it plays
-//   evals          centipawns for white after each half-move; not a number
-//                  where there is none. White's and black's take turns
-//   first-move, black-first   how the move list is numbered
+//   lines          [name, scores] for each player, in the order of their
+//                  colours; scores are centipawns for white after each
+//                  half-move, not a number where the player has none
+//   places         what to call each place, from the start on: "Move 37, white"
+//   start          the move number at the left edge; a half-move adds a half
 //   at             how many half-moves are on the board; marked if given
 //   on-move        called with { index }, such a number, when a place is clicked
 //   height         pixels
@@ -76,19 +75,13 @@ export default function mount(el, props, emit) {
   let toX = () => 0;
   let svg = null;
 
-  // After k half-moves, as the move list numbers them: white's move 37 is at
-  // 37, black's at 37.5.
-  const moveAt = (k) => (props['first-move'] ?? 1) + (k - 1 + (props['black-first'] ? 1 : 0)) / 2;
-  const isWhite = (i) => (i + (props['black-first'] ? 1 : 0)) % 2 === 0;
-
   function readLines() {
-    const evals = listOf(props.evals) ?? [];
-    const points = (xs, keep) => xs.map((v, i) => [i + 1, v]).filter(([k, v]) => typeof v === 'number' && keep(k - 1));
-    const whiteFirst = props.first !== 'black';
-    const white = { name: `${props.white}, white`, color: whiteFirst ? 1 : 2, points: points(evals, isWhite) };
-    const black = { name: `${props.black}, black`, color: whiteFirst ? 2 : 1, points: points(evals, (i) => !isWhite(i)) };
-    lines = whiteFirst ? [white, black] : [black, white];
-    count = evals.length;
+    lines = (props.lines ?? []).map(([name, scores], i) => ({
+      name,
+      color: i + 1,
+      points: (listOf(scores) ?? []).map((v, k) => [k + 1, v]).filter(([, v]) => typeof v === 'number'),
+    }));
+    count = Math.max(0, (props.places?.length ?? 0) - 1);
   }
 
   function draw() {
@@ -124,9 +117,9 @@ export default function mount(el, props, emit) {
       add('line', { class: Math.abs(v) < 1e-9 ? 'zero' : 'grid', x1: LEFT, x2: width - RIGHT, y1: y, y2: y });
       add('text', { x: LEFT - 7, y: y + 4, 'text-anchor': 'end' }, step < 1 ? v.toFixed(1) : String(Math.round(v)));
     }
-    const from = moveAt(0);
+    const from = props.start ?? 0.5;
     const moves = niceStep(last / 2, Math.max(3, Math.floor(width / 90)), 1);
-    for (let m = Math.ceil(from / moves) * moves; m <= moveAt(last); m += moves) {
+    for (let m = Math.ceil(from / moves) * moves; m <= from + last / 2; m += moves) {
       add('text', { x: toX((m - from) * 2), y: height - 4, 'text-anchor': 'middle' }, String(m));
     }
     for (const l of lines) {
@@ -147,10 +140,8 @@ export default function mount(el, props, emit) {
   function drawTip() {
     tip.hidden = near === null || near > count;
     if (tip.hidden) return;
-    const i = near - 1;
-    const n = Math.floor(moveAt(near));
     tip.replaceChildren();
-    make('b', '', tip, near === 0 ? 'Start' : `Move ${n}, ${isWhite(i) ? 'white' : 'black'}`);
+    make('b', '', tip, props.places[near]);
     for (const l of lines) {
       // Each player speaks every other half-move: its newest word so far.
       const p = l.points.filter(([k]) => k <= near && k > near - 2).at(-1);

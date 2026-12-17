@@ -42,7 +42,7 @@
     (defun with-defaults (options)
       (foldl
         (lambda (acc o) (append (filter (lambda (x) (not (string=? (car x) (car o)))) acc) (list o)))
-        '(("Hash" . "16") ("Threads" . "1"))
+        '(("Hash" . "256") ("Threads" . "1"))
         options))
 
     ;; `names`, numbered where one is `taken` or comes twice.

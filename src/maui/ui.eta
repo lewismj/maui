@@ -2,8 +2,8 @@
 ;;; ui:register-widget! and knows nothing about chess.
 
 (module maui.ui
-  (import std.core std.fs std.ui)
-  (export maui:board maui:evals maui:list maui:dial)
+  (import std.core std.collections std.fs std.ui)
+  (export maui:board maui:controls maui:evals maui:list maui:dial)
   (begin
 
     ;; Each element's folder holds its script and what that loads, and nothing
@@ -12,6 +12,7 @@
       (fs:path-normalize (fs:path-join (fs:module-source-path 'maui.ui) ".." folder file)))
 
     (ui:register-widget! 'maui/board (script "board" "board.js"))
+    (ui:register-widget! 'maui/controls (script "controls" "controls.js"))
     (ui:register-widget! 'maui/evals (script "evals" "evals.js"))
     (ui:register-widget! 'maui/list (script "list" "list.js"))
     (ui:register-widget! 'maui/dial (script "dial" "dial.js"))
@@ -35,18 +36,28 @@
     ;; A chess board with its players. `squares` is 64 numbers (see
     ;; actor/live.eta). Props: 'from 'to (the last move's squares), 'white
     ;; 'black (names), 'white-ms 'black-ms 'turn 'playing (clocks), 'eval
-    ;; (centipawns for white), 'note, 'moves 'first-move 'black-first (a move
-    ;; list beside the board), 'at (how many of those moves are on the board, if
-    ;; not all), 'on-move (called with that number when a move is clicked or an
-    ;; arrow key pressed), 'on-click, and 'width, 'height or 'flex.
+    ;; (centipawns for white), 'note, 'moves (a move list
+    ;; beside the board: see move-rows, domain/record.eta), 'at (how many of
+    ;; those moves are on the board, if not all), 'on-move (called with that
+    ;; number when a move is clicked, or with 'back, 'forward, 'start or 'end
+    ;; when a key is pressed), 'on-click, and 'width, 'height or 'flex.
     (defun maui:board (squares . args) (apply ui:node 'maui/board 'squares squares (with-index args)))
 
-    ;; The scores of a game, by move. `evals` is centipawns for white after each
-    ;; half-move, #f where there is none. Props: 'white 'black (names), 'first
-    ;; ("white" or "black": who has the first colour), 'first-move 'black-first,
-    ;; 'at (how many half-moves are on the board, to mark that place), 'on-move
-    ;; (called with that number when a place is clicked) and 'height.
-    (defun maui:evals (evals . args) (apply ui:node 'maui/evals 'evals evals (with-index args)))
+    ;; A row of buttons of one size, each an icon with its name under it.
+    ;; `label` says what they are for; `buttons` is a list of (icon name key
+    ;; act): an icon of controls.js, a key that does the same or #f, and what
+    ;; to call, with nothing, when it is pressed. Props: 'width, 'height or 'flex.
+    (defun maui:controls (label buttons . args)
+      (apply ui:node 'maui/controls 'label label 'buttons (map (lambda (b) (take 3 b)) buttons)
+        'on-press (lambda (ev) ((list-ref (list-ref buttons (event-place ev)) 3))) args))
+
+    ;; The scores of a game, by move. `lines` has a line for each player, in
+    ;; the order of their colours: see score-lines, domain/record.eta. Props:
+    ;; 'places (what to call each place, a vector from the start on), 'start
+    ;; (the move number at the left edge; each half-move adds a half), 'at (how
+    ;; many half-moves are on the board, to mark that place), 'on-move (called
+    ;; with that number when a place is clicked) and 'height.
+    (defun maui:evals (lines . args) (apply ui:node 'maui/evals 'lines lines (with-index args)))
 
     ;; A plain table. `columns` is a list of (label align), align being "left",
     ;; "right", "wide" (takes the room there is) or "icon" (its cells say
@@ -57,11 +68,18 @@
     (defun maui:list (columns rows . args)
       (apply ui:node 'maui/list 'columns columns 'rows rows (with-index args)))
 
-    ;; The callbacks in a property list, called with the event's index.
+    ;; What an event asks for: a step from where the board is, which only its
+    ;; owner can know for sure, or an index.
+    (define steps '("back" "forward" "start" "end"))
+    (defun event-place (ev)
+      (let ((step (ui:event-ref ev "step" #f)))
+        (if (member step steps) (string->symbol step) (exact (ui:event-ref ev "index" 0)))))
+
+    ;; The callbacks in a property list, called with the event's index or step.
     (defun with-index (args)
       (if (null? args)
         '()
         (let ((key (car args)) (v (cadr args)))
           (cons key
-            (cons (if (member key '(on-select on-delete on-move)) (lambda (ev) (v (exact (ui:event-ref ev "index" 0)))) v)
+            (cons (if (member key '(on-select on-delete on-move)) (lambda (ev) (v (event-place ev))) v)
               (with-index (cdr (cdr args))))))))))

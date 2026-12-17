@@ -3,7 +3,7 @@
 
 (module maui.ui.tests
   (import std.test std.core std.collections std.fs std.os std.process std.regex std.time std.ui
-    data.store ui.session ui.shell ui.picker ui.saver)
+    domain.record data.store ui.session ui.shell ui.picker ui.saver)
   (begin
 
     (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
@@ -37,6 +37,31 @@
       (every?
         (lambda (page) (ui:set! s 'page page) (pair? (ui:render (maui-view s))))
         '("home" "sprt" "spsa" "match" "compute" "database")))
+
+    ;; The first element of a type on the page, as it is sent (and with this
+    ;; label, if one is given): its props, and what the page does when one of
+    ;; its events comes.
+    (defun element (s type . label)
+      (let* ((r (ui:render (maui-view s)))
+             (fits? (lambda (n) (and (string=? type (hash-map-ref n "t")) (or (null? label) (equal? (car label) (hash-map-ref (hash-map-ref n "p") "label" #f))))))
+             (node
+               (let find ((n (car r)))
+                 (if (fits? n) n
+                   (let loop ((kids (hash-map-ref n "c"))) (and (pair? kids) (or (find (car kids)) (loop (cdr kids)))))))))
+        (unless node (error (string-append "no " type " on the page")))
+        (cons (hash-map-ref node "p") (cdr r))))
+    ;; The buttons of a row, and pressing one.
+    (defun button-names (s row) (map cadr (hash-map-ref (car (element s "maui/controls" row)) "buttons")))
+    (defun press! (s row name)
+      (let* ((e (element s "maui/controls" row)) (names (map cadr (hash-map-ref (car e) "buttons"))))
+        (let find ((left names) (i 0))
+          (cond ((null? left) (error (string-append "no button " name)))
+            ((string=? name (car left)) ((hash-map-ref (cdr e) (hash-map-ref (hash-map-ref (car e) "on-press") "$h")) (hash-map "index" i)))
+            (else (find (cdr left) (+ i 1)))))))
+    (defun prop (s type name) (hash-map-ref (car (element s type)) name #f))
+    (defun send-event! (s type name . data)
+      (let ((e (element s type)))
+        ((hash-map-ref (cdr e) (hash-map-ref (hash-map-ref (car e) name) "$h")) (apply hash-map data))))
 
     ;; Tick as ui:run does until `done?` or 30 s.
     (defun tick-until (s done?)
@@ -255,17 +280,85 @@
                     (let ((last (length (assoc-ref 'sans (replay-ref (replay-of s "match") 'data)))))
                       (assert-equal last (list-ref g 5))
                       (assert-equal 0 (at))
-                      (replay-step! s -1)
+                      (replay-go! s 'back)
                       (assert-equal 0 (at))
                       (replay-go! s 100000)
                       (assert-equal last (at))
                       (assert-true (renders? s))
+                      (ui:set! s 'page "match")
+                      (moving s last)
                       (replay-auto! s)
                       (assert-true (tick-until s (lambda () (= 2 (at)))))
                       (replay-auto! s)
                       (assert-false (replay-ref (replay-of s "match") 'next))))
                   (saving s)
                   (beside s id))))))))
+
+    ;; The saved game on the page, moved through by its board and its chart.
+    (defun moving (s last)
+      (let* ((at (lambda () (replay-ref (replay-of s "match") 'at)))
+             (key (lambda (step) (send-event! s "maui/board" "on-move" "step" step) (at)))
+             (click (lambda (type n) (send-event! s type "on-move" "index" n) (at)))
+             (data (replay-ref (replay-of s "match") 'data)))
+        (assert-true (> last 4))
+        (assert-equal last (key "forward") "no further than the end")
+        (assert-equal (- last 1) (key "back"))
+        (assert-equal 0 (key "start"))
+        (assert-equal 0 (key "back") "nor than the start")
+        ;; Two keys before the page is drawn again both count.
+        (let ((e (element s "maui/board")))
+          (let ((go (hash-map-ref (cdr e) (hash-map-ref (hash-map-ref (car e) "on-move") "$h"))))
+            (go (hash-map "step" "forward"))
+            (go (hash-map "step" "forward"))))
+        (assert-equal 2 (at))
+        (assert-equal last (key "end"))
+        (assert-equal 3 (click "maui/board" 3))
+        (assert-equal 4 (click "maui/evals" 4))
+        (assert-equal last (click "maui/evals" 100000))
+        (assert-equal 0 (click "maui/evals" -1))
+        ;; At an end a key changes nothing, so nothing is drawn again.
+        (ui:state-clean! s)
+        (replay-go! s 'back)
+        (assert-false (ui:state-dirty? s))
+        ;; But it pauses a game that is being played through.
+        (replay-auto! s)
+        (assert-true (replay-ref (replay-of s "match") 'next))
+        (assert-equal 0 (key "back"))
+        (assert-false (replay-ref (replay-of s "match") 'next))
+        ;; The buttons under the board do the same.
+        (let ((row "Go through the game"))
+          (assert-equal '("Start" "Play" "End" "Back" "Forward") (button-names s row))
+          (assert-equal (list 1 0 last (- last 1) 0)
+            (map (lambda (name) (press! s row name) (at)) '("Forward" "Back" "End" "Back" "Start")))
+          (press! s row "Play")
+          (assert-equal '("Start" "Pause" "End" "Back" "Forward") (button-names s row))
+          (press! s row "Pause")
+          (assert-equal "Play" (cadr (button-names s row))))
+        ;; And those above it go to another game, and back to this one.
+        (let ((tag (lambda () (replay-ref (replay-of s "match") 'tag))) (row "Games"))
+          (assert-equal '("All games" "Previous" "Next" "Download PGN") (button-names s row))
+          (let ((here (tag)))
+            (press! s row "Next")
+            (assert-false (equal? here (tag)))
+            (press! s row "Previous")
+            (assert-equal here (tag)))
+          (press! s row "Download PGN")
+          (assert-equal (string-append "run-1-game-" (game-number (cadr (tag)) (caddr (tag))) ".pgn") (saver-ref s 'name))
+          (ui:set! s 'saver #f)
+          (let ((before (tag)))
+            (press! s row "All games")
+            (assert-false (replay-of s "match"))
+            (open-replay! s "match" (cadr before) (caddr before)))
+          (assert-true (tick-until s (lambda () (replay-ref (replay-of s "match") 'data))))
+          (replay-go! s 'start))
+        ;; What the board and the chart are given to draw.
+        (assert-equal 0 (prop s "maui/board" "at"))
+        (assert-equal 0 (prop s "maui/evals" "at"))
+        (assert-equal (vector-ref (assoc-ref 'positions data) 0) (list (prop s "maui/board" "squares") -1 -1 (string->symbol (prop s "maui/board" "turn"))))
+        (assert-equal (move-rows (assoc-ref 'sans data) (assoc-ref 'first-move data) (assoc-ref 'black-first data)) (prop s "maui/board" "moves"))
+        (assert-equal (+ 1 last) (vector-length (prop s "maui/evals" "places")))
+        (assert-equal '(#t #t) (map (lambda (l) (= last (vector-length (vector-ref l 1)))) (prop s "maui/evals" "lines")))
+        (assert-true (regex:search "^Draw: " (prop s "maui/board" "note")))))
 
     (defun read-all (path)
       (let ((in (open-input-file path)) (out (open-output-string)))

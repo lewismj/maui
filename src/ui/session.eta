@@ -7,13 +7,13 @@
 
 (module ui.session
   (import std.core std.collections std.actor std.fs std.time std.ui common.core.text
-    domain.adjudicate domain.clock domain.spsa actor.engine actor.game actor.job actor.live actor.machines actor.run actor.worker data.store data.pgn ui.saver)
+    domain.adjudicate domain.clock domain.record domain.spsa actor.engine actor.game actor.job actor.live actor.machines actor.run actor.worker data.store data.pgn ui.saver)
   (export session-state start-session! session-tick! end-session!
     form-ref form-set! start-run! resume-run! stop-run! open-run! back-to-run! delete-run! export-games! game-pgn download-game!
     own-options shared-options add-engines! entrant entrant-ref entrant-set! remove-entrant! make-first!
     kind-title job-kind job-view playing? live? stopping? run-progress
     view-of view-ref games-a-minute runs-of many-engines?
-    find-games! open-replay! close-replay! replay-of replay-ref replay-go! replay-step! replay-auto! replay-neighbour!
+    find-games! open-replay! close-replay! replay-of replay-ref replay-go! replay-auto! replay-neighbour!
     test-values!
     compute-ref compute-set!
     database-ref database-set! switch-database! set-downloads! read-facts!
@@ -27,7 +27,7 @@
     ;; What the Compute page starts with: the most games at once on this
     ;; machine, the threads and hash (MB) of each engine, and other machines as
     ;; ((address . games) ...).
-    (define new-compute (list (cons 'games cores) (cons 'threads 1) (cons 'hash 16) (cons 'machines '())))
+    (define new-compute (list (cons 'games cores) (cons 'threads 1) (cons 'hash 256) (cons 'machines '())))
 
     (define shared-form
       (list 'options "" 'tc "1+0.01" 'margin "20" 'book "" 'seed "1" 'at-once (max 1 (- cores 1)) 'adjudicate #t))
@@ -478,12 +478,15 @@
 
     (defun last-move (r) (- (vector-length (of (replay-ref r 'data) 'positions)) 1))
 
-    ;; Show the position after `n` moves, or the nearest there is.
-    (defun replay-go! (s n)
+    ;; Show another position: `to` is as for go-to (domain/record.eta). This
+    ;; pauses the game if it is being played through.
+    (defun replay-go! (s to)
       (let ((r (ui:get s 'replay)))
         (when (and r (replay-ref r 'data))
-          (ui:set! s 'replay (hash-map-assoc (hash-map-assoc r 'at (max 0 (min (last-move r) n))) 'next #f)))))
-    (defun replay-step! (s by) (replay-go! s (+ by (replay-ref (ui:get s 'replay) 'at))))
+          (let ((at (go-to to (replay-ref r 'at) (last-move r))))
+            ;; A key held down at either end changes nothing.
+            (unless (and (= at (replay-ref r 'at)) (not (replay-ref r 'next)))
+              (ui:set! s 'replay (hash-map-assoc (hash-map-assoc r 'at at) 'next #f)))))))
 
     (define step-ms 700)
     (defun play-on! (s)
@@ -495,13 +498,13 @@
         (when (and r (replay-ref r 'data))
           (cond ((replay-ref r 'next) (ui:set! s 'replay (hash-map-assoc r 'next #f)))
             (else
-              (when (= (replay-ref r 'at) (last-move r)) (replay-go! s 0))
+              (when (= (replay-ref r 'at) (last-move r)) (replay-go! s 'start))
               (play-on! s))))))
 
     (defun replay-tick! (s)
       (let ((r (ui:get s 'replay)))
         (when (and r (replay-ref r 'next) (>= (time:monotonic-ms) (replay-ref r 'next)))
-          (replay-step! s 1)
+          (replay-go! s 'forward)
           (play-on! s))))
 
     ;; Open the game `by` places further on among those found.
@@ -591,7 +594,7 @@
     ;; while it is played or waits for the other game of its pair.
     (defun game-pgn (s kind pair game)
       (let* ((view (view-of s kind)) (run (view-ref view 'id)) (names (side-names (view-ref view 'config) pair)) (sides (if (= game 1) names (reverse names)))
-             (event (string-append "Maui run " (number->string run))) (round (string-append (number->string (+ pair 1)) "." (number->string game)))
+             (event (string-append "Maui run " (number->string run))) (round (game-number pair game))
              (saved (with-store s (lambda (conn) (let ((g (store-game conn run pair game))) (and g (cons g (store-moves conn run pair game))))))))
         (if saved
           (game->pgn event round (car sides) (cadr sides) (car saved) (cdr saved))
@@ -605,7 +608,7 @@
     (defun download-game! (s kind pair game)
       (guarded! s
         (lambda ()
-          (let ((text (game-pgn s kind pair game)) (number (string-append (number->string (+ pair 1)) "." (number->string game))))
+          (let ((text (game-pgn s kind pair game)) (number (game-number pair game)))
             (open-saver! s (string-append "Save game " number) (string-append "run-" (number->string (view-ref (view-of s kind) 'id)) "-game-" number ".pgn") ".pgn"
               (lambda (path)
                 (guarded! s

@@ -67,7 +67,7 @@
         (lambda ()
           (assert-equal "x (C:/none.exe): no such file" (start-error (make-spec "x" "C:/none.exe" '())))
           (assert-equal (string-append "fake (" launcher "): has no option Nope") (start-error (fake '("Nope" . "1"))))
-          (assert-equal (string-append "fake (" launcher "): option Hash does not accept 65") (start-error (fake '("Hash" . "65")))))))
+          (assert-equal (string-append "fake (" launcher "): option Hash does not accept 1025") (start-error (fake '("Hash" . "1025")))))))
 
     (defun conditions (at-once) (make-conditions fast 0 default-rules #f 1 (list (here at-once)) #f))
 

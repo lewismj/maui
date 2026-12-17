@@ -28,7 +28,7 @@
         (cond ((or (not line) (string=? line "quit")) 'bye)
           ((string=? line "uci")
            (tell "id name Fake 1")
-           (tell "option name Hash type spin default 16 min 1 max 64")
+           (tell "option name Hash type spin default 16 min 1 max 1024")
            (tell "option name Level type spin default 10 min 0 max 100")
            (tell "option name File type string default <empty>")
            (tell "option name Behave type combo default well var well var crash var hang var illegal var leave")

@@ -3,7 +3,7 @@
 ;;; Saved games are listed, and can be played through.
 
 (module ui.games
-  (import std.core std.collections std.ui common.core.text domain.uci actor.engine actor.run maui.ui ui.session)
+  (import std.core std.collections std.ui common.core.text domain.record actor.engine actor.run maui.ui ui.session)
   (export games-view games-table replay-view)
   (begin
 
@@ -13,15 +13,6 @@
     (defun sides (view slot)
       (let ((names (if view (side-labels (view-ref view 'config) (hash-map-ref slot 'pair)) '("" ""))))
         (if (= 1 (hash-map-ref slot 'game)) names (reverse names))))
-
-    (defun result-note (slot)
-      (let ((r (hash-map-ref slot 'result)))
-        (cond ((not r) #f)
-          ((not (car r)) "Stopped")
-          (else
-            (string-append
-              (case (car r) ((white) "White wins") ((black) "Black wins") (else "Draw"))
-              ": " (symbol->string (cadr r)))))))
 
     ;; The newest score in the first `n` half-moves, or in all if it is #f;
     ;; level before there is one.
@@ -39,8 +30,12 @@
           'turn (symbol->string (of slot 'turn))
           'playing (not (hash-map-ref slot 'result))
           'eval (last-eval slot (hash-map-ref slot 'at #f))
-          'note (result-note slot)
+          'note (result->text (hash-map-ref slot 'result))
           props)))
+
+    ;; A board with its moves beside it.
+    (defun large-board (kind view slot . props)
+      (apply board kind view slot 'moves (move-rows (of slot 'sans) (of slot 'first-move) (of slot 'black-first)) props))
 
     (defun columns-for (n) (cond ((<= n 4) 2) ((<= n 6) 3) ((<= n 8) 4) ((= n 9) 3) ((<= n 12) 4) (else 5)))
 
@@ -64,9 +59,10 @@
     ;; What each engine thought of the position, from white's side. An engine
     ;; keeps its colour whichever side it plays. Props as maui:evals.
     (defun eval-chart (view slot . props)
-      (let ((names (sides view slot)))
-        (apply maui:evals (of slot 'evals) 'white (car names) 'black (cadr names)
-          'first (if (= 1 (hash-map-ref slot 'game)) "white" "black") 'first-move (of slot 'first-move) 'black-first (of slot 'black-first)
+      (let* ((names (sides view slot)) (evals (of slot 'evals)) (first (of slot 'first-move)) (black-first? (of slot 'black-first))
+             (lines (score-lines evals (car names) (cadr names) black-first?)))
+        (apply maui:evals (if (= 1 (hash-map-ref slot 'game)) lines (reverse lines))
+          'places (place-titles (vector-length evals) first black-first?) 'start (place-number 0 first black-first?)
           props)))
 
     (defun enlarged (s kind slots)
@@ -84,8 +80,7 @@
             (if (and (hash-map-ref slot 'result) (car (hash-map-ref slot 'result)))
               (ui:button "Play it through" 'on-click (lambda (ev) (open-replay! s kind (hash-map-ref slot 'pair) (hash-map-ref slot 'game))))
               #f))
-          (ui:panel
-            (board kind (view-of s kind) slot 'width 750 'moves (of slot 'sans) 'first-move (of slot 'first-move) 'black-first (of slot 'black-first)))
+          (ui:panel (large-board kind (view-of s kind) slot))
           (eval-chart (view-of s kind) slot))))
 
     ;; Which engines and book the boards below are playing with.
@@ -138,9 +133,6 @@
 
     (define results '(("all" . "All results") ("won" . "Won") ("lost" . "Lost") ("drawn" . "Drawn") ("faults" . "Ended by a fault")))
 
-    (defun outcome (winner white?)
-      (cond ((eq? winner 'draw) "Drawn") ((eq? white? (eq? winner 'white)) "Won") (else "Lost")))
-
     ;; The games of the run on the page, newest first, from one engine's side.
     ;; While it is played they are added as they are saved.
     (defun games-table (s kind)
@@ -169,15 +161,12 @@
                   (map
                     (lambda (g)
                       (let* ((names (side-labels config (car g))) (sides (if (= 1 (cadr g)) names (reverse names))))
-                        (list (game-number (car g) (cadr g)) (car sides) (cadr sides) (if engine (outcome (caddr g) (list-ref g 4)) (case (caddr g) ((white) "White won") ((black) "Black won") (else "Drawn"))) (symbol->string (list-ref g 3))
+                        (list (game-number (car g) (cadr g)) (car sides) (cadr sides) (if engine (outcome (caddr g) (list-ref g 4)) (winner->text (caddr g))) (symbol->string (list-ref g 3))
                           (number->string (exact (ceiling (/ (list-ref g 5) 2)))))))
                     games)
                   'max-height 420
                   'flex 0
                   'on-select (lambda (i) (let ((g (list-ref games i))) (open-replay! s kind (car g) (cadr g)))))))))))
-
-    ;; As in a PGN's Round: the pair, from 1, and the game in it.
-    (defun game-number (pair game) (string-append (number->string (+ 1 pair)) "." (number->string game)))
 
     ;; What is known of the move that led to the position on the board, its
     ;; score from white's side like the chart's.
@@ -186,10 +175,8 @@
         (cond ((= at 0) "The starting position")
           ((< i 0) "A move from the opening book")
           (else
-            (let* ((m (vector-ref (replay-ref r 'moves) i)) (score (cadr m)) (depth (caddr m))
-                   (black? (eq? 'white (list-ref (vector-ref (assoc-ref 'positions (replay-ref r 'data)) at) 3))))
-              (string-append (if score (score->text (if black? (list (car score) (- 0 (cadr score))) score)) "No score") (if depth (string-append " at depth " (number->string depth)) "")
-                ", in " (number->string (list-ref m 3)) " ms"))))))
+            (let ((m (vector-ref (replay-ref r 'moves) i)))
+              (move->text (cadr m) (caddr m) (list-ref m 3) (white-moved? at (assoc-ref 'black-first (replay-ref r 'data)))))))))
 
     ;; A saved game as a slot (session.eta), so that the same board and chart
     ;; can show it.
@@ -203,26 +190,29 @@
 
     ;; The saved game being looked at.
     (defun replay-view (s kind)
-      (let* ((r (replay-of s kind)) (tag (replay-ref r 'tag)) (button (lambda (text act) (ui:button text 'on-click (lambda (ev) (act))))))
+      (let* ((r (replay-of s kind)) (tag (replay-ref r 'tag)) (go (lambda (to) (lambda () (replay-go! s to)))))
         (list
           (ui:row 'flex 0 'align "center"
-            (button "All games" (lambda () (close-replay! s)))
-            (button "Previous" (lambda () (replay-neighbour! s -1)))
-            (button "Next" (lambda () (replay-neighbour! s 1)))
-            (button "Download PGN" (lambda () (download-game! s kind (cadr tag) (caddr tag))))
+            (maui:controls "Games"
+              (list (list "all" "All games" #f (lambda () (close-replay! s)))
+                (list "previous" "Previous" #f (lambda () (replay-neighbour! s -1)))
+                (list "next" "Next" #f (lambda () (replay-neighbour! s 1)))
+                (list "download" "Download PGN" #f (lambda () (download-game! s kind (cadr tag) (caddr tag)))))
+              'flex 0)
             (ui:text (string-append "Game " (game-number (cadr tag) (caddr tag))) 'muted #t))
           (if (not (replay-ref r 'data))
             (ui:panel (ui:text "Setting up the game..." 'muted #t))
             (let ((slot (replay-slot r)))
               (list
                 (ui:panel
-                  (board kind (view-of s kind) slot 'width 750 'moves (of slot 'sans) 'first-move (of slot 'first-move)
-                    'black-first (of slot 'black-first) 'at (replay-ref r 'at) 'on-move (lambda (n) (replay-go! s n)))
+                  (large-board kind (view-of s kind) slot 'at (replay-ref r 'at) 'on-move (lambda (to) (replay-go! s to)))
                   (ui:row 'flex 0 'align "center"
-                    (button (if (replay-ref r 'next) "Pause" "Play") (lambda () (replay-auto! s)))
-                    (button "Start" (lambda () (replay-go! s 0)))
-                    (button "End" (lambda () (replay-go! s (length (of slot 'sans)))))
-                    (button "Forward" (lambda () (replay-step! s 1)))
-                    (button "Back" (lambda () (replay-step! s -1)))
+                    (maui:controls "Go through the game"
+                      (list (list "start" "Start" "Home" (go 'start))
+                        (append (if (replay-ref r 'next) '("pause" "Pause" #f) '("play" "Play" #f)) (list (lambda () (replay-auto! s))))
+                        (list "end" "End" "End key" (go 'end))
+                        (list "back" "Back" "left arrow" (go 'back))
+                        (list "forward" "Forward" "right arrow" (go 'forward)))
+                      'flex 0)
                     (ui:text (move-text r) 'muted #t)))
-                (eval-chart (view-of s kind) slot 'at (replay-ref r 'at) 'on-move (lambda (n) (replay-go! s n)))))))))))
+                (eval-chart (view-of s kind) slot 'at (replay-ref r 'at) 'on-move (lambda (to) (replay-go! s to)))))))))))

@@ -1,0 +1,88 @@
+;;; domain/record.eta -- The record of a game: finding one's place in it, and
+;;; how its moves, scores and result are written.
+;;;
+;;; A place is how many half-moves have been played, from 0 to all of them.
+;;; `first-move` is the number of the game's first move, and `black-first?`
+;;; whether black makes it: a game need not begin at move 1.
+
+(module domain.record
+  (import std.core std.collections domain.uci)
+  (export go-to white-moved? place-number place-titles move-rows score-lines game-number winner->text result->text outcome move->text)
+  (begin
+
+    ;; The place asked for, or the nearest there is. `to` is a place, or where
+    ;; to go from the place `at`: 'back, 'forward, 'start or 'end.
+    (defun go-to (to at last)
+      (max 0
+        (min last
+          (case to ((back) (- at 1)) ((forward) (+ at 1)) ((start) 0) ((end) last) (else to)))))
+
+    ;; --- moves ---------------------------------------------------------
+
+    ;; Whether white made the move that led to `place`, from 1.
+    (defun white-moved? (place black-first?) (= (if black-first? 0 1) (modulo place 2)))
+
+    ;; A place by move number: after white's move 37 it is 37.0, after black's
+    ;; 37.5.
+    (defun place-number (place first-move black-first?) (+ first-move (/ (+ place (if black-first? 0 -1)) 2.0)))
+
+    ;; What to call each place, as a vector: "Start", "Move 37, white", ...
+    (defun place-titles (n first-move black-first?)
+      (list->vector
+        (cons "Start"
+          (map
+            (lambda (place)
+              (string-append "Move " (number->string (exact (floor (place-number place first-move black-first?))))
+                (if (white-moved? place black-first?) ", white" ", black")))
+            (iota n 1)))))
+
+    ;; The moves as a vector of rows #("37." white black). White's is #f in
+    ;; the first row if black begins; black's is left out until it is made.
+    (defun move-rows (sans first-move black-first?)
+      (let ((label (lambda (n) (string-append (number->string n) "."))))
+        (let loop ((left sans) (n first-move) (rows '()))
+          (cond ((null? left) (list->vector (reverse rows)))
+            ((and black-first? (null? rows)) (loop (cdr left) (+ n 1) (list (vector (label n) #f (car left)))))
+            ((null? (cdr left)) (loop '() n (cons (vector (label n) (car left)) rows)))
+            (else (loop (cdr (cdr left)) (+ n 1) (cons (vector (label n) (car left) (cadr left)) rows)))))))
+
+    ;; --- scores --------------------------------------------------------
+
+    ;; Each player's own scores, as two of #(name scores). `evals` has a score
+    ;; from white's side for each half-move, or #f; a player's has #f at the
+    ;; other's moves too.
+    (defun score-lines (evals white black black-first?)
+      (let ((own
+              (lambda (white?)
+                (list->vector
+                  (map-indexed (lambda (i cp) (and (eq? white? (white-moved? (+ i 1) black-first?)) cp)) (vector->list evals))))))
+        (list (vector (string-append white ", white") (own #t)) (vector (string-append black ", black") (own #f)))))
+
+    ;; What an engine said of its move. `score` is its own, or #f; it is
+    ;; written from white's side.
+    (defun move->text (score depth ms white?)
+      (string-append
+        (if score (score->text (if white? score (list (car score) (- 0 (cadr score))))) "No score")
+        (if depth (string-append " at depth " (number->string depth)) "")
+        ", in " (number->string ms) " ms"))
+
+    ;; --- results -------------------------------------------------------
+
+    ;; As in a PGN's Round: the pair, from 1, and the game in it.
+    (defun game-number (pair game) (string-append (number->string (+ 1 pair)) "." (number->string game)))
+
+    ;; `winner` is 'white, 'black or 'draw.
+    (defun winner->text (winner) (case winner ((white) "White won") ((black) "Black won") (else "Drawn")))
+
+    ;; `result` is (winner reason), its winner #f if the game was stopped, or
+    ;; #f while it is played.
+    (defun result->text (result)
+      (cond ((not result) #f)
+        ((not (car result)) "Stopped")
+        (else
+          (string-append (case (car result) ((white) "White wins") ((black) "Black wins") (else "Draw"))
+            ": " (symbol->string (cadr result))))))
+
+    ;; The result for one of the players.
+    (defun outcome (winner white?)
+      (cond ((eq? winner 'draw) "Drawn") ((eq? white? (eq? winner 'white)) "Won") (else "Lost")))))

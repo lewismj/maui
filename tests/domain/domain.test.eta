@@ -1,9 +1,9 @@
 ;;; tests/domain/domain.test.eta -- SPRT against fastchess's own reports;
-;;; SPSA, clocks, UCI text and adjudication.
+;;; SPSA, clocks, UCI text, adjudication and the record of a game.
 
 (module maui.domain.tests
   (import std.test std.core std.collections std.io common.core.rng
-    domain.match domain.sprt domain.spsa domain.clock domain.uci domain.adjudicate)
+    domain.match domain.sprt domain.spsa domain.clock domain.uci domain.adjudicate domain.record)
   (begin
 
     ;; Each line: five pair counts, elo0, elo1, then the LLR, nElo, its
@@ -145,5 +145,46 @@
               (assert-true (< (car (estimate (car tallies))) 0))
               (assert-equal '(0.5 0.5 0.5) (engine-shares 3 ps '(((0 0 0 0 0) (0 0 0)) ((0 0 0 0 0) (0 0 0)) ((0 0 0 0 0) (0 0 0))))))))))
 
-    (define suite (make-group "domain" (list test-match test-sprt test-spsa test-clock test-uci test-adjudicate)))
+    (define test-places
+      (make-test "a place in a game is never outside it"
+        (lambda ()
+          (assert-equal '(4 6 0 9) (map (lambda (to) (go-to to 5 9)) '(back forward start end)))
+          (assert-equal '(0 1 0 9) (map (lambda (to) (go-to to 0 9)) '(back forward start end)) "at the start")
+          (assert-equal '(8 9 0 9) (map (lambda (to) (go-to to 9 9)) '(back forward start end)) "at the end")
+          (assert-equal '(0 0 0 0) (map (lambda (to) (go-to to 0 0)) '(back forward start end)) "no moves")
+          (assert-equal '(0 0 3 9 9) (map (lambda (to) (go-to to 5 9)) '(-7 0 3 9 1000))))))
+
+    (define test-moves
+      (make-test "moves are numbered from where the game began, whoever made the first"
+        (lambda ()
+          (assert-equal (vector (vector "1." "e4" "e5") (vector "2." "Nf3")) (move-rows '("e4" "e5" "Nf3") 1 #f))
+          (assert-equal (vector (vector "12." #f "Nf6") (vector "13." "e4" "e5") (vector "14." "d4")) (move-rows '("Nf6" "e4" "e5" "d4") 12 #t))
+          (assert-equal (vector (vector "12." #f "Nf6")) (move-rows '("Nf6") 12 #t))
+          (assert-equal (vector) (move-rows '() 1 #f))
+          (assert-equal (vector) (move-rows '() 12 #t))
+          (assert-equal (vector "Start" "Move 1, white" "Move 1, black" "Move 2, white") (place-titles 3 1 #f))
+          (assert-equal (vector "Start" "Move 12, black" "Move 13, white" "Move 13, black") (place-titles 3 12 #t))
+          (assert-equal (vector "Start") (place-titles 0 12 #t))
+          (assert-equal '(0.5 1.0 1.5 2.0) (map (lambda (p) (place-number p 1 #f)) '(0 1 2 3)))
+          (assert-equal '(12.0 12.5 13.0) (map (lambda (p) (place-number p 12 #t)) '(0 1 2)))
+          (assert-equal '(#t #f #t) (map (lambda (p) (white-moved? p #f)) '(1 2 3)))
+          (assert-equal '(#f #t #f) (map (lambda (p) (white-moved? p #t)) '(1 2 3))))))
+
+    (define test-record
+      (make-test "scores are written from white's side, and results in words"
+        (lambda ()
+          (assert-equal "+0.31 at depth 14, in 22 ms" (move->text '(cp 31) 14 22 #t))
+          (assert-equal "-0.31 at depth 14, in 22 ms" (move->text '(cp 31) 14 22 #f))
+          (assert-equal "#3, in 5 ms" (move->text '(mate -3) #f 5 #f))
+          (assert-equal "No score, in 5 ms" (move->text #f #f 5 #f))
+          (assert-equal (list (vector "A, white" (vector #f #f -20)) (vector "B, black" (vector #f 30 #f))) (score-lines (vector #f 30 -20) "A" "B" #f))
+          (assert-equal (list (vector "A, white" (vector #f 30 #f)) (vector "B, black" (vector 10 #f -20))) (score-lines (vector 10 30 -20) "A" "B" #t))
+          (assert-equal '("White wins: mate" "Black wins: time" "Draw: adjudication" "Stopped" #f)
+            (map result->text '((white mate) (black time) (draw adjudication) (#f #f) #f)))
+          (assert-equal '("White won" "Black won" "Drawn") (map winner->text '(white black draw)))
+          (assert-equal '("Won" "Lost" "Lost" "Won" "Drawn" "Drawn")
+            (list (outcome 'white #t) (outcome 'white #f) (outcome 'black #t) (outcome 'black #f) (outcome 'draw #t) (outcome 'draw #f)))
+          (assert-equal "1.2" (game-number 0 2)))))
+
+    (define suite (make-group "domain" (list test-places test-moves test-record test-match test-sprt test-spsa test-clock test-uci test-adjudicate)))
     (print-tap (run suite))))

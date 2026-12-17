@@ -9,16 +9,23 @@
 //   turn         "white" or "black": whose clock runs while `playing`
 //   eval         centipawns from white's side, or null
 //   note         shown in place of white's clock, such as how the game ended
-//   moves        a list of moves ("Nf3"), shown beside the board when given
+//   moves        the moves, shown beside the board when given: rows of
+//                ["37.", white, black]. One that is not text is a gap
 //   at           how many of the moves are on the board, if not all
-//   on-move      called with { index }, that number, when a move is clicked or
-//                an arrow key, Home or End is pressed
+//   on-move      called with { index }, that number, when a move is clicked, or
+//                with { step }: "back", "forward", "start" or "end", when an
+//                arrow key, Home or End is pressed. Eta knows where the board
+//                is and how far it can go; nothing here does
 //   label, selected, on-click
 import { PIECES } from './pieces.js';
 
 const CSS = `
 .mb { display: flex; gap: 12px; height: 100%; min-width: 0; font-family: var(--font-ui); color: var(--text-primary); }
-.mb-main { flex: 1 1 0; min-width: 0; max-width: var(--mb-max, none); display: flex; flex-direction: column; gap: 5px; }
+.mb-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+/* With its moves a board is as large as its column and the window's height
+   allow: 296px is the page above it and the buttons below. The moves take the
+   width that is left. */
+.mb.large .mb-main { flex-grow: 1000; min-width: 260px; max-width: calc(100vh - 296px); }
 .mb-main.click { cursor: pointer; }
 .mb-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
 .mb-player { display: flex; align-items: center; gap: 7px; font-size: var(--fs-xs); min-width: 0; }
@@ -36,7 +43,7 @@ const CSS = `
 .mb-piece { position: absolute; width: 12.5%; height: 12.5%; pointer-events: none; user-select: none; }
 .mb-note { color: var(--highlight); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mb.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-l); padding: 11px 12px; box-sizing: border-box; }
-.mb-moves { flex: 0 0 190px; overflow: auto; font-size: var(--fs-s); height: 0; min-height: 100%;
+.mb-moves { flex: 1 0 190px; overflow: auto; font-size: var(--fs-s); height: 0; min-height: 100%;
   display: grid; grid-template-columns: 34px 1fr 1fr; gap: 3px 6px; align-content: start; }
 .mb-moves span { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .mb-moves i { font-style: normal; } .mb-moves i.on { font-weight: 600; color: var(--highlight); }
@@ -73,6 +80,8 @@ const place = (e, square) => {
 // Even scores are in the middle; a pawn is worth about a tenth of the bar.
 const share = (cp) => 100 / (1 + Math.exp(-cp / 250));
 
+const STEPS = { ArrowLeft: 'back', ArrowRight: 'forward', Home: 'start', End: 'end' };
+
 export default function mount(el, props, emit) {
   addStyle();
   const root = make('div', 'mb', el);
@@ -91,13 +100,8 @@ export default function mount(el, props, emit) {
   const hot = [make('div', 'mb-hot', board), make('div', 'mb-hot', board)];
   const white = player('w');
   let list = null;
-  let listed = [];
-  let cells = [];
-  // How many moves were last asked for, and when. Keys can come faster than
-  // answers, so for a moment after one an answer does not change this.
-  let at = 0;
-  let asked = 0;
-  const settle = 500;
+  let listed = []; // the text of everything in it
+  let cells = []; // its moves
 
   const pieces = new Array(64).fill(null);
   const shown = new Array(64).fill(0);
@@ -112,20 +116,13 @@ export default function mount(el, props, emit) {
     }
   });
 
-  const go = (n) => {
-    const to = Math.max(0, Math.min(listed.length, n));
-    if (to === at) return;
-    at = to;
-    asked = performance.now();
-    emit(props['on-move'], { index: at });
-  };
   const onKey = (ev) => {
     if (!props['on-move'] || ev.ctrlKey || ev.altKey || ev.metaKey) return;
     if (ev.target.closest?.('input, textarea, select')) return;
-    const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: listed.length }[ev.key];
-    if (to === undefined) return;
+    const step = STEPS[ev.key];
+    if (!step) return;
     ev.preventDefault();
-    go(to);
+    emit(props['on-move'], { step });
   };
   window.addEventListener('keydown', onKey);
 
@@ -161,39 +158,39 @@ export default function mount(el, props, emit) {
   }
 
   // Add only new moves; start again when another game is shown.
-  function drawMoves(moves) {
-    if (!Array.isArray(moves)) return;
+  function drawMoves(rows) {
+    if (!Array.isArray(rows)) return;
     if (!list) {
       list = make('div', 'mb-moves', root);
       list.addEventListener('click', (ev) => {
         const i = cells.indexOf(ev.target);
-        if (i >= 0 && props['on-move']) go(i + 1);
+        if (i >= 0 && props['on-move']) emit(props['on-move'], { index: i + 1 });
       });
     }
     list.classList.toggle('click', !!props['on-move']);
-    const same = moves.length >= listed.length && listed.every((m, i) => m === moves[i]);
-    if (!same) {
+    const texts = rows.flatMap(([number, ...sans]) => [number, ...sans.map((m) => (typeof m === 'string' ? m : null))]);
+    if (texts.length < listed.length || listed.some((t, i) => t !== texts[i])) {
       list.replaceChildren();
       listed = [];
       cells = [];
     }
-    const first = props['first-move'] ?? 1;
-    const offset = props['black-first'] ? 1 : 0;
-    for (let i = listed.length; i < moves.length; i++) {
-      const n = i + offset;
-      if (n % 2 === 0 || i === 0) make('span', '', list).textContent = `${first + Math.floor(n / 2)}.`;
-      if (i === 0 && offset) make('i', '', list).textContent = '…';
-      cells[i] = make('i', '', list);
-      cells[i].textContent = moves[i];
+    let i = 0;
+    for (const row of rows) {
+      row.forEach((text, column) => {
+        if (i++ < listed.length) return;
+        const cell = make(column ? 'i' : 'span', '', list);
+        const move = typeof text === 'string';
+        cell.textContent = move ? text : '…';
+        if (column && move) cells.push(cell);
+      });
     }
-    listed = moves.slice();
-    const on = props.at ?? moves.length;
-    if (!same || performance.now() - asked > settle) at = on;
+    listed = texts;
+    const on = props.at ?? cells.length;
     cells.forEach((c, i) => c.classList.toggle('on', i === on - 1));
     // Keep the move in view without moving the page.
     const now = cells[on - 1];
     if (!now) list.scrollTop = 0;
-    else if (on === moves.length) list.scrollTop = list.scrollHeight;
+    else if (on === cells.length) list.scrollTop = list.scrollHeight;
     else {
       const box = list.getBoundingClientRect();
       const row = now.getBoundingClientRect();
@@ -220,6 +217,7 @@ export default function mount(el, props, emit) {
     if (typeof props.eval === 'number') level.style.height = `${share(props.eval)}%`;
     white.note.textContent = props.note || '';
     root.classList.toggle('tile', !props.moves);
+    root.classList.toggle('large', !!props.moves);
     drawClocks();
     drawMoves(props.moves);
   }

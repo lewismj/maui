@@ -177,10 +177,13 @@ file.
 
 ```
 eta test
+node --test tests/ui/widgets.test.mjs
 ```
 
-This takes a minute or two. The tests play real games, using a stand-in engine
-written in Eta, so no chess engine is needed.
+The first takes about five minutes. Its tests play real games, using a stand-in
+engine written in Eta, so no chess engine is needed. The second tests the scripts
+that draw the board, its buttons and the evaluation chart, and needs Node 22.7 or
+later.
 
 ## Releases
 
@@ -196,12 +199,13 @@ draft to check and publish; otherwise the zip is only kept with the run.
 src/
   maui.eta    the entry point and the command line
   common/     small helpers
-  domain/     calculations only: SPRT, SPSA, matches, clocks, UCI text, adjudication
+  domain/     calculations only: SPRT, SPSA, matches, clocks, UCI text, adjudication,
+              the record of a game
   actor/      engines, games, matches and workers on other machines; each pair of
               games has its own actor
   data/       saved runs (DuckDB) and PGN
-  maui/       Maui's own screen elements: the chess board, a list
-              and a dial
+  maui/       Maui's own screen elements: the chess board, the
+              buttons and evaluation chart that go with it, a list and a dial
   ui/         the screens
 native/chess/ the chess sidecar
 tests/        by layer, as src/
