@@ -2,7 +2,7 @@
 ;;; run plays from the form, and mistakes in the form are explained.
 
 (module maui.ui.tests
-  (import std.test std.core std.collections std.fs std.os std.process std.time std.ui
+  (import std.test std.core std.collections std.fs std.os std.process std.regex std.time std.ui
     ui.session ui.shell ui.picker)
   (begin
 
@@ -88,7 +88,8 @@
             (assert-true (renders? s) "before the positions are there")
             (assert-true (tick-until s (lambda () (replay-ref (replay-of s "sprt") 'data))))
             (assert-true (renders? s) "a saved game")
-            (replay-neighbour! s 1)
+            ;; The newest game is the first in the list.
+            (replay-neighbour! s -1)
             (assert-equal '(1 0 2) (replay-ref (replay-of s "sprt") 'tag))
             (open-replay! s "sprt" 99 1)
             (assert-equal "this game was not saved" (ui:get s 'problem))
@@ -188,7 +189,7 @@
             (assert-equal 2 (form-ref s "sprt" 'at-once))
             (fill! s "sprt" 'new launcher 'base launcher 'tc "20+1" 'games "2")
             (start-run! s "sprt")
-            ;; The run has the database now; this waits for its end.
+            ;; Saved while the run uses the database too.
             (compute-set! s 'threads 2)
             (assert-true (renders? s))
             (assert-true (tick-until s (idle? s)))
@@ -239,6 +240,8 @@
                   (assert-equal 3 (length (form-ref s "match" 'engines)))
                   (assert-equal "Behave=crash" (hash-map-ref (car (form-ref s "match" 'engines)) 'options))
                   (assert-equal "4" (form-ref s "match" 'games))
+                  (assert-equal 12 (car (view-ref (view-of s "match") 'found)))
+                  (find-games! s "match" 'engine 0)
                   ;; Every engine played eight games; Crasher is the first.
                   (assert-equal 8 (car (view-ref (view-of s "match") 'found)))
                   (find-games! s "match" 'engine 2)
@@ -262,7 +265,40 @@
                       (replay-auto! s)
                       (assert-false (replay-ref (replay-of s "match") 'next))))
                   (export-games! s "match")
-                  (assert-false (ui:get s 'problem)))))))))
+                  (assert-false (ui:get s 'problem))
+                  (beside s id))))))))
+
+    ;; Another match, with the first one opened while it plays.
+    (defun beside (s id)
+      (let ((found (lambda () (view-ref (view-of s "match") 'found))) (text? (lambda (part text) (regex:search part text))))
+        (fill! s "match" 'games "200" 'at-once 2)
+        (start-run! s "match")
+        (ui:set! s 'page "match")
+        (assert-true (tick-until s (lambda () (and (live? s "match") (view-of s "match") (found) (> (car (found)) 1)))) "games are listed as they end")
+        (let ((now (view-ref (job-view s) 'id)) (slot (car (ui:get s 'slots))))
+          (assert-true (renders? s))
+          (assert-true (text? "\\[White \"" (game-pgn s "match" (hash-map-ref slot 'pair) (hash-map-ref slot 'game))) "a game on a board")
+          (ui:set! s 'page "match")
+          (open-run! s id)
+          (assert-false (ui:get s 'problem))
+          (assert-false (live? s "match"))
+          (assert-equal id (view-ref (view-of s "match") 'id))
+          (assert-equal 12 (assoc-ref 'games (view-ref (view-of s "match") 'summary)))
+          (assert-true (renders? s) "a saved run beside the one being played")
+          (let ((g (car (cadr (found)))) (before (assoc-ref 'games (view-ref (job-view s) 'summary))))
+            (assert-true (text? "Round \"" (game-pgn s "match" (car g) (cadr g))))
+            (assert-true (tick-until s (lambda () (> (assoc-ref 'games (view-ref (job-view s) 'summary)) before))) "it plays on"))
+          (assert-equal 12 (assoc-ref 'games (view-ref (view-of s "match") 'summary)))
+          (delete-run! s now)
+          (assert-equal "this run is being played: stop it first" (ui:get s 'problem))
+          (delete-run! s id)
+          (assert-false (ui:get s 'problem))
+          (assert-true (live? s "match") "with nothing else to show, the page goes back")
+          (stop-run! s)
+          (assert-true (tick-until s (idle? s)))
+          (assert-false (or (ui:get s 'problem) (ui:get s 'failure)))
+          (assert-equal (list now "stopped") (list (view-ref (view-of s "match") 'id) (view-ref (view-of s "match") 'status)))
+          (assert-true (renders? s)))))
 
     (define suite (make-group "ui" (list test-picker test-mistakes test-sprt test-spsa test-match test-compute)))
     (print-tap (run suite))))

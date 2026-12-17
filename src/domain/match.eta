@@ -6,11 +6,11 @@
 ;;; all use the same opening for their nth: a match that is stopped early is
 ;;; still fair. `tallies` has one entry for each pairing, which starts with
 ;;; its pair counts (domain/sprt.eta) and its (wins draws losses), both from
-;;; a's side.
+;;; a's side. The latter also has games whose pair is not finished.
 
 (module domain.match
   (import std.core std.collections domain.sprt)
-  (export pairings pairing-of round-of standings engine-shares estimate)
+  (export pairings pairing-of round-of standings engine-shares estimate cross-table)
   (begin
 
     ;; "gauntlet": the first engine plays each of the others. "round-robin":
@@ -42,9 +42,23 @@
     (defun share (wdl) (let ((n (foldl + 0 wdl))) (and (> n 0) (/ (points wdl) n))))
 
     ;; Elo as (estimate . error), or #f where there is none to give: before
-    ;; two pairs, or when every game was won or every game lost.
+    ;; two pairs, or when every game of them was won or every one lost.
     (defun estimate (result)
-      (let ((s (share (cadr result)))) (and s (> s 0.0) (< s 1.0) (elo-estimate (car result)))))
+      (let ((counts (car result)) (some? (lambda (ns) (> (foldl + 0 ns) 0))))
+        (and (some? (cdr counts)) (some? (take 4 counts)) (elo-estimate counts))))
+
+    ;; A row for each engine, with what it scored against each: (points .
+    ;; games), or #f if they do not meet.
+    (defun cross-table (n pairings tallies)
+      (map (lambda (i) (map (lambda (j) (score-against i j pairings tallies)) (iota n))) (iota n)))
+
+    (defun score-against (i j pairings tallies)
+      (let loop ((ps pairings) (ts tallies))
+        (cond ((null? ps) #f)
+          ((equal? (cons i j) (car ps)) (scored (cadr (car ts))))
+          ((equal? (cons j i) (car ps)) (scored (reverse (cadr (car ts)))))
+          (else (loop (cdr ps) (cdr ts))))))
+    (defun scored (wdl) (cons (points wdl) (foldl + 0 wdl)))
 
     ;; Each engine's share of its points so far, in the engines' order; a
     ;; half before its first game.

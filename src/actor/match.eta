@@ -14,8 +14,14 @@
 
     ;; A pair to play, as plain data. `a` and `b` are engine specs; `a` has
     ;; white in the first game. `watcher` is an actor to show the games to, or
-    ;; #f.
-    (defun make-pair (a b limit margin rules opening watcher) (list a b limit margin rules opening watcher))
+    ;; #f. With `singly?` the first game is reported as soon as it ends. `first`
+    ;; is that game if it has been played already, or #f.
+    (defun make-pair (a b limit margin rules opening watcher singly? first) (list a b limit margin rules opening watcher singly? first))
+    (defun pair-singly? (pair) (list-ref pair 7))
+    (defun pair-first (pair) (list-ref pair 8))
+
+    ;; The pair with its first game played; the moves are no longer needed.
+    (defun with-first (pair game) (append (take 8 pair) (list (list (game-winner game) (game-reason game) '() (game-opening game)))))
 
     (defun points (game side)
       (cond ((eq? (game-winner game) 'draw) 1) ((eq? (game-winner game) side) 2) (else 0)))
@@ -33,7 +39,8 @@
         (vector-set! box 0 #f)
         (vector-set! box 0 (engine-start! (vector-ref box 1)))))
 
-    (defun play-pair (id pair)
+    ;; Calls (on-first game) after the first game, if it is to be reported.
+    (defun play-pair (id pair on-first)
       (let ((a (vector #f (car pair))) (b (vector #f (cadr pair))))
         (let ((r (catch
                    (begin
@@ -43,12 +50,14 @@
                             (play (lambda (n white black)
                                     (apply play-game (vector-ref white 0) (vector-ref black 0)
                                       (append (take 4 (drop 2 pair)) (list (and watcher (list watcher id n)))))))
-                            (first (play 1 a b)))
+                            (first (or (pair-first pair) (play 1 a b))))
                        (if (not (game-winner first))
                          'stopped
                          (begin
-                           (fresh! a first)
-                           (fresh! b first)
+                           (unless (pair-first pair)
+                             (when (pair-singly? pair) (on-first first))
+                             (fresh! a first)
+                             (fresh! b first))
                            (let ((second (play 2 b a)))
                              (if (game-winner second) (list 'played first second) 'stopped)))))))))
           (for-each (lambda (box) (when (vector-ref box 0) (engine-quit! (vector-ref box 0)))) (list a b))
@@ -57,7 +66,7 @@
     ;; Play the pair that `pair-of` returns, in the calling actor, and tell
     ;; `owner` how it went.
     (defun play-for! (owner id pair-of)
-      (let ((r (catch (play-pair id (pair-of)))))
+      (let ((r (catch (play-pair id (pair-of) (lambda (game) (send owner (list 'pair-game id game)))))))
         (send owner
           (cond ((eq? r 'stopped) (list 'pair-stopped id))
             ((and (pair? r) (eq? (car r) 'played)) (list 'pair-played id (cdr r)))
@@ -118,6 +127,8 @@
     ;; Play pairs at `places`, coordinated by the calling actor.
     ;;   (next-pair id)          the pair numbered `id` (from 0); #f: no more;
     ;;                         'skip: this one has been played already
+    ;;   (on-first id game)      the first game of a pair that reports it; a pair
+    ;;                         tried again after that plays only its second
     ;;   (on-pair id games)      a finished pair; a true result ends the run
     ;;   (stop?)                 looked at twice a second; true ends the run
     ;; A 'stop message ends the run too.
@@ -125,7 +136,7 @@
     ;; that fails for a reason other than an engine's play is tried again; if
     ;; it keeps failing, all is stopped and the error raised. The pairs of a
     ;; place that goes away are played at the others.
-    (defun run-pairs! (places next-pair on-pair stop?)
+    (defun run-pairs! (places next-pair on-first on-pair stop?)
       ;; `again` has the pairs to start before any new one, as (id . pair).
       (let loop ((id 0) (more? #t) (again '()) (actives '()) (places places) (tries (hash-map)))
         (let ((free (free-place places actives)))
@@ -151,6 +162,11 @@
                 (cond
                   ((eq? m 'stop) (stop-all! actives) 'stopped)
                   ((not active) (loop id more? again actives places tries))
+                  ((eq? kind 'pair-game)
+                   (on-first (car active) (caddr m))
+                   (loop id more? again
+                     (cons (list (car active) (cadr active) (caddr active) (with-first (list-ref active 3) (caddr m)) (list-ref active 4)) (without active actives))
+                     places tries))
                   ((eq? kind 'pair-played)
                    (demonitor (caddr active) #t)
                    (let ((left (without active actives)))

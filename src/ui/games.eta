@@ -80,7 +80,8 @@
               (string-append "Pair " (number->string (+ 1 (hash-map-ref slot 'pair))) ", game "
                 (number->string (hash-map-ref slot 'game)))
               'muted #t)
-            (if (and (not (job-kind s)) (hash-map-ref slot 'result) (car (hash-map-ref slot 'result)))
+            (ui:button "Download PGN" 'on-click (lambda (ev) (download-game! s kind (hash-map-ref slot 'pair) (hash-map-ref slot 'game))))
+            (if (and (hash-map-ref slot 'result) (car (hash-map-ref slot 'result)))
               (ui:button "Play it through" 'on-click (lambda (ev) (open-replay! s kind (hash-map-ref slot 'pair) (hash-map-ref slot 'game))))
               #f))
           (ui:panel
@@ -116,9 +117,17 @@
             "The boards show here while a run plays. Choose the engines on the left and press Start.")
           'muted #t)))
 
+    ;; Over a saved run opened while another of its kind plays.
+    (defun way-back (s)
+      (ui:panel
+        (ui:row 'flex 0 'align "center"
+          (ui:text (string-append "A saved run. " (if (job-view s) (string-append "Run " (number->string (view-ref (job-view s) 'id))) "Another") " is still being played.") 'muted #t)
+          (ui:button "Back to it" 'variant "primary" 'on-click (lambda (ev) (back-to-run! s))))))
+
     (defun games-view (s kind)
       (let ((slots (if (equal? kind (ui:get s 'slots-kind #f)) (ui:get s 'slots) '())))
-        (cond ((null? slots) (if (and (not (playing? s kind)) (has-games? s kind)) #f (waiting s kind)))
+        (cond ((and (playing? s kind) (not (live? s kind))) (list (way-back s) (header s kind)))
+          ((null? slots) (if (and (not (playing? s kind)) (has-games? s kind)) #f (waiting s kind)))
           ((and (ui:get s 'board) (< (ui:get s 'board) (length slots))) (enlarged s kind slots))
           (else (list (header s kind) (grid s kind slots))))))
 
@@ -132,23 +141,26 @@
     (defun outcome (winner white?)
       (cond ((eq? winner 'draw) "Drawn") ((eq? white? (eq? winner 'white)) "Won") (else "Lost")))
 
-    ;; The games of the run on the page, from one engine's side. Reading them
-    ;; needs the database, so there are none while a run plays.
+    ;; The games of the run on the page, newest first, from one engine's side.
+    ;; While it is played they are added as they are saved.
     (defun games-table (s kind)
       (let* ((view (view-of s kind)) (found (and view (view-ref view 'found))))
-        (if (or (not found) (job-kind s) (not (has-games? s kind)))
+        (if (or (not found) (not (has-games? s kind)))
           #f
-          (let ((config (view-ref view 'config)) (total (car found)) (games (cadr found)))
+          (let ((config (view-ref view 'config)) (engine (view-ref view 'engine)) (total (car found)) (games (cadr found)))
             (ui:panel 'title "Games of this run"
               (ui:row 'flex 0 'align "end"
-                (ui:select "Engine" (map-indexed (lambda (i name) (cons (number->string i) name)) (engine-labels config))
-                  'value (number->string (view-ref view 'engine))
-                  'on-change (lambda (v) (find-games! s kind 'engine (exact (string->number v)))))
-                (ui:select "Its result" results 'value (view-ref view 'which) 'on-change (lambda (v) (find-games! s kind 'which v))))
+                (ui:select "Engine"
+                  (append (if (many-engines? config) '(("all" . "All engines")) '())
+                    (map-indexed (lambda (i name) (cons (number->string i) name)) (engine-labels config)))
+                  'value (if engine (number->string engine) "all")
+                  'on-change (lambda (v) (find-games! s kind 'engine (if (string=? v "all") #f (exact (string->number v))))))
+                (ui:select (if engine "Its result" "Result") (if engine results (filter (lambda (r) (not (member (car r) '("won" "lost")))) results))
+                  'value (view-ref view 'which) 'on-change (lambda (v) (find-games! s kind 'which v))))
               (ui:text
                 (cond ((= total 0) "No game fits.")
                   (else
-                    (string-append (if (> total (length games)) (string-append "The first " (number->string (length games)) " of ") "")
+                    (string-append (if (> total (length games)) (string-append "The newest " (number->string (length games)) " of ") "")
                       (number->string total) (if (= total 1) " game" " games") ". Click one to play it through.")))
                 'muted #t)
               (if (null? games)
@@ -157,7 +169,7 @@
                   (map
                     (lambda (g)
                       (let* ((names (side-labels config (car g))) (sides (if (= 1 (cadr g)) names (reverse names))))
-                        (list (game-number (car g) (cadr g)) (car sides) (cadr sides) (outcome (caddr g) (list-ref g 4)) (symbol->string (list-ref g 3))
+                        (list (game-number (car g) (cadr g)) (car sides) (cadr sides) (if engine (outcome (caddr g) (list-ref g 4)) (case (caddr g) ((white) "White won") ((black) "Black won") (else "Drawn"))) (symbol->string (list-ref g 3))
                           (number->string (exact (ceiling (/ (list-ref g 5) 2)))))))
                     games)
                   'max-height 420
@@ -197,6 +209,7 @@
             (button "All games" (lambda () (close-replay! s)))
             (button "Previous" (lambda () (replay-neighbour! s -1)))
             (button "Next" (lambda () (replay-neighbour! s 1)))
+            (button "Download PGN" (lambda () (download-game! s kind (cadr tag) (caddr tag))))
             (ui:text (string-append "Game " (game-number (cadr tag) (caddr tag))) 'muted #t))
           (if (not (replay-ref r 'data))
             (ui:panel (ui:text "Setting up the game..." 'muted #t))

@@ -21,7 +21,7 @@ const CSS = `
 .ml th { text-align: left; font-weight: 500; color: var(--text-muted); padding: 5px 10px; white-space: nowrap; }
 .ml td { padding: 6px 10px; border-top: 1px solid var(--border); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ml .right { text-align: right; }
-.ml .wide { width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.ml .wide { width: 100%; min-width: 110px; white-space: normal; overflow-wrap: anywhere; }
 .ml .icon { width: 16px; padding-right: 0; color: var(--text-muted); }
 .ml .icon.folder { color: var(--accent); }
 .ml svg { display: block; }

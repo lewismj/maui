@@ -111,10 +111,11 @@ stronger at this time control. So few games say little more than that.
 
 ## Going through the games
 
-When nothing is playing, **Games of this run** lists the games of the run on the
-page. Choose an engine and a result to see, for example, only the games it lost,
-or those that ended by a fault such as running out of time. The list has up to
-200 games at once.
+**Games of this run**, below the boards, lists the games of the run on the page,
+newest first. While a run plays, they are added as they finish: after each game
+in a match, and after each pair in an SPRT or SPSA. Choose an engine and a
+result to see, for example, only the games it lost, or those that ended by a
+fault such as running out of time. The list has up to 200 games at once.
 
 Click a game to play it through.
 
@@ -130,6 +131,8 @@ Click a game to play it through.
   move. The upright line marks the position on the board. Point at the chart to
   read the scores there, or click it to go to that move.
 - **Previous** and **Next** go through the other games in the list.
+- **Download PGN** saves this game for another program. An enlarged board has it
+  too, also while its game is still being played.
 
 A board that is still on screen after a run has **Play it through** too, once it
 is enlarged.
@@ -141,10 +144,11 @@ come back, and the form is filled in with its settings. Then you can:
 
 - **Resume** a run that was stopped. Maui refuses if an engine or the book has
   changed since, because old and new games would not compare.
-- **Save games as PGN**, to look at them in another program.
+- **Save games as PGN**, to look at them all in another program.
 - **Delete** a run and its games with the trash can. It asks once more first.
 
-Saved runs can be opened when nothing is playing.
+You can open a saved run while another one plays. **Back to it** returns to the
+boards.
 
 ## SPSA: tuning parameters
 
@@ -219,10 +223,13 @@ openings and take turns, so a match that is stopped early is still fair.
 
 ![A finished round robin](img/match.png)
 
-- **Standings** rank the engines by the share of their points they won. Elo is
+- **Standings** rank the engines by the share of their points they won, and change
+  after every game. Elo counts finished pairs only. It is
   against all the opponents each engine met, taken together, with its 95%
   margin. When the margins are wider than the gaps, as in the picture, the order
   may be chance: play more games.
+- **Cross table**, with three engines or more, has what each scored against each:
+  5.5/10 is five and a half points from ten games.
 - **Score** shows how those shares moved, from the second round on.
 - **Head to head** has the result of each pairing, for the engine named first.
 

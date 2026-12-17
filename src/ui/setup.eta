@@ -153,8 +153,8 @@
 
     ;; In place of the form while a run plays.
     (defun playing-panel (s kind)
-      (ui:panel 'title (if (view-of s kind) "Playing" "Starting")
-        (ui:text "Each finished pair is saved. Stop at any time and resume later." 'muted #t)
+      (ui:panel 'title (if (job-view s) "Playing" "Starting")
+        (ui:text (string-append "Each finished " (if (string=? kind "match") "game" "pair") " is saved. Stop at any time and resume later.") 'muted #t)
         (ui:text "Closing this page stops the run too." 'muted #t)
         (stop-button s)))
 

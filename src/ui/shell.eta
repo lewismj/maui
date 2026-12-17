@@ -58,13 +58,13 @@
 
     ;; The run being played, when its own page is not on screen.
     (defun progress-box (s)
-      (let* ((kind (job-kind s)) (view (and kind (view-of s kind))))
+      (let* ((kind (job-kind s)) (view (and kind (job-view s))))
         (if (and kind (not (equal? kind (ui:get s 'page))))
           (ui:float 'title (string-append (cadr (section kind)) " is playing")
             (if view
-              (let ((pairs (exact (/ (assoc-ref 'games (view-ref view 'summary)) 2))) (total (run-total (view-ref view 'config))))
-                (ui:progress "Pairs" 'value (/ (* 1.0 pairs) total)
-                  'detail (string-append (number->string pairs) " / " (number->string total))))
+              (let* ((p (run-progress view)) (done (cadr p)) (total (caddr p)))
+                (ui:progress (car p) 'value (/ (* 1.0 done) total)
+                  'detail (string-append (number->string done) " / " (number->string total))))
               (ui:progress "Starting"))
             (ui:button "Open" 'on-click (lambda (ev) (open-page! s kind))))
           #f)))

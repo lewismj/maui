@@ -79,10 +79,11 @@
         (let ((ps (config-pairings config))) (store-engine-stats conn id (map car ps) (map cdr ps)))
         (store-engine-stats conn id '(0) '(1))))
 
-    ;; See store-find-games; `engine` is a position in engine-labels.
+    ;; See store-find-games; `engine` is a position in engine-labels, or #f for
+    ;; every game, in which "white?" is then the first engine's of the pair.
     (defun find-games (conn id config engine which limit)
       (let* ((ps (if (match? config) (config-pairings config) '((0 . 1))))
-             (where (lambda (side) (filter (lambda (i) (= engine (side (list-ref ps i)))) (iota (length ps))))))
+             (where (lambda (side) (filter (lambda (i) (if engine (= engine (side (list-ref ps i))) (eq? side car))) (iota (length ps))))))
         (store-find-games conn id (length ps) (where car) (where cdr) which limit)))
 
     (defun config-title (config)
@@ -165,7 +166,8 @@
 
     ;; Play run `id`, from where it stopped if it has games already. After
     ;; each pair calls (on-pair tally games spsa), spsa being #f in an SPRT. In
-    ;; a match, tally is #f and the tallies of the pairings take spsa's place.
+    ;; a match it is called after each game, with that one alone; tally is #f and
+    ;; the tallies of the pairings take spsa's place.
     ;; `watcher` is an actor to show the games to (see live.eta), or #f.
     ;; `away` is #f, or (key-path machines tell) to play on other machines too
     ;; (see machines.eta).
@@ -203,10 +205,10 @@
         (list (car r) (cdr r) #f)))
 
     (defun play-match! (conn id config conditions saved on-pair stop?)
-      (let ((r (run-match! (of config 'engines) (config-pairings config) (of config 'rounds) conditions saved
-                 (lambda (pair tallies games)
-                   (store-add-pair! conn id pair games #f)
-                   (on-pair #f games tallies))
+      (let ((r (run-match! (of config 'engines) (config-pairings config) (of config 'rounds) conditions saved (store-halves conn id)
+                 (lambda (pair n tallies game)
+                   (store-add-game! conn id pair n game)
+                   (on-pair #f (list game) tallies))
                  stop?)))
         (list (car r) #f (cadr r))))
 

@@ -13,7 +13,7 @@
   (begin
 
     ;; Raise when the messages or a pair's data change.
-    (define worker-protocol 1)
+    (define worker-protocol 2)
 
     (defun output-of (program)
       (let ((r (catch (process:run-string program '()))))

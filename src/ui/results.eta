@@ -21,20 +21,20 @@
     (defun known (x places) (if (number? x) (fixed x places) "n/a"))
 
     (defun progress (s kind view)
-      (let ((pairs (/ (of (view-ref view 'summary) 'games) 2)) (total (run-total (view-ref view 'config))))
-        (ui:progress (if (playing? s kind) "Pairs" (status-text (view-ref view 'status)))
-          'value (/ (* 1.0 pairs) total)
-          'detail (string-append (number->string (exact pairs)) " / " (number->string total)))))
+      (let* ((p (run-progress view)) (done (cadr p)) (total (caddr p)))
+        (ui:progress (if (live? s kind) (car p) (status-text (view-ref view 'status)))
+          'value (/ (* 1.0 done) total)
+          'detail (string-append (number->string done) " / " (number->string total)))))
 
     (defun run-panel (s kind view)
       (ui:panel
         'title (string-append "Run " (number->string (view-ref view 'id)))
         (ui:text (config-title (view-ref view 'config)))
         (progress s kind view)
-        (if (or (job-kind s) (= 0 (of (view-ref view 'summary) 'games)))
+        (if (= 0 (of (view-ref view 'summary) 'games))
           #f
           (ui:row 'flex 0
-            (if (unfinished? (view-ref view 'status))
+            (if (and (not (job-kind s)) (unfinished? (view-ref view 'status)))
               (ui:button "Resume" 'variant "primary" 'on-click (lambda (ev) (resume-run! s kind)))
               #f)
             (ui:button "Save games as PGN" 'on-click (lambda (ev) (export-games! s kind)))))))
@@ -57,7 +57,7 @@
     (defun wdl-text (summary) (join-with (map number->string (of summary 'wdl)) " / "))
 
     (defun speed (s kind view)
-      (if (playing? s kind)
+      (if (live? s kind)
         (list (cons "Games a minute" (number->string (exact (round (games-a-minute view))))))
         '()))
 
@@ -188,7 +188,7 @@
           (ui:panel 'title "Games"
             (ui:kv (append (list (cons "Games" (number->string (of u 'games))) (cons "Plus side won / drawn / lost" (wdl-text u))) (speed s "spsa" view))))
           (faults (fault-rows '("Plus" "Minus") (of u 'faults)))
-          (if (playing? s "spsa")
+          (if (live? s "spsa")
             #f
             (ui:panel 'title "Values to copy"
               (ui:input "In the same format" 'multiline #t 'rows (max 2 (min 12 (length params))) 'value (params->text params now))
@@ -200,7 +200,27 @@
     ;; Without the first round, in which not all have met and one game swings
     ;; a score wildly; unless there is little else.
     (defun after-first-round (history pairings)
-      (let ((later (filter (lambda (h) (> (car h) pairings)) history))) (if (> (length later) 1) later history)))
+      (let ((later (filter (lambda (h) (> (car h) (* 2 pairings))) history))) (if (> (length later) 1) later history)))
+
+    ;; Half points, such as 5.5 or 12.
+    (defun points-text (p) (if (= p (floor p)) (number->string (exact p)) (fixed p 1)))
+
+    ;; What each engine scored against each, in the order of the standings.
+    (defun cross-panel (names ps tallies order)
+      (let ((scores (cross-table (length names) ps tallies)))
+        (maui:list (append '(("" "right") ("Engine" "wide")) (map-indexed (lambda (i x) (list (number->string (+ i 1)) "right")) order))
+          (map-indexed
+            (lambda (i a)
+              (append (list (number->string (+ i 1)) (list-ref names a))
+                (map
+                  (lambda (b)
+                    (let ((x (list-ref (list-ref scores a) b)))
+                      (cond ((= a b) "-") ((or (not x) (= 0 (cdr x))) "") (else (string-append (points-text (car x)) "/" (number->string (cdr x)))))))
+                  order)))
+            order)
+          'title "Cross table"
+          'max-height 420
+          'flex 0)))
 
     (defun tens (f x) (* 10 (exact (f (/ x 10.0)))))
 
@@ -214,7 +234,7 @@
           'title "Score"
           'subtitle (if (> (length names) most-lines) (string-append "Per cent of the points; the best " (number->string most-lines)) "Per cent of the points won")
           'height 300
-          'x (chart:axis "Pairs" 'format "int" 'min 0 'max end)
+          'x (chart:axis "Games" 'format "int" 'min 0 'max end)
           'y (chart:axis "%" 'format "num" 'min (tens floor (foldl min 40 shares)) 'max (tens ceiling (foldl max 60 shares)))
           (map-indexed
             (lambda (line i)
@@ -238,8 +258,9 @@
             'title "Standings"
             'max-height 360
             'flex 0)
-          (shares-chart view names (map car table))
           ;; With two engines the standings say it all.
+          (if (null? (cdr ps)) #f (cross-panel names ps tallies (map car table)))
+          (shares-chart view names (map car table))
           (if (null? (cdr ps))
             #f
             (maui:list '(("Pairing" "wide") ("Elo" "right") ("Won / drawn / lost" "right") ("Score" "right"))
@@ -261,13 +282,15 @@
 
     (defun runs-table (s kind)
       (let ((runs (runs-of s kind)) (view (view-of s kind)))
-        (if (or (null? runs) (job-kind s))
+        (if (null? runs)
           #f
           (maui:list '(("Run" "left") ("Started" "left") ("Games" "right") ("Status" "left") ("Engines" "wide"))
             (map
               (lambda (r)
-                (list (number->string (of r 'id)) (stamp-text (of r 'started)) (number->string (* 2 (of r 'pairs)))
-                  (status-text (of r 'status)) (of r 'title)))
+                (let ((now (and (job-view s) (= (of r 'id) (view-ref (job-view s) 'id)))))
+                  (list (number->string (of r 'id)) (stamp-text (of r 'started))
+                    (number->string (if now (of (view-ref (job-view s) 'summary) 'games) (of r 'games)))
+                    (if now "Playing" (status-text (of r 'status))) (of r 'title))))
               runs)
             'title "Saved runs"
             'selected (and view (index-of (view-ref view 'id) (map (lambda (r) (of r 'id)) runs) 0))
@@ -284,4 +307,4 @@
         (ui:column 'width 500
           (if view
             (list (run-panel s kind view) (case (string->symbol kind) ((sprt) (sprt-results s view)) ((spsa) (spsa-results s view)) (else (match-results s view))))
-            (ui:panel 'title "Results" (ui:text "Nothing has been played yet." 'muted #t))))))))
+            (ui:panel 'title "Results" (ui:text (if (live? s kind) "Starting..." "Nothing has been played yet.") 'muted #t))))))))

@@ -66,6 +66,29 @@
               (assert-true (fails? (lambda () (play-some conn id 1))) "a finished run")
               (store-close! conn))))))
 
+    (define test-half
+      (make-test "each game of a match is saved, and a stopped pair goes on with its second game"
+        (lambda ()
+          (let* ((conn (store-open (fresh-db)))
+                 (config (append (shared "match")
+                           (list (cons 'engines (list (spec) (make-spec "crasher" launcher '(("Behave" . "crash"))))) '(format . "gauntlet") '(rounds . 1))))
+                 (id (create-run! conn config "t"))
+                 (wdl (lambda (r) (tally-wdl (car (caddr r))))))
+            (let ((r (play-some conn id 1)))
+              (assert-equal 'stopped (car r))
+              (assert-equal '(1 0 0) (wdl r)))
+            (assert-equal '() (store-results conn id))
+            (assert-equal '((0 white disconnected)) (map (lambda (h) (list (car h) (game-winner (cdr h)) (game-reason (cdr h)))) (store-halves conn id)))
+            (let* ((games (vector '())) (r (play-run! conn id #f #f (lambda (t g s) (vector-set! games 0 (append g (vector-ref games 0)))) (lambda () #f))))
+              (assert-equal 'done (car r))
+              (assert-equal '(2 0 0) (wdl r))
+              ;; Only the second game was played now, with the colours changed.
+              (assert-equal '(black) (map game-winner (vector-ref games 0))))
+            (assert-equal '() (store-halves conn id))
+            (assert-equal 1 (length (store-results conn id)))
+            (assert-equal 2 (assoc-ref 'games (car (store-runs conn))))
+            (store-close! conn)))))
+
     (define test-spsa
       (make-test "a stopped SPSA carries on from its values and random numbers"
         (lambda ()
@@ -121,12 +144,12 @@
               (assert-approx-equal 2000.0 (assoc-ref 'nps (car stats)) 1e-9)
               (assert-approx-equal 5000.0 (assoc-ref 'nps (cadr stats)) 1e-9))
             (let ((find (lambda (firsts seconds which) (store-find-games conn id 1 firsts seconds which 10)))
-                  (both '(2 ((0 1 white adjudication #t 3) (0 2 black time-forfeit #f 2)))))
+                  (both '(2 ((0 2 black time-forfeit #f 2) (0 1 white adjudication #t 3)))))
               (assert-equal both (find '(0) '() "all"))
               (assert-equal both (find '(0) '() "won"))
               (assert-equal '(0 ()) (find '(0) '() "lost"))
               (assert-equal '(0 ()) (find '(0) '() "drawn"))
-              (assert-equal '((0 1) (0 2)) (map (lambda (g) (take 2 g)) (cadr (find '() '(0) "lost"))))
+              (assert-equal '((0 2) (0 1)) (map (lambda (g) (take 2 g)) (cadr (find '() '(0) "lost"))))
               (assert-equal '((0 2 black time-forfeit #t 2)) (cadr (find '() '(0) "faults")))
               (assert-equal '(0 ()) (find '() '() "all"))
               (let ((one (store-find-games conn id 1 '(0) '() "all" 1)))
@@ -141,7 +164,12 @@
                 (assert-equal '("e7e5" "g1f3") (pgn-moves (cadr games)))
                 (assert-equal "B" (pgn-header (cadr games) "White"))
                 (assert-equal "0-1" (pgn-header (cadr games) "Result"))))
+            ;; A game that is not over, from the moves on its board.
+            (write-file (in-dir "live.pgn") (sans->pgn "Test" "1.1" "A" "B" #f 'unterminated (car (game-opening g2)) '("e5" "Nf3" "Nc6") 1 #t))
+            (let ((g (car (chess:read-pgn (in-dir "live.pgn") 0 10))))
+              (assert-equal '("e7e5" "g1f3" "b8c6") (pgn-moves g))
+              (assert-equal "*" (pgn-header g "Result")))
             (store-close! conn)))))
 
-    (define suite (make-group "store" (list test-games test-resume test-spsa test-changed)))
+    (define suite (make-group "store" (list test-games test-resume test-half test-spsa test-changed)))
     (print-tap (run suite))))

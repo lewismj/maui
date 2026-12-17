@@ -138,6 +138,10 @@
               (assert-equal '(7.0 3.0 2.0) (map caddr table))
               (assert-equal '(0.375 0.875 0.25) (engine-shares 3 ps tallies))
               (assert-false (estimate (caddr tallies)))
+              ;; A draw whose pair is not finished changes the score, not this.
+              (assert-false (estimate '((0 0 0 0 2) (4 1 0))))
+              (assert-equal '((#f (1.0 . 4) (2.0 . 4)) ((3.0 . 4) #f (4.0 . 4)) ((2.0 . 4) (0.0 . 4) #f)) (cross-table 3 ps tallies))
+              (assert-equal '((0.0 . 0) #f #f) (caddr (cross-table 3 (pairings "gauntlet" 3) '(((0 0 0 0 0) (0 0 0)) ((0 0 0 0 0) (0 0 0))))))
               (assert-true (< (car (estimate (car tallies))) 0))
               (assert-equal '(0.5 0.5 0.5) (engine-shares 3 ps '(((0 0 0 0 0) (0 0 0)) ((0 0 0 0 0) (0 0 0)) ((0 0 0 0 0) (0 0 0))))))))))
 

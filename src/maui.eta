@@ -130,7 +130,7 @@
       (when (> played 0) (say "  carrying on after " (* 2 played) " games"))
       (unless (of config 'book)
         (say "  Without --book every game starts alike, so games may repeat and prove little."))
-      (say "  Playing; each line below is a finished pair of games. Ctrl+C stops, and"
+      (say "  Playing; each line below is a finished " (if (of config 'engines) "game" "pair of games") ". Ctrl+C stops, and"
         "\n  eta run -- resume " id " carries on."))
 
     ;; "win by checkmate in 61 moves", for the engine that had `side`.
@@ -240,9 +240,9 @@
     (defun play-match (conn id config away)
       (let ((r (play-run! conn id #f away
                  (lambda (tally games tallies)
-                   (let ((n (foldl (lambda (n t) (+ n (tally-pairs t))) 0 tallies)))
-                     (say "Pair " n " of " (run-total config))
-                     (when (= 0 (modulo n 10)) (report-match conn id config tallies))))
+                   (let ((n (foldl (lambda (n t) (+ n (tally-games t))) 0 tallies)))
+                     (say "Game " n " of " (* 2 (run-total config)))
+                     (when (= 0 (modulo n 20)) (report-match conn id config tallies))))
                  never)))
         (say "---")
         (report-match conn id config (caddr r))))
@@ -272,7 +272,7 @@
       (for-each
         (lambda (r)
           (let ((status (of r 'status)))
-            (say (of r 'id) "  " (of r 'started) "  " (of r 'kind) "  " (* 2 (of r 'pairs)) " games  "
+            (say (of r 'id) "  " (of r 'started) "  " (of r 'kind) "  " (of r 'games) " games  "
               (if (string=? status "running") "unfinished" status) "  " (of r 'title))))
         (store-runs conn)))
 

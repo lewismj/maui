@@ -36,12 +36,12 @@
 
     ;; evals has a move's score in centipawns for white, or #f for a move from
     ;; the opening or without a score.
-    ;; #(watcher pair game board evals sans last-sent first-move black-first?)
+    ;; #(watcher pair game board evals sans last-sent first-move black-first? fen)
     ;; Returns #f, and everything below does nothing, without a watcher.
     (defun live-start! (watcher pair game opening clocks)
       (and watcher
         (let* ((board (chess:board (car opening)))
-               (l (vector watcher pair game board '() '() 0 (chess:move-number board) (eq? 'black (chess:turn board)))))
+               (l (vector watcher pair game board '() '() 0 (chess:move-number board) (eq? 'black (chess:turn board)) (car opening))))
           (for-each
             (lambda (m)
               (vector-set! l 5 (cons (chess:san board m) (vector-ref l 5)))
@@ -81,7 +81,8 @@
             (cons 'evals (list->vector (reverse (vector-ref l 4))))
             (cons 'sans (reverse (vector-ref l 5)))
             (cons 'first-move (vector-ref l 7))
-            (cons 'black-first (vector-ref l 8))))))
+            (cons 'black-first (vector-ref l 8))
+            (cons 'fen (vector-ref l 9))))))
 
     ;; The last position, then ('live-over pair game winner reason).
     (defun live-end! (l winner reason last-uci clocks)

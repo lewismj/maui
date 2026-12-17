@@ -1,18 +1,18 @@
 ;;; ui/session.eta -- What the app knows, and what it can do: the forms, the
 ;;; run being played, saved runs, and the games on screen.
 ;;;
-;;; One job plays at a time, in its own actor (actor/job.eta). While it plays
-;;; it has the database, so saved runs are read only between jobs. `kind` is
-;;; "sprt", "spsa" or "match" throughout.
+;;; One job plays at a time, in its own actor (actor/job.eta). While it plays,
+;;; saved runs are read through its connection to the database, and can be
+;;; opened beside it. `kind` is "sprt", "spsa" or "match" throughout.
 
 (module ui.session
   (import std.core std.collections std.actor std.fs std.time std.ui common.core.text
     domain.adjudicate domain.clock domain.spsa actor.engine actor.game actor.job actor.live actor.machines actor.run actor.worker data.store data.pgn)
   (export session-state start-session! session-tick! end-session!
-    form-ref form-set! start-run! resume-run! stop-run! open-run! delete-run! export-games!
+    form-ref form-set! start-run! resume-run! stop-run! open-run! back-to-run! delete-run! export-games! game-pgn download-game!
     own-options shared-options add-engines! entrant entrant-ref entrant-set! remove-entrant! make-first!
-    kind-title job-kind playing? stopping?
-    view-of view-ref games-a-minute runs-of
+    kind-title job-kind job-view playing? live? stopping? run-progress
+    view-of view-ref games-a-minute runs-of many-engines?
     find-games! open-replay! close-replay! replay-of replay-ref replay-go! replay-step! replay-auto! replay-neighbour!
     test-values!
     compute-ref compute-set!
@@ -194,18 +194,20 @@
 
     ;; --- state ---------------------------------------------------------
 
-    ;; db is the database's path; job is #f or a hash of pid, ref, kind,
-    ;; stopping; runs are rows of store-runs; slots are the boards (below).
+    ;; db is the database's path; job is #f or a hash of pid, ref, conn, kind,
+    ;; stopping; runs are rows of store-runs; slots are the boards (below). The
+    ;; view-... are the runs on the pages (view-of), view-job the one being
+    ;; played; aside is whether its page shows a saved run in its place.
     (defun session-state (db)
       (ui:state 'page "home" 'db db 'form-sprt new-sprt 'form-spsa new-spsa 'form-match new-match 'entrant #f 'picker #f
-        'job #f 'runs '() 'view-sprt #f 'view-spsa #f 'view-match #f 'slots '() 'board #f
+        'job #f 'runs '() 'view-sprt #f 'view-spsa #f 'view-match #f 'view-job #f 'aside #f 'slots '() 'board #f
         ;; the saved game on the board, or #f (below)
         'replay #f
         ;; problem and notice are passing messages, shown until the time in
         ;; message-ends; failure is why a run ended, shown until the next action.
         'problem #f 'notice #f 'message-ends 0 'failure #f
-        ;; compute is as new-compute; unsaved while a run holds the database.
-        'compute new-compute 'compute-unsaved #f
+        ;; compute is as new-compute.
+        'compute new-compute
         ;; the SPSA parameter to chart alone, by its position, or #f.
         'parameter #f
         ;; machine-states has (games . text) by address, as machine-state gives it.
@@ -213,6 +215,8 @@
 
     (defun job-kind (s) (let ((job (ui:get s 'job))) (and job (hash-map-ref job 'kind))))
     (defun playing? (s kind) (equal? kind (job-kind s)))
+    ;; Whether the page of `kind` shows the run being played.
+    (defun live? (s kind) (and (playing? s kind) (not (ui:get s 'aside))))
     (defun stopping? (s) (let ((job (ui:get s 'job))) (and job (hash-map-ref job 'stopping))))
 
     (define message-ms 12000)
@@ -229,10 +233,11 @@
       (let ((r (catch (cons 'ok (thunk)))))
         (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (begin (tell! s 'problem (error-text r)) #f))))
 
+    ;; Call `f` with the database: the connection of the run being played, or one
+    ;; of its own, so that the command line can use the file in between.
     (defun with-store (s f)
-      (when (ui:get s 'job) (error "saved runs can be opened once the run being played has ended"))
-      (let* ((conn (store-open (ui:get s 'db))) (r (catch (cons 'ok (f conn)))))
-        (store-close! conn)
+      (let* ((job (ui:get s 'job)) (conn (if job (hash-map-ref job 'conn) (store-open (ui:get s 'db)))) (r (catch (cons 'ok (f conn)))))
+        (unless job (store-close! conn))
         (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (error (error-text r)))))
 
     ;; --- compute -------------------------------------------------------
@@ -247,9 +252,8 @@
       (guarded! s
         (lambda ()
           (ui:update! s 'compute (lambda (c) (map (lambda (x) (if (eq? key (car x)) (cons key v) x)) c)))
-          (ui:set! s 'compute-unsaved #t)
           (keep-within! s)
-          (save-compute! s))))
+          (with-store s (lambda (conn) (store-set-setting! conn "compute" (ui:get s 'compute)))))))
 
     ;; The key shared with workers is kept beside the database.
     (defun key-path (s) (fs:path-join (folder-of (ui:get s 'db)) "maui.key"))
@@ -294,12 +298,6 @@
     (defun keep-within! (s)
       (for-each (lambda (kind) (form-set! s kind 'at-once (min (form-ref s kind 'at-once) (compute-ref s 'games)))) kinds))
 
-    ;; Now, or when the run being played lets go of the database.
-    (defun save-compute! (s)
-      (when (and (ui:get s 'compute-unsaved) (not (ui:get s 'job)))
-        (with-store s (lambda (conn) (store-set-setting! conn "compute" (ui:get s 'compute))))
-        (ui:set! s 'compute-unsaved #f)))
-
     ;; --- saved runs ----------------------------------------------------
 
     (defun runs-of (s kind)
@@ -309,10 +307,20 @@
     ;; The run on a page, or #f: a hash of id, config, status, summary,
     ;; history (newest first), charted (the history as the chart has it), engines,
     ;; pairs (recent ones, newest first), found (its games that fit engine and
-    ;; which, as find-games gives them, or #f),
+    ;; which, as find-games gives them, or #f), found-at (when they were found)
+    ;; and stale (whether games have ended since),
     ;; started and before (when this session began, and the games by then).
-    (defun view-of (s kind) (ui:get s (view-key kind)))
+    (defun shown-key (s kind) (if (live? s kind) 'view-job (view-key kind)))
+    (defun view-of (s kind) (ui:get s (shown-key s kind)))
     (defun view-ref (view key) (hash-map-ref view key #f))
+    ;; The run being played, or #f: there is none, or it is only starting.
+    (defun job-view (s) (ui:get s 'view-job))
+
+    ;; How far a run is, as (what-is-counted done of): games in a match, where
+    ;; each one counts, and otherwise pairs.
+    (defun run-progress (view)
+      (let ((games (of (view-ref view 'summary) 'games)) (pairs (run-total (view-ref view 'config))))
+        (if (string=? "match" (of (view-ref view 'config) 'kind)) (list "Games" games (* 2 pairs)) (list "Pairs" (exact (/ games 2)) pairs))))
 
     ;; A chart starts its animation again whenever its data changes, so data
     ;; that changes faster than that never gets drawn. Charts are therefore
@@ -322,43 +330,80 @@
     (defun charted (data old)
       (let ((now (time:monotonic-ms))) (if (and old (< (- now (car old)) chart-ms)) old (cons now data))))
 
-    ;; `v` is (config status summary history engines) from run-view.
-    (defun show-run! (s id v)
+    ;; With more than two engines, a list of one's games leaves some out.
+    (defun many-engines? (config) (> (length (engine-labels config)) 2))
+
+    ;; Put a run in `key`, one of the views, and fill the form with it. `v` is
+    ;; (config status summary history engines) from run-view.
+    (defun show-run! (s key id v)
       (let ((config (car v)))
         (when (string=? "spsa" (of config 'kind)) (ui:set! s 'parameter #f))
-        (ui:set! s (view-key (of config 'kind))
+        (ui:set! s key
           (hash-map 'charted (charted (reverse (list-ref v 3)) #f) 'id id 'config config 'status (cadr v) 'summary (caddr v) 'history (reverse (list-ref v 3))
-            'engines (list-ref v 4) 'pairs '() 'found #f 'engine 0 'which "all" 'started (time:monotonic-ms) 'before (of (caddr v) 'games)))
+            'engines (list-ref v 4) 'pairs '() 'found #f 'found-at 0 'stale #f 'engine (if (many-engines? config) #f 0) 'which "all" 'started (time:monotonic-ms) 'before (of (caddr v) 'games)))
         (config->form! s config)))
 
     (defun load! (s id)
       (with-store s
         (lambda (conn)
-          (let ((v (run-view conn id)))
-            (show-run! s id v)
-            (find! s conn (of (car v) 'kind))))))
+          (let* ((v (run-view conn id)) (kind (of (car v) 'kind)))
+            (when (playing? s kind) (ui:set! s 'aside #t))
+            (show-run! s (view-key kind) id v)
+            (find! s conn (view-key kind))))))
 
+    ;; Show a saved run on its page, beside the one being played if any.
     (defun open-run! (s id)
-      (guarded! s (lambda () (load! s id) (ui:set! s 'slots '()) (ui:set! s 'board #f) (close-replay! s))))
+      (if (and (job-view s) (= id (view-ref (job-view s) 'id)))
+        (back-to-run! s)
+        (guarded! s
+          (lambda ()
+            (load! s id)
+            (unless (ui:get s 'job) (clear-boards! s))
+            (close-replay! s)))))
+
+    (defun clear-boards! (s) (ui:set! s 'slots '()) (ui:set! s 'board #f))
+
+    ;; Show the run being played on its page again.
+    (defun back-to-run! (s)
+      (ui:set! s 'aside #f)
+      (close-replay! s)
+      (when (job-view s)
+        (config->form! s (view-ref (job-view s) 'config))
+        (update-view! s 'view-job (lambda (v) (hash-map-assoc v 'stale #t)))))
 
     ;; --- its games -----------------------------------------------------
 
     (define most-found 200)
 
-    (defun find! (s conn kind)
-      (update-view! s kind
+    (defun find! (s conn key)
+      (update-view! s key
         (lambda (v)
-          (hash-map-assoc v 'found
-            (find-games conn (view-ref v 'id) (view-ref v 'config) (view-ref v 'engine) (view-ref v 'which) most-found)))))
+          (hash-map-assoc
+            (hash-map-assoc
+              (hash-map-assoc v 'found
+                (find-games conn (view-ref v 'id) (view-ref v 'config) (view-ref v 'engine) (view-ref v 'which) most-found))
+              'found-at (time:monotonic-ms))
+            'stale #f))))
 
-    ;; Change `key` ('engine or 'which) and find the games that fit now.
+    ;; The list of the run being played grows as its games end. Finding them
+    ;; takes longer as a run gets long, so not after each one.
+    (define find-ms 2000)
+    (defun find-newest! (s)
+      (let ((v (job-view s)))
+        (when (and v (view-ref v 'stale) (live? s (ui:get s 'page)) (> (- (time:monotonic-ms) (view-ref v 'found-at)) find-ms))
+          (catch (with-store s (lambda (conn) (find! s conn 'view-job)))))))
+
+    ;; Change `key` ('engine, #f for all, or 'which) and find the games that fit
+    ;; now. Without an engine no game is won or lost.
     (defun find-games! (s kind key value)
       (guarded! s
         (lambda ()
           (with-store s
             (lambda (conn)
-              (update-view! s kind (lambda (v) (hash-map-assoc v key value)))
-              (find! s conn kind))))))
+              (update-view! s (shown-key s kind) (lambda (v)
+                  (let ((v (hash-map-assoc v key value)))
+                    (if (and (not (view-ref v 'engine)) (member (view-ref v 'which) '("won" "lost"))) (hash-map-assoc v 'which "all") v))))
+              (find! s conn (shown-key s kind)))))))
 
     ;; The saved game on the board is a hash of kind, tag (run pair game),
     ;; result (winner reason), moves (the engines', a vector), book (how many
@@ -455,14 +500,18 @@
     (defun delete-run! (s id)
       (guarded! s
         (lambda ()
+          (when (and (ui:get s 'job) (or (not (job-view s)) (= id (view-ref (job-view s) 'id))))
+            (error "this run is being played: stop it first"))
           (with-store s (lambda (conn) (store-delete-run! conn id)))
           (for-each
             (lambda (kind)
-              (let ((view (view-of s kind)))
+              (let ((view (ui:get s (view-key kind))))
                 (when (and view (= id (view-ref view 'id)))
                   (ui:set! s (view-key kind) #f)
-                  (when (replay-of s kind) (close-replay! s))
-                  (when (equal? kind (ui:get s 'slots-kind #f)) (ui:set! s 'slots '()) (ui:set! s 'board #f)))))
+                  (cond ((not (playing? s kind))
+                         (when (replay-of s kind) (close-replay! s))
+                         (when (and (not (ui:get s 'job)) (equal? kind (ui:get s 'slots-kind #f))) (clear-boards! s)))
+                    ((ui:get s 'aside) (back-to-run! s))))))
             kinds)
           (refresh-runs! s)
           (tell! s 'notice (string-append "Deleted run " (number->string id))))))
@@ -492,17 +541,40 @@
                         (export-run! conn (view-ref view 'id) (string-append "Maui run " number) (lambda (pair) (side-names (view-ref view 'config) pair)) path)))))
             (tell! s 'notice (string-append "Wrote " (number->string n) " games to " path))))))
 
+    ;; One game of the run on a page as PGN: as saved, or as its board has it
+    ;; while it is played or waits for the other game of its pair.
+    (defun game-pgn (s kind pair game)
+      (let* ((view (view-of s kind)) (run (view-ref view 'id)) (names (side-names (view-ref view 'config) pair)) (sides (if (= game 1) names (reverse names)))
+             (event (string-append "Maui run " (number->string run))) (round (string-append (number->string (+ pair 1)) "." (number->string game)))
+             (saved (with-store s (lambda (conn) (let ((g (store-game conn run pair game))) (and g (cons g (store-moves conn run pair game))))))))
+        (if saved
+          (game->pgn event round (car sides) (cadr sides) (car saved) (cdr saved))
+          (let* ((slots (filter (lambda (x) (and (= pair (hash-map-ref x 'pair)) (= game (hash-map-ref x 'game)))) (if (live? s kind) (ui:get s 'slots) '())))
+                 (slot (if (null? slots) (error "this game was not saved") (car slots)))
+                 (data (hash-map-ref slot 'data)) (result (or (hash-map-ref slot 'result) '(#f unterminated))))
+            (sans->pgn event round (car sides) (cadr sides) (car result) (cadr result)
+              (of data 'fen) (of data 'sans) (of data 'first-move) (of data 'black-first))))))
+
+    (defun download-game! (s kind pair game)
+      (guarded! s
+        (lambda ()
+          (ui:download (game-pgn s kind pair game)
+            (string-append "run-" (number->string (view-ref (view-of s kind) 'id)) "-game-" (number->string (+ pair 1)) "." (number->string game) ".pgn")
+            "application/x-chess-pgn"))))
+
     ;; --- playing -------------------------------------------------------
 
     (defun begin-job! (s kind id config)
       (when (ui:get s 'job) (error "a run is being played already"))
-      (ui:set! s 'slots '())
-      (ui:set! s 'slots-kind kind)
-      (ui:set! s 'board #f)
-      (close-replay! s)
-      (ui:set! s 'picker #f)
-      (let ((pid (start-job! (ui:get s 'db) id config (key-path s) (compute-ref s 'machines))))
-        (ui:set! s 'job (hash-map 'pid pid 'ref (monitor pid) 'kind kind 'stopping #f))))
+      (let* ((conn (store-open (ui:get s 'db)))
+             (pid (start-job! conn id config (key-path s) (compute-ref s 'machines))))
+        (clear-boards! s)
+        (ui:set! s 'slots-kind kind)
+        (close-replay! s)
+        (ui:set! s 'picker #f)
+        (ui:set! s 'aside #f)
+        (ui:set! s 'view-job #f)
+        (ui:set! s 'job (hash-map 'pid pid 'ref (monitor pid) 'conn conn 'kind kind 'stopping #f))))
 
     (defun start-run! (s kind) (guarded! s (lambda () (begin-job! s kind #f (form->config s kind)))))
     (defun resume-run! (s kind) (guarded! s (lambda () (begin-job! s kind (view-ref (view-of s kind) 'id) #f))))
@@ -519,24 +591,32 @@
         (if (and (> games 0) (> minutes 0)) (/ games minutes) 0)))
 
     (defun finish-job! (s)
-      (let ((job (ui:get s 'job)) (kind (job-kind s)))
-        (when job (demonitor (hash-map-ref job 'ref) #t))
+      (let ((job (ui:get s 'job)) (kind (job-kind s)) (view (job-view s)) (aside (ui:get s 'aside)))
+        (when job
+          (demonitor (hash-map-ref job 'ref) #t)
+          (catch (store-close! (hash-map-ref job 'conn))))
         (ui:set! s 'job #f)
-        (when kind (catch (with-store s (lambda (conn) (find! s conn kind)))))
-        (catch (save-compute! s))
+        (ui:set! s 'view-job #f)
+        (ui:set! s 'aside #f)
+        ;; The run stays on its page, unless another was opened there.
+        (if aside
+          (clear-boards! s)
+          (when view
+            (ui:set! s (view-key kind) view)
+            (catch (with-store s (lambda (conn) (find! s conn (view-key kind)))))))
         (catch (refresh-runs! s))))
 
-    (defun update-view! (s kind f) (ui:update! s (view-key kind) (lambda (v) (if v (f v) v))))
+    (defun update-view! (s key f) (ui:update! s key (lambda (v) (if v (f v) v))))
 
     (define most-points 800)
     (defun every-other (xs) (if (or (null? xs) (null? (cdr xs))) xs (cons (car xs) (every-other (cdr (cdr xs))))))
     (defun add-point (history p)
       (cons p (if (> (length history) most-points) (every-other history) history)))
 
-    (defun add-pair! (s kind summary point games engines)
-      (update-view! s kind
+    (defun add-pair! (s summary point games engines)
+      (update-view! s 'view-job
         (lambda (v)
-          (let* ((v (hash-map-assoc v 'summary summary))
+          (let* ((v (hash-map-assoc (hash-map-assoc v 'summary summary) 'stale #t))
                  (v (hash-map-assoc v 'history (add-point (view-ref v 'history) point)))
                  (v (hash-map-assoc v 'charted (charted (view-ref v 'history) (view-ref v 'charted))))
                  (v (hash-map-assoc v 'pairs (take 12 (cons (cons (car point) games) (view-ref v 'pairs))))))
@@ -581,10 +661,13 @@
           (case what
             ((live) (show-game! s (cadr m) (caddr m) (list-ref m 3)))
             ((live-over) (end-game! s (cadr m) (caddr m) (drop 3 m)))
-            ((job-started) (show-run! s (cadr m) (caddr m)) (update-view! s kind (lambda (v) (hash-map-assoc v 'status "running"))))
-            ((job-pair) (apply add-pair! s kind (cdr m)))
+            ((job-started)
+             (show-run! s 'view-job (cadr m) (caddr m))
+             (update-view! s 'view-job (lambda (v) (hash-map-assoc (hash-map-assoc v 'status "running") 'stale #t)))
+             (catch (refresh-runs! s)))
+            ((job-pair) (apply add-pair! s (cdr m)))
             ((job-ended)
-             (update-view! s kind
+             (update-view! s 'view-job
                (lambda (v)
                  (hash-map-assoc
                    (hash-map-assoc (hash-map-assoc v 'status (symbol->string (cadr m))) 'engines (caddr m))
@@ -604,7 +687,8 @@
         (let ((m (receive-after 0)))
           (when m
             (handle! s m)
-            (when (< n 400) (loop (+ n 1)))))))
+            (when (< n 400) (loop (+ n 1))))))
+      (find-newest! s))
 
     ;; The last page has closed: stop the run and wait until it is saved.
     (defun end-session! (s)

@@ -1,14 +1,16 @@
 ;;; data/store.eta -- Runs, games and moves in one DuckDB file.
 ;;;
-;;; A pair is written in one transaction when it finishes, so the file never
-;;; holds half a pair and a crash loses only pairs still being played.
-;;; DuckDB lets one process at a time open the file.
+;;; A pair is written in one transaction when it finishes, with a row in pairs;
+;;; in a match each game is, and the second brings that row. So a crash loses
+;;; only what was being played. DuckDB lets one process at a time open the file;
+;;; its actors may share a connection, which takes one statement at a time. Only
+;;; the actor playing a run may then use transactions.
 
 (module data.store
   (import std.core std.collections std.regex std.time db.duckdb actor.game)
   (export store-open store-close!
     store-new-run! store-delete-run! store-finish-run! store-run store-runs store-last-run
-    store-add-pair! store-results store-spsa-state store-spsa-history
+    store-add-pair! store-add-game! store-results store-halves store-spsa-state store-spsa-history
     store-setting store-set-setting!
     store-games store-game store-moves store-engine-stats store-find-games)
   (begin
@@ -55,15 +57,17 @@
           (list id (time:format-iso8601-local (time:now-ms)) kind title (datum->text config) (datum->text files)))
         id))
 
+    ;; Another run may be playing, so without a transaction: the run's own row
+    ;; goes last, and deleting it again finishes the work.
     (defun store-delete-run! (conn run)
+      (for-each (lambda (sql) (duckdb:query conn sql (list run)))
+        '("delete from moves where run = ?" "delete from games where run = ?"
+          "delete from pairs where run = ?" "delete from runs where id = ?")))
+
+    ;; Do all that `thunk` writes, or none of it.
+    (defun transact! (conn thunk)
       (duckdb:exec conn "begin transaction")
-      (let ((r (catch
-                 (begin
-                   (for-each (lambda (sql) (duckdb:query conn sql (list run)))
-                     '("delete from moves where run = ?" "delete from games where run = ?"
-                       "delete from pairs where run = ?" "delete from runs where id = ?"))
-                   (duckdb:exec conn "commit")
-                   'ok))))
+      (let ((r (catch (begin (thunk) (duckdb:exec conn "commit") 'ok))))
         (unless (eq? r 'ok)
           (catch (duckdb:exec conn "rollback"))
           (raise r))))
@@ -93,7 +97,7 @@
 
     (defun store-runs (conn)
       (duckdb:query conn
-        "select id, started, kind, status, title, (select count(*) from pairs where run = id) as pairs from runs order by id"
+        "select id, started, kind, status, title, (select count(*) from games where run = id) as games from runs order by id"
         '()))
 
     ;; --- pairs ---------------------------------------------------------
@@ -138,19 +142,23 @@
 
     ;; Save a finished pair. `spsa` is plain data to resume tuning from, or #f.
     (defun store-add-pair! (conn run pair games spsa)
-      (duckdb:exec conn "begin transaction")
-      (let ((r (catch
-                 (begin
-                   (duckdb:query conn
-                     "insert into pairs select ?, ?, (select count(*) from pairs where run = ?), ?"
-                     (list run pair run (datum->text spsa)))
-                   (add-game! conn run pair 1 (car games))
-                   (add-game! conn run pair 2 (cadr games))
-                   (duckdb:exec conn "commit")
-                   'ok))))
-        (unless (eq? r 'ok)
-          (catch (duckdb:exec conn "rollback"))
-          (raise r))))
+      (transact! conn
+        (lambda ()
+          (finish-pair! conn run pair spsa)
+          (add-game! conn run pair 1 (car games))
+          (add-game! conn run pair 2 (cadr games)))))
+
+    (defun finish-pair! (conn run pair spsa)
+      (duckdb:query conn
+        "insert into pairs select ?, ?, (select count(*) from pairs where run = ?), ?"
+        (list run pair run (datum->text spsa))))
+
+    ;; Save game `n` of a pair by itself; the second finishes the pair.
+    (defun store-add-game! (conn run pair n game)
+      (transact! conn
+        (lambda ()
+          (when (= n 2) (finish-pair! conn run pair #f))
+          (add-game! conn run pair n game))))
 
     (defun words (text) (if (string=? text "") '() (vector->list (regex:split " " text))))
 
@@ -169,6 +177,13 @@
           (reverse out)
           (loop (cdr (cdr rows))
             (cons (list (cell (car rows) 'pair) (row->game (car rows)) (row->game (cadr rows))) out)))))
+
+    ;; The first games of pairs without their second yet, as ((pair . game) ...).
+    (defun store-halves (conn run)
+      (map (lambda (r) (cons (cell r 'pair) (row->game r)))
+        (duckdb:query conn
+          "select * from games g where run = ? and not exists (select 1 from pairs p where p.run = g.run and p.pair = g.pair) order by pair"
+          (list run))))
 
     ;; What the last finished pair saved, or #f.
     (defun store-spsa-state (conn run)
@@ -191,7 +206,7 @@
     (defun store-game (conn run pair game)
       (let ((row (one conn "select * from games where run = ? and pair = ? and game = ?" (list run pair game)))) (and row (row->game row))))
 
-    ;; Games of one engine, in order, as (total rows): how many there are, and
+    ;; Games of one engine, newest first, as (total rows): how many there are, and
     ;; up to `limit` as (pair game winner reason white? half-moves), white?
     ;; being whether the engine had white. `turns`, `firsts` and `seconds` say
     ;; which are its games: pairs take turns with `turns` kinds, and it is the
@@ -214,7 +229,7 @@
                      ((drawn) " and g.winner = 'draw'")
                      ((faults) " and g.reason in ('illegal-move', 'disconnected', 'time-forfeit')")
                      (else ""))
-                   " order by g.pair, g.game limit " (number->string limit))
+                   " order by g.pair desc, g.game desc limit " (number->string limit))
                  (list run run))))
         (list (if (null? rows) 0 (cell (car rows) 'total))
           (map

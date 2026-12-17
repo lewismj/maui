@@ -95,18 +95,18 @@
             'flex 0))))
 
     (defun activity-panel (s kind)
-      (let* ((view (and kind (view-of s kind))))
+      (let* ((view (and kind (job-view s))))
         (ui:panel 'title "Running now"
           (if (not view)
             (ui:text "Nothing is running: no games and no engines." 'muted #t)
             (let* ((config (view-ref view 'config)) (most (+ (of config 'at-once) (games-away s))) (busy (length (filter playing-now? (ui:get s 'slots))))
-                   (pairs (exact (/ (of (view-ref view 'summary) 'games) 2))) (total (run-total config)))
+                   (p (run-progress view)) (done (cadr p)) (total (caddr p)))
               (list
                 (ui:text (string-append (kind-title kind) ", run " (number->string (view-ref view 'id))))
                 (ui:progress "Games playing" 'value (min 1.0 (/ busy (* 1.0 most)))
                   'detail (string-append (number->string busy) " of " (number->string most)))
-                (ui:progress "Pairs finished" 'value (/ (* 1.0 pairs) total)
-                  'detail (string-append (number->string pairs) " / " (number->string total)))
+                (ui:progress (string-append (car p) " finished") 'value (/ (* 1.0 done) total)
+                  'detail (string-append (number->string done) " / " (number->string total)))
                 (ui:kv (list (cons "Games a minute" (number->string (exact (round (games-a-minute view)))))))))))))
 
     (defun compute-view (s)

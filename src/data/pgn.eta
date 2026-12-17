@@ -3,10 +3,10 @@
 
 (module data.pgn
   (import std.core std.collections std.io chess.rules domain.uci actor.game data.store)
-  (export write-game export-run!)
+  (export write-game game->pgn sans->pgn export-run!)
   (begin
 
-    (defun result-text (winner) (case winner ((white) "1-0") ((black) "0-1") (else "1/2-1/2")))
+    (defun result-text (winner) (case winner ((white) "1-0") ((black) "0-1") ((draw) "1/2-1/2") (else "*")))
 
     (defun put (port . parts) (for-each (lambda (s) (write-string s port)) parts))
 
@@ -18,14 +18,36 @@
       (put port " {" (if (cadr m) (score->text (cadr m)) "0.00") "/" (number->string (or (caddr m) 0))
         " " (ms->text (list-ref m 3)) "}"))
 
+    (defun write-tags (port event round white black winner reason fen)
+      (for-each (lambda (t) (put port "[" (car t) " \"" (cdr t) "\"]\n"))
+        (list (cons "Event" event) (cons "Round" round) (cons "White" white) (cons "Black" black)
+          (cons "Result" (result-text winner)) (cons "SetUp" "1") (cons "FEN" fen)
+          (cons "Termination" (symbol->string reason))))
+      (put port "\n"))
+
+    ;; A game that is still being played, or not saved yet, from its moves as
+    ;; "Nf3". `winner` is #f while it has no result.
+    (defun sans->pgn (event round white black winner reason fen sans first-move black-first?)
+      (let ((port (open-output-string)))
+        (write-tags port event round white black winner reason fen)
+        (let loop ((left sans) (number first-move) (black? black-first?) (first? #t))
+          (unless (null? left)
+            (when (or (not black?) first?) (put port (number->string number) (if black? "... " ". ")))
+            (put port (car left) "\n")
+            (loop (cdr left) (if black? (+ number 1) number) (not black?) #f)))
+        (put port (result-text winner) "\n\n")
+        (get-output-string port)))
+
+    ;; What write-game writes, as text.
+    (defun game->pgn (event round white black game moves)
+      (let ((port (open-output-string)))
+        (write-game port event round white black game moves)
+        (get-output-string port)))
+
     ;; `moves` is a list of (uci score depth ms nodes).
     (defun write-game (port event round white black game moves)
       (let ((board (chess:board (car (game-opening game)))) (result (result-text (game-winner game))))
-        (for-each (lambda (t) (put port "[" (car t) " \"" (cdr t) "\"]\n"))
-          (list (cons "Event" event) (cons "Round" round) (cons "White" white) (cons "Black" black)
-            (cons "Result" result) (cons "SetUp" "1") (cons "FEN" (car (game-opening game)))
-            (cons "Termination" (symbol->string (game-reason game)))))
-        (put port "\n")
+        (write-tags port event round white black (game-winner game) (game-reason game) (car (game-opening game)))
         ;; Opening moves have no comment: no engine chose them.
         (let loop ((left (append (map list (cdr (game-opening game))) moves)) (first? #t))
           (unless (null? left)
