@@ -1,3 +1,7 @@
 *.eta linguist-language=Lisp(Eta)
 # Bash on Windows needs these as they are.
 *.sh text eol=lf
+# Linux deploy files must keep LF, even in a Windows checkout.
+deploy/linux/* text eol=lf
+deploy/Caddyfile text eol=lf
+deploy/oauth2-proxy.cfg text eol=lf

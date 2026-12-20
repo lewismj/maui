@@ -1,0 +1,24 @@
+;;; tools/admin.eta -- Name an admin of the hosted site, or give one a new
+;;; password, beside a running Maui (deploy/*/create-admin.*): it loads only
+;;; the admins file's code, so it needs nothing that Maui has open.
+;;;
+;;;   etai --path <src;modules;stdlib> tools/admin.eta -- NAME ADMINS-FILE
+;;;
+;;; The password is read twice from the input, one line each.
+
+(module maui.tools.admin
+  (import std.core std.io std.os actor.access)
+  (begin
+
+    ;; Without the carriage return Windows ends a line with.
+    (defun line-of (line)
+      (let ((n (if (string? line) (string-length line) 0)))
+        (if (and (> n 0) (string=? "\r" (substring line (- n 1) n))) (substring line 0 (- n 1)) line)))
+
+    (defun main ()
+      (let ((args (os:command-line-arguments)))
+        (unless (= 2 (length args)) (error "give the admin's name and the admins file"))
+        (let* ((first (line-of (read-line))) (second (line-of (read-line))))
+          (unless (and first (equal? first second)) (error "the two passwords differ"))
+          (admin-set! (cadr args) (car args) first)
+          (println (string-append (car args) " is an admin, in " (cadr args))))))))

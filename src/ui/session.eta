@@ -1028,12 +1028,14 @@
     (define facts-ms 5000)
     (define everyone-ms 2000)
 
-    ;; A page turned away for being one watcher too many ends soon after it
-    ;; has said so, to free its place.
+    ;; A page turned away for being one watcher too many closes soon after it
+    ;; has said so, with that message (ui:end-page), to free its place.
     (define busy-ms 3000)
 
     (defun session-tick! (s)
-      (when (and (ui:get s 'busy) (> (- (time:monotonic-ms) (ui:get s 'busy)) busy-ms)) (exit (self) 'busy))
+      (when (and (ui:get s 'busy) (not (ui:get s 'ended #f)) (> (- (time:monotonic-ms) (ui:get s 'busy)) busy-ms))
+        (ui:set! s 'ended #t)
+        (ui:end-page "Maui is busy. Try again in a few minutes."))
       (when (> (time:monotonic-ms) (ui:get s 'message-ends)) (clear-messages! s))
       (replay-tick! s)
       ;; Between runs the file is left alone, for the command line.

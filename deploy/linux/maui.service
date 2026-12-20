@@ -1,0 +1,28 @@
+# systemd unit for Maui's hosted service. Install:
+#   sudo cp maui.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now maui
+# Adjust the paths and the user to where Maui is and who runs it.
+[Unit]
+Description=Maui, chess engine testing
+After=network-online.target mongod.service
+Wants=network-online.target
+
+[Service]
+User=maui
+Environment=MAUI_ENV=/opt/maui/deploy/linux/maui.env
+# Eta keeps the app's address and token under the home folder.
+Environment=HOME=/var/lib/maui
+ExecStart=/opt/maui/deploy/linux/start.sh --foreground
+Restart=on-failure
+RestartSec=5
+# Runs stop where they are, and carry on at the next start.
+KillMode=control-group
+TimeoutStopSec=20
+NoNewPrivileges=true
+ProtectSystem=strict
+# Eta compiles into the code's .eta folder.
+ReadWritePaths=/var/lib/maui /opt/maui/.eta
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,43 @@
+;;; tests/data/mongo.test.eta -- Making the MongoDB database ready, against a
+;;; MongoDB on this machine (mongodb://localhost:27017/, or MAUI_TEST_MONGO_URI)
+;;; in a database of its own, which it removes. Without one, it passes and
+;;; says it was not tried.
+
+(module maui.mongo.tests
+  (import std.test std.core std.collections std.os db.mongodb data.mongo)
+  (begin
+
+    (define uri (or (os:getenv "MAUI_TEST_MONGO_URI") "mongodb://localhost:27017/"))
+    (define db "maui_setup_tests")
+
+    (define reachable?
+      (let ((r (catch (mongo:with-client uri (lambda (c) (mongo:ping c)) '((server-selection-timeout-ms . 1500))))))
+        (eq? r #t)))
+
+    (define test-setup
+      (make-test "setup makes the collections and indexes, and changes nothing the second time"
+        (lambda ()
+          (if (not reachable?)
+            (begin (display "  (no MongoDB here: not tried)\n") (assert-true #t))
+            (mongo:with-client uri
+              (lambda (client)
+                (mongo:command client db '(("dropDatabase" . 1)))
+                ;; One collection there already, as made by hand.
+                (mongo:command client db '(("create" . "sprt")))
+                (let ((first (mongo-setup! uri db)) (second (mongo-setup! uri db)))
+                  (assert-equal '(("sprt" . #f) ("spsa" . #t) ("tournament" . #t) ("users" . #t) ("configuration" . #t)) first)
+                  (assert-equal (map (lambda (c) (cons (car c) #f)) first) second)
+                  (assert-equal '("configuration" "spsa" "sprt" "tournament" "users") (sort-strings (mongo:list-collections client db))))
+                (mongo:command client db '(("dropDatabase" . 1)))))))))
+
+    (define test-no-uri
+      (make-test "setup without a connection string says what to set"
+        (lambda ()
+          (let ((r (catch (mongo-setup! "" db))))
+            (assert-true (pair? r))))))
+
+    (defun sort-strings (xs)
+      (foldl (lambda (sorted x) (let ins ((s sorted)) (cond ((null? s) (list x)) ((string<? x (car s)) (cons x s)) (else (cons (car s) (ins (cdr s)))))))
+        '() xs))
+
+    (print-tap (run (make-group "mongo" (list test-setup test-no-uri))))))

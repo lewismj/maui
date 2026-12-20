@@ -16,12 +16,15 @@
 ;;;                                many people at once, behind a sign-in proxy
 ;;;   eta run -- admin --name NAME [--admins FILE]   name an admin, or give
 ;;;                                them a new password (asked for, twice)
+;;;   eta run -- setup [--mongo-db maui]   make the MongoDB database ready:
+;;;                                its collections and indexes. The connection
+;;;                                string is taken from MAUI_MONGO_URI
 ;;;   eta run -- help              every option
 
 (module maui
   (import std.core std.collections std.args std.fs std.io std.regex std.time common.core.text
     domain.sprt domain.spsa domain.match domain.clock domain.adjudicate actor.engine actor.game actor.jobs
-    actor.access actor.machines actor.run actor.worker data.store data.pgn ui.shell)
+    std.os data.mongo actor.access actor.machines actor.run actor.worker data.store data.pgn ui.shell)
   (begin
 
     (define specs
@@ -55,6 +58,7 @@
         (admins (--admins) string "maui.admins" ((help . "serve, admin: the file naming the admins, with their password hashes")))
         (pages (--max-pages) int 200 ((help . "serve: the most pages open at once; watchers may have 60% of them")))
         (name (--name) string #f ((help . "admin: the person, as the sign-in proxy names them")))
+        (mongo-db (--mongo-db) string "maui" ((help . "setup: the MongoDB database; the connection string is in MAUI_MONGO_URI")))
         (pgn (--out) string #f ((help . "export: the file to write")))
         (full (--no-adjudication) flag)
         (help (--help -h) flag)))
@@ -291,7 +295,22 @@
         (say "Wrote " (export-run! conn (of run 'id) (string-append "Maui run " number) (lambda (pair) (side-names (of run 'config) pair)) path)
           " games to " path)))
 
-    (define jobs-known '("sprt" "spsa" "match" "resume" "runs" "export" "worker" "serve" "admin"))
+    (define jobs-known '("sprt" "spsa" "match" "resume" "runs" "export" "worker" "serve" "admin" "setup"))
+
+    ;; Make the MongoDB database ready, and say what was done.
+    (defun setup-mongo (opts)
+      (let ((db (args:get opts 'mongo-db)))
+        (for-each
+          (lambda (r) (say "  " (car r) (if (cdr r) ": created" ": there already")))
+          (begin (say "MongoDB database " db ":") (mongo-setup! (os:getenv "MAUI_MONGO_URI") db)))
+        (say "Ready.")))
+
+    ;; A line typed or piped in, without the carriage return Windows ends it
+    ;; with; #f at the end of the input.
+    (defun line-of (line)
+      (if (and (string? line) (> (string-length line) 0) (string=? "\r" (substring line (- (string-length line) 1) (string-length line))))
+        (substring line 0 (- (string-length line) 1))
+        line))
 
     ;; Name an admin in the admins file, with a password typed twice. The
     ;; terminal shows what is typed: run it where nobody is looking.
@@ -299,9 +318,9 @@
       (let ((name (args:get opts 'name)) (path (full-path (args:get opts 'admins))))
         (unless name (error "admin: give --name, as the sign-in proxy names the person"))
         (out "Admin password for ") (out name) (out " (at least 12 characters): ")
-        (let ((first (read-line)))
+        (let ((first (line-of (read-line))))
           (out "Again: ")
-          (let ((second (read-line)))
+          (let ((second (line-of (read-line))))
             (unless (and first (equal? first second)) (error "the two passwords differ"))
             (admin-set! path name first)
             (say name " is an admin, in " path)))))
@@ -323,6 +342,7 @@
            (error (string-append "unknown command " job ": use " (join-with jobs-known ", "))))
           ((string=? job "worker") (work opts))
           ((string=? job "admin") (name-admin opts))
+          ((string=? job "setup") (setup-mongo opts))
           ((string=? job "serve")
            (serve-maui (full-path (args:get opts 'db)) (args:get opts 'port) (args:get opts 'user-header)
              (full-path (args:get opts 'admins)) (args:get opts 'pages)))

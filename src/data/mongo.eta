@@ -1,0 +1,49 @@
+;;; data/mongo.eta -- Making Maui's MongoDB database ready: its
+;;; collections and their indexes. Safe to run again and again: what is there
+;;; already is left as it is, so the start scripts run it every time.
+;;;
+;;; The connection string, with its user name and password, comes from the
+;;; environment (MAUI_MONGO_URI), never from the command line, where every
+;;; user of the machine could read it.
+;;;
+;;; Collections:
+;;;   sprt, spsa, tournament   runs of each kind (a match is a tournament): a
+;;;                            document per run and one per pair; at most one
+;;;                            of each pair
+;;;   users                    people who asked to use the site; one each
+;;;   configuration            settings by name, the database version, and
+;;;                            the audit log
+
+(module data.mongo
+  (import std.core std.collections db.mongodb)
+  (export mongo-setup! mongo-collections)
+  (begin
+
+    ;; (name (index-keys unique?) ...)
+    (define mongo-collections
+      (list
+        (list "sprt" (list '(("run" . 1) ("pair" . 1)) #t))
+        (list "spsa" (list '(("run" . 1) ("pair" . 1)) #t))
+        (list "tournament" (list '(("run" . 1) ("pair" . 1)) #t))
+        (list "users" (list '(("person" . 1)) #t))
+        (list "configuration" (list '(("name" . 1)) #t) (list '(("kind" . 1) ("happened" . -1)) #f))))
+
+    ;; Make database `db` ready at `uri`. Returns ((collection . made?) ...):
+    ;; made? is #t for one created now, #f for one that was there.
+    (defun mongo-setup! (uri db)
+      (unless (and (string? uri) (> (string-length uri) 0)) (error "no MongoDB connection string: set MAUI_MONGO_URI"))
+      (mongo:with-client uri
+        (lambda (client)
+          (mongo:ping client)
+          (let ((there (mongo:list-collections client db)))
+            (map
+              (lambda (spec)
+                (let* ((name (car spec)) (made (not (member name there))))
+                  (when made (mongo:command client db (list (cons "create" name))))
+                  (for-each
+                    (lambda (index)
+                      (mongo:create-index! (mongo:collection client db name) (car index) (list (cons 'unique (cadr index)))))
+                    (cdr spec))
+                  (cons name made)))
+              mongo-collections)))
+        '((app-name . "maui") (server-selection-timeout-ms . 5000))))))
