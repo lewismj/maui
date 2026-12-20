@@ -109,9 +109,9 @@
     ;; Engine figures cost a query, so they are read at most this often.
     (define stats-ms 2000)
 
-    (defun play-job (owner conn id config key-path machines)
+    (defun play-job (owner conn id config key-path machines more)
         (let ((r (catch
-                   (let* ((id (or id (create-run! conn config (config-title config))))
+                   (let* ((id (or id (apply create-run! conn config (config-title config) more)))
                           (view (run-view conn id))
                           (config (car view))
                           (asked (vector (time:monotonic-ms))))
@@ -130,12 +130,13 @@
 
     ;; Play a new run of `config`, or carry on with run `id`, with the database
     ;; `conn`; `machines` are the others to play on, with the key at `key-path`.
+    ;; `more` may give a new run's owner and whether it is private.
     ;; Returns the job's actor.
-    (defun start-job! (conn id config key-path machines)
+    (defun start-job! (conn id config key-path machines . more)
       (let ((owner (self)))
         (spawn
           (lambda ()
-            (let ((r (catch (play-job owner conn id config key-path machines))))
+            (let ((r (catch (play-job owner conn id config key-path machines more))))
               (send owner
                 (if (and (pair? r) (or (eq? (car r) 'job-ended) (eq? (car r) 'job-failed)))
                   r

@@ -9,7 +9,7 @@
 
 (module actor.match
   (import std.core std.collections std.actor std.time common.core.text domain.adjudicate actor.engine actor.game)
-  (export make-pair make-place here play-for! run-pairs! pair-score pair-wins-less-losses)
+  (export make-pair make-place place-name place-games here play-for! run-pairs! lent-places pair-score pair-wins-less-losses)
   (begin
 
     ;; A pair to play, as plain data. `a` and `b` are engine specs; `a` has
@@ -124,6 +124,17 @@
     (defun start-pair! (place id pair)
       (let ((pid (catch ((caddr place) id pair)))) (and (pid? pid) (list id pid (monitor pid) pair place))))
 
+    ;; --- lent places ----------------------------------------------------
+    ;;
+    ;; When several runs share the places, a lender decides which run may
+    ;; start a pair where (domain/slots.eta). The run says whether it has a
+    ;; pair ready, (ready! bool); the lender sends ('slot place-name) for each
+    ;; pair it may start; the run gives the slot back when the pair ends,
+    ;; (release! place-name), and says when it loses a place, (lost! place-name).
+
+    (defun lent-places (places ready! release! lost!) (list 'lent places ready! release! lost!))
+    (defun lent? (places) (and (pair? places) (eq? 'lent (car places))))
+
     ;; Play pairs at `places`, coordinated by the calling actor.
     ;;   (next-pair id)          the pair numbered `id` (from 0); #f: no more;
     ;;                         'skip: this one has been played already
@@ -136,31 +147,76 @@
     ;; that fails for a reason other than an engine's play is tried again; if
     ;; it keeps failing, all is stopped and the error raised. The pairs of a
     ;; place that goes away are played at the others.
+    ;; `places` may be lent-places: then a pair starts only on a slot lent.
     (defun run-pairs! (places next-pair on-first on-pair stop?)
+      (if (lent? places)
+        (let* ((lender (cdr places))
+               (release! (caddr lender))
+               ;; slots lent and not yet used, by place name; what the lender
+               ;; was last told about being ready
+               (lent (vector '() 'unknown))
+               (r (catch (pairs-loop (car lender) next-pair on-first on-pair stop? lent (cadr lender) release! (list-ref lender 3)))))
+          (for-each release! (vector-ref lent 0))
+          (vector-set! lent 0 '())
+          (if (and (pair? r) (eq? (car r) 'runtime-error)) (raise r) r))
+        (pairs-loop places next-pair on-first on-pair stop? #f #f #f #f)))
+
+    ;; A place lent and still usable, taken from those lent; or #f. Slots at
+    ;; places since lost are given back.
+    (defun take-lent! (lent places release!)
+      (let loop ()
+        (let ((names (vector-ref lent 0)))
+          (if (null? names)
+            #f
+            (let ((found (filter (lambda (p) (equal? (place-name p) (car names))) places)))
+              (vector-set! lent 0 (cdr names))
+              (if (pair? found) (car found) (begin (release! (car names)) (loop))))))))
+
+    (defun put-back! (lent place) (vector-set! lent 0 (cons (place-name place) (vector-ref lent 0))))
+
+    (defun pairs-loop (places next-pair on-first on-pair stop? lent ready! release! lost!)
       ;; `again` has the pairs to start before any new one, as (id . pair).
       (let loop ((id 0) (more? #t) (again '()) (actives '()) (places places) (tries (hash-map)))
-        (let ((free (free-place places actives)))
+        (when lent
+          (let ((ready (and (pair? places) (or more? (pair? again)))))
+            (unless (eq? ready (vector-ref lent 1))
+              (vector-set! lent 1 ready)
+              (ready! ready))
+            ;; Nothing more to start: what was lent goes back.
+            (unless ready
+              (for-each release! (vector-ref lent 0))
+              (vector-set! lent 0 '()))))
+        (let* ((free (if lent (take-lent! lent places release!) (free-place places actives)))
+               (unused! (lambda () (when (and lent free) (put-back! lent free)))))
           (cond
-            ((stop?) (stop-all! actives) 'stopped)
+            ((stop?) (unused!) (stop-all! actives) 'stopped)
             ((and free (pair? again))
              (let ((active (start-pair! free (car (car again)) (cdr (car again)))))
                (if active
                  (loop id more? (cdr again) (cons active actives) places tries)
-                 (loop id more? again actives (drop-place free places) tries))))
-            ((and more? (null? again) (or free (null? places)))
+                 (begin
+                   (when lent (release! (place-name free)) (lost! (place-name free)))
+                   (loop id more? again actives (drop-place free places) tries)))))
+            ((and more? (null? again) (or free (and (not lent) (null? places))))
+             (unused!)
              (let ((pair (next-pair id)))
                (cond ((not pair) (loop id #f again actives places tries))
                  ((eq? pair 'skip) (loop (+ id 1) #t again actives places tries))
                  (else (loop (+ id 1) #t (list (cons id pair)) actives places tries)))))
-            ((and (null? actives) (pair? again))
+            ((and (null? actives) (or (and (pair? again) (or (not lent) (null? places))) (and lent more? (null? places))))
+             (unused!)
              (error "no machine is left to play on; the finished pairs are saved, and the run can be resumed"))
-            ((null? actives) 'done)
+            ((and (null? actives) (null? again) (not (and lent more?))) (unused!) 'done)
             (else
+              (unused!)
               (let* ((m (receive-after 500))
                      (kind (and (pair? m) (car m)))
-                     (active (cond ((eq? kind 'DOWN) (by (cadr m) 2 actives)) (kind (by (cadr m) 0 actives)) (else #f))))
+                     (active (cond ((eq? kind 'DOWN) (by (cadr m) 2 actives)) ((eq? kind 'slot) #f) (kind (by (cadr m) 0 actives)) (else #f))))
                 (cond
                   ((eq? m 'stop) (stop-all! actives) 'stopped)
+                  ((and lent (eq? kind 'slot))
+                   (vector-set! lent 0 (append (vector-ref lent 0) (list (cadr m))))
+                   (loop id more? again actives places tries))
                   ((not active) (loop id more? again actives places tries))
                   ((eq? kind 'pair-game)
                    (on-first (car active) (caddr m))
@@ -169,15 +225,19 @@
                      places tries))
                   ((eq? kind 'pair-played)
                    (demonitor (caddr active) #t)
+                   (when lent (release! (place-name (list-ref active 4))))
                    (let ((left (without active actives)))
                      (if (on-pair (car active) (caddr m))
                        (begin (stop-all! left) 'ended)
                        (loop id more? again left places tries))))
                   (else
                     (demonitor (caddr active) #t)
+                    (when lent (release! (place-name (list-ref active 4))))
                     (let* ((left (without active actives)) (again (cons (cons (car active) (list-ref active 3)) again)))
                       (if (and (eq? kind 'DOWN) (eq? 'noconnection (list-ref m 4)))
-                        (loop id more? again left (drop-place (list-ref active 4) places) tries)
+                        (begin
+                          (when lent (lost! (place-name (list-ref active 4))))
+                          (loop id more? again left (drop-place (list-ref active 4) places) tries))
                         (let ((n (+ 1 (hash-map-ref tries (car active) 0)))
                               (problem (if (eq? kind 'pair-failed) (caddr m) "a game's actor ended unexpectedly")))
                           (if (>= n max-tries)

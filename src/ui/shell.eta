@@ -2,8 +2,8 @@
 ;;; matches, Compute and Database. Opening one shows its page, with a way back home.
 
 (module ui.shell
-  (import std.core std.collections std.ui actor.run ui.session ui.setup ui.games ui.results ui.picker ui.saver ui.compute ui.database)
-  (export run-maui maui-view)
+  (import std.core std.collections std.ui actor.run actor.service ui.session ui.setup ui.games ui.results ui.picker ui.saver ui.compute ui.database ui.everyone)
+  (export run-maui serve-maui maui-view)
   (begin
 
     ;; (kind title about icon)
@@ -21,6 +21,9 @@
         (list "compute" "Compute"
           "How many games may play at once, each engine's threads and hash, and what every actor is doing."
           "cpu")
+        (list "everyone" "Everyone"
+          "Everyone's runs: those playing, waiting and finished, and how each is going."
+          "network")
         (list "database" "Database"
           "Where runs are kept, how much memory and how many threads that may use, and where downloads go."
           "database")))
@@ -32,7 +35,8 @@
       (ui:set! s 'picker #f)
       (ui:set! s 'saver #f)
       (ui:set! s 'page page)
-      (when (string=? page "database") (read-facts! s)))
+      (when (string=? page "database") (read-facts! s))
+      (when (string=? page "everyone") (refresh-everyone! s)))
 
     (define card-width 340)
 
@@ -46,6 +50,10 @@
         (ui:column 'width (+ card-width 12 card-width 12 card-width)
           (ui:heading "Maui")
           (ui:text "Test and tune chess engines" 'muted #t)
+          (let ((who (ui:get s 'who)))
+            (cond ((not who) #f)
+              ((string=? who "") (ui:text "Watching, not signed in" 'muted #t))
+              (else (ui:text (string-append "Signed in as " who) 'muted #t))))
           (ui:row 'flex 0 (map (lambda (sec) (card s sec)) (take 3 sections)))
           (ui:divider)
           (ui:row 'flex 0 (map (lambda (sec) (card s sec)) (drop 3 sections)))
@@ -57,6 +65,7 @@
           (ui:button "\x2190;" 'variant "highlight" 'on-click (lambda (ev) (open-page! s "home")))
           (ui:heading (cadr (section kind))))
         (cond ((string=? kind "compute") (compute-view s))
+          ((string=? kind "everyone") (everyone-view s))
           ((string=? kind "database") (database-view s))
           (else
             (ui:row
@@ -94,4 +103,20 @@
       (let ((s (session-state db)))
         (start-session! s)
         (ui:run maui-view s 'on-tick session-tick! 'tick-ms 100)
-        (end-session! s)))))
+        (end-session! s)))
+
+    ;; Hosted (docs/plan/hosting_plan.md): many people in one process, each
+    ;; browser tab with its own state and actor, and the runs in the service,
+    ;; so they carry on when their page closes. `user-header` names the
+    ;; request header in which a proxy in front gives the signed-in person; ""
+    ;; for none.
+    (defun serve-maui (db port user-header)
+      (start-service! db (list (cons 'hosted #t)))
+      (ui:serve maui-view
+        (lambda (who)
+          (let ((s (session-state db)))
+            (ui:set! s 'who (or (hash-map-ref who "user" #f) ""))
+            (start-session! s)
+            s))
+        'id "eta.app.maui.serve" 'port port 'user-header user-header
+        'on-tick session-tick! 'tick-ms 100))))

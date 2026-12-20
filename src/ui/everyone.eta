@@ -1,0 +1,64 @@
+;;; ui/everyone.eta -- The Everyone page: the runs of everyone that this page
+;;; may see, playing, waiting and finished, with their owners; and the one
+;;; opened, with its results so far. Nothing here changes a run.
+
+(module ui.everyone
+  (import std.core std.collections std.ui common.core.text actor.run maui.ui ui.session ui.results)
+  (export everyone-view)
+  (begin
+
+    (defun of (alist key) (assoc-ref key alist))
+
+    (defun owner-text (owner) (if (or (not owner) (string=? owner "")) "this machine" owner))
+
+    (defun state-text (r) (or (of r 'state) (status-text (of r 'status))))
+
+    (defun runs-list (s rows)
+      (let ((open (ui:get s 'everyone-run)))
+        (maui:list '(("Run" "left") ("Owner" "left") ("Kind" "left") ("Games" "right") ("State" "left") ("Engines" "wide"))
+          (map
+            (lambda (r)
+              (list (number->string (of r 'id)) (owner-text (of r 'owner)) (kind-title (of r 'kind))
+                (number->string (of r 'games)) (state-text r) (of r 'title)))
+            rows)
+          'title "Everyone's runs"
+          'selected (and open (index-of (car open) (map (lambda (r) (of r 'id)) rows) 0))
+          'on-select (lambda (i) (open-everyone! s (of (list-ref rows i) 'id)))
+          'max-height 700)))
+
+    (defun index-of (x xs i) (cond ((null? xs) #f) ((equal? x (car xs)) i) (else (index-of x (cdr xs) (+ i 1)))))
+
+    ;; A run as run-view gives it: (config status summary history engines).
+    (defun run-panel (s id v rows)
+      (let* ((config (car v)) (summary (caddr v)) (row (filter (lambda (r) (equal? id (of r 'id))) rows))
+             (p (run-progress (hash-map 'config config 'summary summary)))
+             (done (cadr p)) (total (caddr p)))
+        (ui:panel 'title (string-append "Run " (number->string id))
+          (ui:text (config-title config))
+          (ui:text (string-append "Owner: " (owner-text (and (pair? row) (of (car row) 'owner)))) 'muted #t)
+          (ui:progress (if (pair? row) (state-text (car row)) (status-text (cadr v)))
+            'value (if (> total 0) (/ (* 1.0 done) total) 0)
+            'detail (string-append (number->string done) " / " (number->string total) " " (if (string=? (car p) "Games") "games" "pairs")))
+          (ui:row 'flex 0
+            (ui:stat "Games" (of summary 'games) 'format "int")
+            (if (of summary 'wdl)
+              (ui:stat "Wins / draws / losses" (join-with (map number->string (of summary 'wdl)) " / "))
+              #f)
+            (if (of summary 'llr)
+              (ui:stat "LLR" (fixed (of summary 'llr) 2))
+              #f)
+            (if (of summary 'elo)
+              (ui:stat "Elo" (plus-minus (of summary 'elo)))
+              #f)))))
+
+    (defun everyone-view (s)
+      (let ((rows (everyone-rows s)) (open (ui:get s 'everyone-run)))
+        (ui:row
+          (ui:column
+            (if (null? rows)
+              (ui:panel 'title "Everyone's runs" (ui:text "No runs yet." 'muted #t))
+              (runs-list s rows)))
+          (ui:column 'width 520
+            (if open
+              (run-panel s (car open) (cdr open) rows)
+              (ui:panel 'title "A run" (ui:text "Choose a run to see how it is going." 'muted #t)))))))))

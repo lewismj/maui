@@ -3,7 +3,7 @@
 
 (module maui.worker.tests
   (import std.test std.core std.collections std.actor std.actor.node std.actor.agent std.digest std.os std.process std.fs common.core.text
-    chess.rules domain.sprt domain.clock domain.adjudicate actor.engine actor.jobs actor.machines actor.match)
+    chess.rules domain.sprt domain.clock domain.adjudicate actor.engine actor.jobs actor.machines actor.match actor.service data.store std.time)
   (begin
 
     (define on-windows? (if (os:getenv "SystemRoot") #t #f))
@@ -108,7 +108,38 @@
                              never))))
             (assert-equal "no machine is left to play on; the finished pairs are saved, and the run can be resumed" (error-text r))))))
 
-    (define suite (make-group "worker" (list test-refused test-guarded test-lost test-none)))
+    ;; The same through Maui's service, where the places are lent a pair at a
+    ;; time: losing a worker during the run loses no pair and counts none twice.
+    (define test-lost-lent
+      (make-test "through the service, a run goes on when a machine is lost, and plays every pair once"
+        (lambda ()
+          (let* ((three (start-worker! 2))
+                 (db (fs:path-join dir "lent.duckdb"))
+                 (conn (store-remote))
+                 (wait-for (lambda (seconds done?)
+                             (let ((end (+ (time:monotonic-ms) (* 1000 seconds))))
+                               (let loop () (cond ((done?) #t) ((> (time:monotonic-ms) end) #f) (else (time:sleep-ms 100) (loop))))))))
+            (service-end!)
+            (for-each (lambda (f) (when (file-exists? f) (fs:delete-file f))) (list db (string-append db ".wal")))
+            (start-service! db (list (cons 'hosted #t)))
+            (store-set-setting! conn "compute" (list '(games . 1) '(threads . 1) '(hash . 16) (cons 'machines (list (cons (cdr three) 2)))))
+            (service-call 'start
+              (list '(kind . "match") '(id . #f) (cons 'key-path key-path) (cons 'machines (list (cons (cdr three) 2))) '(owner . "ann") '(private . #f)
+                (cons 'config
+                  (list '(kind . "match") '(tc . "20+1") '(margin . 0) (cons 'rules default-rules) '(book . #f) '(seed . 1) '(at-once . 1)
+                    (cons 'engines (list (make-spec "a" engine '(("Hash" . "16"))) (make-spec "b" engine '(("Hash" . "16")))))
+                    '(format . "gauntlet") '(rounds . 8)))))
+            (let* ((playing (lambda () (let ((p (catch (service-call 'playing)))) (if (list? p) p '()))))
+                   (id (begin (wait-for 60 (lambda () (and (pair? (playing)) (assoc-ref 'id (car (playing)))))) (assoc-ref 'id (car (playing))))))
+              (assert-true (wait-for 60 (lambda () (>= (length (store-results conn id)) 2))))
+              (process:kill (car three))
+              (assert-true (wait-for 180 (lambda () (null? (playing)))) "the run ended")
+              (assert-equal "done" (assoc-ref 'status (store-run conn id)))
+              (assert-equal 8 (length (store-results conn id)))
+              (assert-equal 16 (length (store-games conn id))))
+            (service-end!)))))
+
+    (define suite (make-group "worker" (list test-refused test-guarded test-lost test-none test-lost-lent)))
     (print-tap (run suite))
     (process:kill (car one))
     (process:kill (car two))))

@@ -2,19 +2,26 @@
 ;;;
 ;;; A pair is written in one transaction when it finishes, with a row in pairs;
 ;;; in a match each game is, and the second brings that row. So a crash loses
-;;; only what was being played. DuckDB lets one process at a time open the file;
-;;; its actors may share a connection, which takes one statement at a time. Only
-;;; the actor playing a run may then use transactions.
+;;; only what was being played, and a pair is never saved twice.
+;;;
+;;; DuckDB lets a process open a file only once. The command line opens it
+;;; itself; the app has one actor that does (actor/service.eta), and everyone
+;;; else passes the service's name in place of a connection: each call is then
+;;; done whole by the service, so transactions never interleave.
+;;;
+;;; The file says which version of its tables it has. An older one is copied
+;;; beside itself, then brought up to date in one transaction.
 
 (module data.store
-  (import std.core std.collections std.regex std.time db.duckdb actor.game)
-  (export store-open store-close!
-    store-new-run! store-delete-run! store-finish-run! store-run store-runs store-last-run
+  (import std.core std.collections std.actor std.regex std.time db.duckdb actor.game)
+  (export store-open store-close! store-recover! store-remote store-remote? store-apply store-backup!
+    store-new-run! store-delete-run! store-finish-run! store-run store-runs store-last-run store-set-private! store-playing
     store-add-pair! store-add-game! store-results store-halves store-spsa-state store-spsa-history
     store-setting store-set-setting! store-limits store-limit! store-facts store-ours?
-    store-games store-game store-moves store-engine-stats store-find-games)
+    store-games store-game store-moves store-engine-stats store-find-games store-version)
   (begin
 
+    ;; Version 0, as Maui 0.1 made it.
     (define schema
       '("create table if not exists runs (id integer primary key, started varchar, kind varchar, status varchar, title varchar, config varchar, files varchar)"
         "create table if not exists pairs (run integer, pair integer, finished integer, spsa varchar, primary key (run, pair))"
@@ -24,13 +31,53 @@
         ;; mover's side.
         "create table if not exists moves (run integer, pair integer, game integer, ply integer, by_first boolean, uci varchar, cp integer, mate integer, depth integer, ms integer, nodes bigint)"))
 
+    ;; Each step takes the file from one version to the next. Never change a
+    ;; step once released: add another.
+    (define migrations
+      (list
+        ;; 1: runs have an owner ("" on your own machine) and may be private.
+        '("alter table runs add column owner varchar default ''"
+          "alter table runs add column private boolean default false")))
+
+    (define store-version (length migrations))
+
     (defun store-open (path)
       (let ((conn (catch (duckdb:open path))))
         (unless (number? conn)
           (error (string-append "could not open " path " (is another Maui using it?): " (caddr conn))))
-        (for-each (lambda (sql) (duckdb:exec conn sql)) schema)
-        (for-each (lambda (l) (limit! conn (car l) (cdr l))) (store-limits conn))
+        (let ((r (catch
+                   (begin
+                     (for-each (lambda (sql) (duckdb:exec conn sql)) schema)
+                     (migrate! conn path)
+                     (for-each (lambda (l) (limit! conn (car l) (cdr l))) (%store-limits conn))
+                     'ok))))
+          (unless (eq? r 'ok) (catch (duckdb:close! conn)) (raise r)))
         conn))
+
+    (defun migrate! (conn path)
+      (let ((v (%store-setting conn "schema" 0)))
+        (when (> v store-version)
+          (error (string-append path " was made by a newer Maui (version " (number->string v) " of its tables)")))
+        (when (< v store-version)
+          (when (> (cell (one conn "select count(*) as n from runs" '()) 'n) 0)
+            (store-backup! conn (string-append path ".v" (number->string v) ".backup")))
+          (transact! conn
+            (lambda ()
+              (for-each (lambda (step) (for-each (lambda (sql) (duckdb:exec conn sql)) step)) (drop v migrations))
+              (%store-set-setting! conn "schema" store-version))))))
+
+    ;; Copy the whole database, open as it is, to a new file at `dest`.
+    (defun store-backup! (conn dest)
+      (when (file-exists? dest) (error (string-append dest " exists already")))
+      (let ((name (cell (one conn "select current_database() as d" '()) 'd)))
+        (duckdb:exec conn "checkpoint")
+        (duckdb:exec conn (string-append "attach '" (quoted dest) "' as maui_backup"))
+        (let ((r (catch (begin (duckdb:exec conn (string-append "copy from database \"" name "\" to maui_backup")) 'ok))))
+          (catch (duckdb:exec conn "detach maui_backup"))
+          (unless (eq? r 'ok) (raise r)))
+        dest))
+
+    (defun quoted (text) (regex:replace "'" text "''"))
 
     ;; Whether the file at `path` is one of Maui's, or has nothing in it yet:
     ;; opening another program's would add tables to it.
@@ -41,29 +88,93 @@
           (duckdb:close! conn)
           (or (null? r) (and (member "runs" r) (member "pairs" r) (member "moves" r) #t)))))
 
+    ;; --- through the service -------------------------------------------
+
+    ;; What is passed in place of a connection: the service's registered name.
+    (define store-service 'maui-service)
+    (defun store-remote () store-service)
+    (defun store-remote? (conn) (symbol? conn))
+
+    ;; Long enough for exporting a large run.
+    (define remote-ms 600000)
+
+    (defun remote-call (name op args)
+      (let ((pid (whereis name)))
+        (unless pid (error "Maui's service is not running"))
+        (let* ((ref (monitor pid))
+               (m (begin
+                    (send pid (list 'store (self) ref op args))
+                    (receive-match
+                      (lambda (m)
+                        (and (pair? m) (pair? (cdr m)) (equal? (cadr m) ref) (or (eq? (car m) 'store-reply) (eq? (car m) 'DOWN))))
+                      remote-ms))))
+          (demonitor ref #t)
+          (cond ((not m) (error "Maui's service did not answer"))
+            ((eq? (car m) 'DOWN) (error "Maui's service stopped while asked; try again"))
+            ((caddr m) (list-ref m 3))
+            (else (error (list-ref m 3)))))))
+
+    (defun store-do (conn op args)
+      (if (store-remote? conn) (remote-call conn op args) (store-apply conn op args)))
+
+    ;; Do `op` with the real connection: what the service does when asked.
+    (defun store-apply (conn op args)
+      (let ((f (assoc-ref op operations)))
+        (unless f (error (string-append "no such operation: " (symbol->string op))))
+        (apply f conn args)))
+
+    (defun store-new-run! (conn . args) (store-do conn 'new-run args))
+    (defun store-delete-run! (conn . args) (store-do conn 'delete-run args))
+    (defun store-finish-run! (conn . args) (store-do conn 'finish-run args))
+    (defun store-run (conn . args) (store-do conn 'run args))
+    (defun store-runs (conn . args) (store-do conn 'runs args))
+    (defun store-last-run (conn . args) (store-do conn 'last-run args))
+    (defun store-set-private! (conn . args) (store-do conn 'set-private args))
+    (defun store-playing (conn . args) (store-do conn 'playing args))
+    (defun store-add-pair! (conn . args) (store-do conn 'add-pair args))
+    (defun store-add-game! (conn . args) (store-do conn 'add-game args))
+    (defun store-results (conn . args) (store-do conn 'results args))
+    (defun store-halves (conn . args) (store-do conn 'halves args))
+    (defun store-spsa-state (conn . args) (store-do conn 'spsa-state args))
+    (defun store-spsa-history (conn . args) (store-do conn 'spsa-history args))
+    (defun store-setting (conn . args) (store-do conn 'setting args))
+    (defun store-set-setting! (conn . args) (store-do conn 'set-setting args))
+    (defun store-limits (conn . args) (store-do conn 'limits args))
+    (defun store-limit! (conn . args) (store-do conn 'limit args))
+    (defun store-facts (conn . args) (store-do conn 'facts args))
+    (defun store-games (conn . args) (store-do conn 'games args))
+    (defun store-game (conn . args) (store-do conn 'game args))
+    (defun store-moves (conn . args) (store-do conn 'moves args))
+    (defun store-engine-stats (conn . args) (store-do conn 'engine-stats args))
+    (defun store-find-games (conn . args) (store-do conn 'find-games args))
+
     ;; --- limits --------------------------------------------------------
 
     ;; How many threads DuckDB uses, and how many MB of memory at most. Its own
     ;; defaults are the whole machine, which is the engines'.
     (define default-limits '((threads . 2) (memory . 1024)))
-    (defun store-limits (conn) (store-setting conn "database" default-limits))
+    (defun %store-limits (conn) (%store-setting conn "database" default-limits))
 
     (defun limit! (conn key n)
       (duckdb:exec conn
         (if (eq? key 'threads) (string-append "set threads = " (number->string n)) (string-append "set memory_limit = '" (number->string n) "MB'"))))
 
     ;; Change one, now and for later. Returns them all.
-    (defun store-limit! (conn key n)
+    (defun %store-limit! (conn key n)
       (limit! conn key n)
-      (let ((all (map (lambda (l) (if (eq? key (car l)) (cons key n) l)) (store-limits conn))))
-        (store-set-setting! conn "database" all)
+      (let ((all (map (lambda (l) (if (eq? key (car l)) (cons key n) l)) (%store-limits conn))))
+        (%store-set-setting! conn "database" all)
         all))
 
     ;; How much there is, as an alist of runs, games and moves.
-    (defun store-facts (conn)
+    (defun %store-facts (conn)
       (one conn "select (select count(*) from runs) as runs, (select count(*) from games) as games, (select count(*) from moves) as moves" '()))
 
-    (defun store-close! (conn) (duckdb:close! conn))
+    (defun store-close! (conn) (unless (store-remote? conn) (duckdb:close! conn)))
+
+    ;; Undo what a user of the connection that ended in the middle of a
+    ;; transaction left unfinished.
+    (defun store-recover! (conn) (catch (duckdb:exec conn "rollback")) conn)
 
     (defun cell (row name) (assoc-ref name row))
     (defun one (conn sql params) (let ((rows (duckdb:query conn sql params))) (if (null? rows) #f (car rows))))
@@ -73,25 +184,36 @@
     ;; --- settings ------------------------------------------------------
 
     ;; Plain data kept by name; `default` if there is none.
-    (defun store-setting (conn name default)
+    (defun %store-setting (conn name default)
       (let ((row (one conn "select value from settings where name = ?" (list name))))
         (if row (string->datum (cell row 'value)) default)))
 
-    (defun store-set-setting! (conn name value)
+    (defun %store-set-setting! (conn name value)
       (duckdb:query conn "insert or replace into settings values (?, ?)" (list name (datum->text value))))
 
     ;; --- runs ----------------------------------------------------------
 
     ;; `config` and `files` are plain data. Returns the run's number.
-    (defun store-new-run! (conn kind title config files)
-      (let ((id (+ 1 (cell (one conn "select coalesce(max(id), 0) as id from runs" '()) 'id))))
-        (duckdb:query conn "insert into runs values (?, ?, ?, 'running', ?, ?, ?)"
-          (list id (time:format-iso8601-local (time:now-ms)) kind title (datum->text config) (datum->text files)))
+    ;; `owner` is who started it, "" on your own machine; a private run is
+    ;; seen only by them.
+    (defun %store-new-run! (conn kind title config files . more)
+      (let ((id (+ 1 (cell (one conn "select coalesce(max(id), 0) as id from runs" '()) 'id)))
+            (owner (if (pair? more) (car more) ""))
+            (private (and (pair? more) (pair? (cdr more)) (cadr more) #t)))
+        (duckdb:query conn "insert into runs (id, started, kind, status, title, config, files, owner, private) values (?, ?, ?, 'running', ?, ?, ?, ?, ?)"
+          (list id (time:format-iso8601-local (time:now-ms)) kind title (datum->text config) (datum->text files) owner (if private #t #f)))
         id))
+
+    (defun %store-set-private! (conn run private)
+      (duckdb:query conn "update runs set private = ? where id = ?" (list (if private #t #f) run)))
+
+    ;; The runs that were being played when Maui last stopped, oldest first.
+    (defun %store-playing (conn)
+      (map (lambda (r) (cell r 'id)) (duckdb:query conn "select id from runs where status = 'running' order by id" '())))
 
     ;; Another run may be playing, so without a transaction: the run's own row
     ;; goes last, and deleting it again finishes the work.
-    (defun store-delete-run! (conn run)
+    (defun %store-delete-run! (conn run)
       (for-each (lambda (sql) (duckdb:query conn sql (list run)))
         '("delete from moves where run = ?" "delete from games where run = ?"
           "delete from pairs where run = ?" "delete from runs where id = ?")))
@@ -104,12 +226,12 @@
           (catch (duckdb:exec conn "rollback"))
           (raise r))))
 
-    (defun store-finish-run! (conn run status)
+    (defun %store-finish-run! (conn run status)
       (duckdb:query conn "update runs set status = ? where id = ?" (list status run)))
 
     ;; A run as an alist: id, started, kind, status, title, config, files; #f
     ;; if there is none.
-    (defun store-run (conn run)
+    (defun %store-run (conn run)
       (let ((row (one conn "select * from runs where id = ?" (list run))))
         (and row
           (map
@@ -117,7 +239,7 @@
             row))))
 
     ;; The number of the newest run, only an unfinished one if asked; or #f.
-    (defun store-last-run (conn unfinished?)
+    (defun %store-last-run (conn unfinished?)
       (let ((id (cell
                   (one conn
                     (if unfinished?
@@ -127,9 +249,9 @@
                   'id)))
         (and (number? id) id)))
 
-    (defun store-runs (conn)
+    (defun %store-runs (conn)
       (duckdb:query conn
-        "select id, started, kind, status, title, (select count(*) from games where run = id) as games from runs order by id"
+        "select id, started, kind, status, title, owner, private, (select count(*) from games where run = id) as games from runs order by id"
         '()))
 
     ;; --- pairs ---------------------------------------------------------
@@ -173,12 +295,22 @@
           (list run pair n (first-engine-starts? n (game-opening game)) (moves->text (game-moves game))))))
 
     ;; Save a finished pair. `spsa` is plain data to resume tuning from, or #f.
-    (defun store-add-pair! (conn run pair games spsa)
-      (transact! conn
-        (lambda ()
-          (finish-pair! conn run pair spsa)
-          (add-game! conn run pair 1 (car games))
-          (add-game! conn run pair 2 (cadr games)))))
+    ;; Returns #f, saving nothing, if the pair is saved already.
+    (defun %store-add-pair! (conn run pair games spsa)
+      (and (not (saved? conn "pairs" run pair #f))
+        (begin
+          (transact! conn
+            (lambda ()
+              (finish-pair! conn run pair spsa)
+              (add-game! conn run pair 1 (car games))
+              (add-game! conn run pair 2 (cadr games))))
+          #t)))
+
+    (defun saved? (conn table run pair game)
+      (> (cell (one conn (string-append "select count(*) as n from " table " where run = ? and pair = ?" (if game " and game = ?" ""))
+                 (append (list run pair) (if game (list game) '())))
+           'n)
+        0))
 
     (defun finish-pair! (conn run pair spsa)
       (duckdb:query conn
@@ -186,11 +318,15 @@
         (list run pair run (datum->text spsa))))
 
     ;; Save game `n` of a pair by itself; the second finishes the pair.
-    (defun store-add-game! (conn run pair n game)
-      (transact! conn
-        (lambda ()
-          (when (= n 2) (finish-pair! conn run pair #f))
-          (add-game! conn run pair n game))))
+    ;; Returns #f, saving nothing, if it is saved already.
+    (defun %store-add-game! (conn run pair n game)
+      (and (not (saved? conn "games" run pair n))
+        (begin
+          (transact! conn
+            (lambda ()
+              (when (= n 2) (finish-pair! conn run pair #f))
+              (add-game! conn run pair n game)))
+          #t)))
 
     (defun words (text) (if (string=? text "") '() (vector->list (regex:split " " text))))
 
@@ -200,7 +336,7 @@
 
     ;; Finished pairs in the order they finished, as (pair game1 game2), the
     ;; games without their moves.
-    (defun store-results (conn run)
+    (defun %store-results (conn run)
       (let loop ((rows (duckdb:query conn
                          "select g.* from games g join pairs p on g.run = p.run and g.pair = p.pair where g.run = ? order by p.finished, g.game"
                          (list run)))
@@ -211,31 +347,31 @@
             (cons (list (cell (car rows) 'pair) (row->game (car rows)) (row->game (cadr rows))) out)))))
 
     ;; The first games of pairs without their second yet, as ((pair . game) ...).
-    (defun store-halves (conn run)
+    (defun %store-halves (conn run)
       (map (lambda (r) (cons (cell r 'pair) (row->game r)))
         (duckdb:query conn
           "select * from games g where run = ? and not exists (select 1 from pairs p where p.run = g.run and p.pair = g.pair) order by pair"
           (list run))))
 
     ;; What the last finished pair saved, or #f.
-    (defun store-spsa-state (conn run)
+    (defun %store-spsa-state (conn run)
       (let ((row (one conn "select spsa from pairs where run = ? order by finished desc limit 1" (list run))))
         (and row (string->datum (cell row 'spsa)))))
 
     ;; ((pairs . values) ...): the values after that many pairs had finished.
-    (defun store-spsa-history (conn run)
+    (defun %store-spsa-history (conn run)
       (map (lambda (r) (cons (+ 1 (cell r 'finished)) (car (string->datum (cell r 'spsa)))))
         (duckdb:query conn "select finished, spsa from pairs where run = ? order by finished" (list run))))
 
     ;; --- reading games -------------------------------------------------
 
     ;; Every game of a run as (pair number game), without its moves.
-    (defun store-games (conn run)
+    (defun %store-games (conn run)
       (map (lambda (r) (list (cell r 'pair) (cell r 'game) (row->game r)))
         (duckdb:query conn "select * from games where run = ? order by pair, game" (list run))))
 
     ;; One of them, or #f if it is not saved.
-    (defun store-game (conn run pair game)
+    (defun %store-game (conn run pair game)
       (let ((row (one conn "select * from games where run = ? and pair = ? and game = ?" (list run pair game)))) (and row (row->game row))))
 
     ;; Games of one engine, newest first, as (total rows): how many there are, and
@@ -245,7 +381,7 @@
     ;; first engine in some and the second in others, by number. `which` is
     ;; "all", "won", "lost", "drawn" or "faults", those an engine lost by
     ;; misbehaving.
-    (defun store-find-games (conn run turns firsts seconds which limit)
+    (defun %store-find-games (conn run turns firsts seconds which limit)
       (let* ((kind (string-append "pair % " (number->string turns)))
              (rows
                (duckdb:query conn
@@ -271,7 +407,7 @@
     (defun number-or-false (x) (and (number? x) x))
 
     ;; The moves of one game, as the game had them: (uci score depth ms nodes).
-    (defun store-moves (conn run pair game)
+    (defun %store-moves (conn run pair game)
       (map
         (lambda (r)
           (list (cell r 'uci)
@@ -290,9 +426,19 @@
     ;; (averages a move); and nps. Pairs take turns with as many kinds of pair
     ;; as `firsts` and `seconds` have numbers: those of the engine that has
     ;; white in game 1, and of the other.
-    (defun store-engine-stats (conn run firsts seconds)
+    (defun %store-engine-stats (conn run firsts seconds)
       (duckdb:query conn
         (string-append
           "select (case when by_first then " (numbers firsts) " else " (numbers seconds) " end)[1 + pair % " (number->string (length firsts))
           "] as engine, count(*) as moves, avg(depth) as depth, avg(ms) as ms, 1000.0 * sum(nodes)::double / nullif(sum(ms) filter (nodes is not null), 0)::double as nps from moves where run = ? group by engine order by engine")
-        (list run)))))
+        (list run)))
+
+    (define operations
+      (list (cons 'new-run %store-new-run!) (cons 'delete-run %store-delete-run!) (cons 'finish-run %store-finish-run!)
+        (cons 'run %store-run) (cons 'runs %store-runs) (cons 'last-run %store-last-run) (cons 'set-private %store-set-private!)
+        (cons 'playing %store-playing) (cons 'add-pair %store-add-pair!) (cons 'add-game %store-add-game!)
+        (cons 'results %store-results) (cons 'halves %store-halves) (cons 'spsa-state %store-spsa-state)
+        (cons 'spsa-history %store-spsa-history) (cons 'setting %store-setting) (cons 'set-setting %store-set-setting!)
+        (cons 'limits %store-limits) (cons 'limit %store-limit!) (cons 'facts %store-facts) (cons 'games %store-games)
+        (cons 'game %store-game) (cons 'moves %store-moves) (cons 'engine-stats %store-engine-stats)
+        (cons 'find-games %store-find-games)))))

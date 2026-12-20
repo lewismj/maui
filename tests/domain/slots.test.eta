@@ -1,0 +1,105 @@
+;;; tests/domain/slots.test.eta -- How slots are shared among runs.
+
+(module maui.slots.tests
+  (import std.test std.core std.collections domain.slots)
+  (begin
+
+    (defun no-limit (person) #f)
+
+    ;; Grant whatever slots-next says until it says nothing; returns the state
+    ;; and the grants made, in order.
+    (defun fill (st limit)
+      (let loop ((st st) (made '()))
+        (let ((next (slots-next st limit)))
+          (if next (loop (slots-grant st (car next) (cdr next)) (cons next made)) (cons st (reverse made))))))
+
+    (defun ready-run (st id person size caps seq) (slots-ready (slots-add-run st id person size caps seq) id #t))
+
+    (define test-fair
+      (make-test "a large run settles to make room for a small one, without being interrupted"
+        (lambda ()
+          (let* ((st (slots-set-place (slots-new) 'here 64))
+                 (st (car (fill (ready-run st 'a "ann" 1 '((here . 64)) 1) no-limit))))
+            (assert-equal 64 (slots-run-use st 'a))
+            (let ((st (ready-run st 'b "bob" 1 '((here . 8)) 2)))
+              (assert-false (slots-next st no-limit) "nothing is taken away from a")
+              ;; As a's pairs end, each slot goes to b until b has its 8.
+              (let loop ((st st) (n 0))
+                (if (< n 20)
+                  (loop (car (fill (slots-release st 'a 'here) no-limit)) (+ n 1))
+                  (begin
+                    (assert-equal 8 (slots-run-use st 'b))
+                    (assert-equal 56 (slots-run-use st 'a))
+                    (assert-equal 64 (slots-in-use st 'here))))))))))
+
+    (define test-people
+      (make-test "the person using fewest slots goes first, then their smallest run, then the oldest"
+        (lambda ()
+          (let* ((st (slots-set-place (slots-new) 'here 3))
+                 (st (ready-run st 'a1 "ann" 1 '((here . 10)) 1))
+                 (st (ready-run st 'a2 "ann" 1 '((here . 10)) 2))
+                 (st (ready-run st 'b1 "bob" 1 '((here . 10)) 3))
+                 (made (cdr (fill st no-limit))))
+            ;; ann's oldest run, then bob (fewer slots), then ann's other run.
+            (assert-equal '((a1 . here) (b1 . here) (a2 . here)) made)))))
+
+    (define test-limit
+      (make-test "nobody gets more than their limit, and the rest goes to others"
+        (lambda ()
+          (let* ((st (slots-set-place (slots-new) 'here 10))
+                 (st (ready-run st 'a "ann" 1 '((here . 10)) 1))
+                 (st (ready-run st 'b "bob" 1 '((here . 10)) 2))
+                 (st (car (fill st (lambda (p) (if (equal? p "ann") 3 #f))))))
+            (assert-equal 3 (slots-run-use st 'a))
+            (assert-equal 7 (slots-run-use st 'b))))))
+
+    (define test-caps
+      (make-test "a run plays no more pairs at a place than it may, nor when it has none ready"
+        (lambda ()
+          (let* ((st (slots-set-place (slots-new) 'here 10))
+                 (st (ready-run st 'a "ann" 1 '((here . 4)) 1))
+                 (st (slots-add-run st 'b "bob" 1 '((here . 10)) 2))
+                 (st (car (fill st no-limit))))
+            (assert-equal 4 (slots-run-use st 'a))
+            (assert-equal 0 (slots-run-use st 'b) "b had no pair ready")
+            (let ((st (car (fill (slots-ready st 'b #t) no-limit))))
+              (assert-equal 6 (slots-run-use st 'b)))))))
+
+    (define test-kept
+      (make-test "a pair too big for what is free keeps those slots, and only those"
+        (lambda ()
+          (let* ((st (slots-set-place (slots-set-place (slots-new) 'here 4) 'w 2))
+                 (st (ready-run st 'a "ann" 1 '((here . 10) (w . 10)) 1))
+                 (st (car (fill st no-limit))))
+            (assert-equal 6 (slots-run-use st 'a))
+            ;; b needs 4 slots at once, and can play only here.
+            (let* ((st (ready-run st 'b "bob" 4 '((here . 1)) 2))
+                   (st (slots-release st 'a 'here))
+                   (st (slots-release st 'a 'w)))
+              (assert-equal '(a . w) (slots-next st no-limit) "w is not b's, so a may have it")
+              (let ((st (slots-grant st 'a 'w)))
+                (assert-false (slots-next st no-limit) "the free slot here is kept for b")
+                (let* ((st (slots-release (slots-release (slots-release st 'a 'here) 'a 'here) 'a 'here)))
+                  (assert-equal '(b . here) (slots-next st no-limit)))))))))
+
+    (define test-too-big
+      (make-test "a run that can never fit is passed over, not waited for"
+        (lambda ()
+          (let* ((st (slots-set-place (slots-new) 'here 2))
+                 (st (ready-run st 'big "ann" 4 '((here . 1)) 1))
+                 (st (ready-run st 'small "bob" 1 '((here . 2)) 2)))
+            (assert-equal '(small . here) (slots-next st no-limit))))))
+
+    (define test-forget
+      (make-test "a run that ends gives back its slots; unknown releases change nothing"
+        (lambda ()
+          (let* ((st (slots-set-place (slots-new) 'here 4))
+                 (st (car (fill (ready-run st 'a "ann" 1 '((here . 4)) 1) no-limit))))
+            (assert-equal st (slots-release st 'a 'elsewhere))
+            (assert-equal st (slots-release st 'nobody 'here))
+            (let ((st (slots-remove-run st 'a)))
+              (assert-equal 0 (slots-in-use st 'here))
+              (assert-false (slots-run? st 'a)))))))
+
+    (define suite (make-group "slots" (list test-fair test-people test-limit test-caps test-kept test-too-big test-forget)))
+    (print-tap (run suite))))

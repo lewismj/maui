@@ -3,7 +3,7 @@
 
 (module maui.ui.tests
   (import std.test std.core std.collections std.fs std.os std.process std.regex std.time std.ui
-    domain.record data.store ui.session ui.shell ui.picker ui.saver)
+    domain.record data.store actor.service ui.session ui.shell ui.picker ui.saver)
   (begin
 
     (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
@@ -26,6 +26,8 @@
 
     (defun fresh ()
       (let ((db (fs:path-join dir "ui.duckdb")))
+        ;; The service may still have the last test's file open.
+        (when (service-running?) (service-call 'switch db) (service-call 'close))
         (when (file-exists? db) (fs:delete-file db))
         (let ((s (session-state db))) (start-session! s) s)))
 
@@ -36,7 +38,7 @@
     (defun renders? (s)
       (every?
         (lambda (page) (ui:set! s 'page page) (pair? (ui:render (maui-view s))))
-        '("home" "sprt" "spsa" "match" "compute" "database")))
+        '("home" "sprt" "spsa" "match" "compute" "everyone" "database")))
 
     ;; The first element of a type on the page, as it is sent (and with this
     ;; label, if one is given): its props, and what the page does when one of

@@ -1,0 +1,142 @@
+;;; domain/slots.eta -- Sharing the places games are played among runs.
+;;;
+;;; A place (this machine, or a worker) has a number of slots. A pair of games
+;;; takes `size` slots while it plays, and gives them back when it ends; slots
+;;; are lent for one pair at a time, never for a whole run. When slots come
+;;; free, the next pair is chosen:
+;;;
+;;;   1. leaving out runs with no pair ready, runs already playing as many
+;;;      pairs as they may at each of their places, and people at their limit;
+;;;   2. the person using the fewest slots;
+;;;   3. of their runs, the one using the fewest; then the oldest;
+;;;   4. if that run's pair does not fit at any of its places, those places
+;;;      are kept for it: nobody else gets them until it does. Other places
+;;;      can still be lent to others.
+;;;
+;;; Plain data, no actors: actor/service.eta keeps a state and asks it what to
+;;; do. A state is (places runs grants):
+;;;   places   ((name . slots) ...)
+;;;   runs     ((id person size caps ready? seq) ...): caps is
+;;;            ((place . most pairs at once) ...); seq orders runs by age
+;;;   grants   ((id place size) ...), one for each pair playing
+
+(module domain.slots
+  (import std.core std.collections)
+  (export slots-new slots-places slots-set-place slots-add-run slots-remove-run slots-ready slots-cap
+    slots-grant slots-release slots-next slots-in-use slots-run-use slots-person-use slots-runs slots-run?)
+  (begin
+
+    (defun slots-new () (list '() '() '()))
+    (defun slots-places (st) (car st))
+    (defun slots-runs (st) (cadr st))
+    (defun grants (st) (caddr st))
+
+    (defun with-places (st places) (list places (cadr st) (caddr st)))
+    (defun with-runs (st runs) (list (car st) runs (caddr st)))
+    (defun with-grants (st gs) (list (car st) (cadr st) gs))
+
+    (defun run-id (r) (car r))
+    (defun run-person (r) (cadr r))
+    (defun run-size (r) (caddr r))
+    (defun run-caps (r) (list-ref r 3))
+    (defun run-ready? (r) (list-ref r 4))
+    (defun run-seq (r) (list-ref r 5))
+
+    (defun lookup (key alist default) (let ((x (assoc key alist))) (if x (cdr x) default)))
+
+    ;; Set how many slots a place has; 0 takes it away. Pairs playing there
+    ;; go on until they end.
+    (defun slots-set-place (st name n)
+      (with-places st (append (filter (lambda (p) (not (equal? name (car p)))) (slots-places st)) (if (> n 0) (list (cons name n)) '()))))
+
+    ;; A run that will want slots. `caps` is ((place . most pairs) ...).
+    (defun slots-add-run (st id person size caps seq)
+      (with-runs (slots-remove-run-only st id) (append (slots-runs st) (list (list id person size caps #f seq)))))
+
+    (defun slots-remove-run-only (st id) (with-runs st (filter (lambda (r) (not (equal? id (run-id r)))) (slots-runs st))))
+
+    ;; Forget a run and the slots it holds.
+    (defun slots-remove-run (st id)
+      (with-grants (slots-remove-run-only st id) (filter (lambda (g) (not (equal? id (car g)))) (grants st))))
+
+    (defun slots-run? (st id) (if (find-run st id) #t #f))
+    (defun find-run (st id) (let ((rs (filter (lambda (r) (equal? id (run-id r))) (slots-runs st)))) (and (pair? rs) (car rs))))
+
+    (defun change-run (st id f) (with-runs st (map (lambda (r) (if (equal? id (run-id r)) (f r) r)) (slots-runs st))))
+
+    ;; Whether the run has a pair ready to start.
+    (defun slots-ready (st id ready?)
+      (change-run st id (lambda (r) (append (take 4 r) (list ready? (run-seq r))))))
+
+    ;; Change the most pairs a run may play at a place; 0 when it lost it.
+    (defun slots-cap (st id place n)
+      (change-run st id
+        (lambda (r)
+          (append (take 3 r)
+            (list (cons (cons place n) (filter (lambda (c) (not (equal? place (car c)))) (run-caps r))))
+            (drop 4 r)))))
+
+    (defun slots-grant (st id place)
+      (let ((r (find-run st id))) (with-grants st (cons (list id place (run-size r)) (grants st)))))
+
+    ;; A pair of run `id` at `place` has ended. Unknown ones are ignored.
+    (defun slots-release (st id place)
+      (let loop ((left (grants st)) (seen '()))
+        (cond ((null? left) st)
+          ((and (equal? id (car (car left))) (equal? place (cadr (car left)))) (with-grants st (append (reverse seen) (cdr left))))
+          (else (loop (cdr left) (cons (car left) seen))))))
+
+    (defun sum-size (gs) (foldl (lambda (n g) (+ n (caddr g))) 0 gs))
+    (defun slots-in-use (st place) (sum-size (filter (lambda (g) (equal? place (cadr g))) (grants st))))
+    (defun slots-run-use (st id) (sum-size (filter (lambda (g) (equal? id (car g))) (grants st))))
+    (defun pairs-at (st id place) (length (filter (lambda (g) (and (equal? id (car g)) (equal? place (cadr g)))) (grants st))))
+    (defun slots-person-use (st person)
+      (foldl + 0 (map (lambda (r) (slots-run-use st (run-id r))) (filter (lambda (r) (equal? person (run-person r))) (slots-runs st)))))
+
+    (defun free (st place) (- (lookup place (slots-places st) 0) (slots-in-use st place)))
+
+    ;; The places where run `r` could play one more pair if there were room.
+    (defun usable (st r)
+      (map car
+        (filter
+          (lambda (c) (and (< (pairs-at st (run-id r) (car c)) (cdr c)) (>= (lookup (car c) (slots-places st) 0) (run-size r))))
+          (run-caps r))))
+
+    ;; Insertion sort by `key`, a list of numbers compared in turn.
+    (defun sort-by (key xs)
+      (let ((less? (lambda (a b)
+                     (let loop ((x (key a)) (y (key b)))
+                       (cond ((null? x) #f) ((< (car x) (car y)) #t) ((> (car x) (car y)) #f) (else (loop (cdr x) (cdr y))))))))
+        (foldl
+          (lambda (sorted x)
+            (let ins ((s sorted))
+              (cond ((null? s) (list x)) ((less? x (car s)) (cons x s)) (else (cons (car s) (ins (cdr s)))))))
+          '() xs)))
+
+    ;; Runs in the order they are to be served.
+    (defun in-turn (st limit)
+      (let* ((eligible
+               (filter
+                 (lambda (r)
+                   (and (run-ready? r) (pair? (usable st r))
+                     (let ((most (limit (run-person r))))
+                       (or (not most) (<= (+ (slots-person-use st (run-person r)) (run-size r)) most)))))
+                 (slots-runs st)))
+             (oldest (lambda (person) (foldl min 1e18 (map run-seq (filter (lambda (r) (equal? person (run-person r))) eligible))))))
+        (sort-by
+          (lambda (r) (list (slots-person-use st (run-person r)) (oldest (run-person r)) (slots-run-use st (run-id r)) (run-seq r)))
+          eligible)))
+
+    ;; The next pair to start, as (id . place), or #f. `limit` gives a
+    ;; person's most slots, or #f for no limit. The place chosen is the one
+    ;; of the run's with the most slots free.
+    (defun slots-next (st limit)
+      (let loop ((left (in-turn st limit)) (kept '()))
+        (if (null? left)
+          #f
+          (let* ((r (car left))
+                 (places (filter (lambda (p) (not (member p kept))) (usable st r)))
+                 (fits (filter (lambda (p) (>= (free st p) (run-size r))) places)))
+            (if (pair? fits)
+              (cons (run-id r) (foldl (lambda (best p) (if (> (free st p) (free st best)) p best)) (car fits) (cdr fits)))
+              (loop (cdr left) (append places kept)))))))))

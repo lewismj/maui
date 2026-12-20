@@ -13,7 +13,7 @@
 ;;;                                "gauntlet" or "round-robin"; pairs a pairing
 
 (module actor.run
-  (import std.core std.collections std.digest std.fs common.core.rng common.core.text
+  (import std.core std.collections std.actor std.digest std.fs common.core.rng common.core.text
     domain.clock domain.match domain.spsa domain.uci actor.engine actor.jobs actor.machines actor.match data.store)
   (export create-run! play-run! run-total config-pairings side-names side-labels engine-labels engine-stats find-games config-title with-defaults distinct-names)
   (begin
@@ -160,9 +160,9 @@
     ;; --- runs ----------------------------------------------------------
 
     ;; Check that everything can be played, and save a new run. Returns its
-    ;; number.
-    (defun create-run! (conn config title)
-      (store-new-run! conn (of config 'kind) title config (fingerprints config)))
+    ;; number. `more` may give its owner and whether it is private.
+    (defun create-run! (conn config title . more)
+      (apply store-new-run! conn (of config 'kind) title config (fingerprints config) more))
 
     ;; Play run `id`, from where it stopped if it has games already. After
     ;; each pair calls (on-pair tally games spsa), spsa being #f in an SPRT. In
@@ -182,18 +182,36 @@
         (check-unchanged! run)
         (store-finish-run! conn id "running")
         (let ((result
-                ((cond ((sprt? config) play-sprt!) ((match? config) play-match!) (else play-spsa!)) conn id config (conditions config (places run away) watcher) saved on-pair stop?)))
+                ((cond ((sprt? config) play-sprt!) ((match? config) play-match!) (else play-spsa!)) conn id config (conditions config (places conn run away) watcher) saved on-pair stop?)))
           (store-finish-run! conn id (symbol->string (car result)))
           result)))
 
     ;; Openings are read here, so other machines do not need the book.
-    (defun places (run away)
+    ;; Played through Maui's service (`conn` is its name), the places are
+    ;; shared with other runs, and the service lends them a pair at a time.
+    (defun places (conn run away)
       (let* ((config (of run 'config)) (book (of config 'book)) (games (of config 'at-once))
              (others
                (if away
                  (join-machines (car away) (cadr away) (filter (lambda (f) (not (equal? book (car f)))) (of run 'files)) (caddr away))
-                 '())))
-        (append (if (> games 0) (list (here games)) '()) others)))
+                 '()))
+             (all (append (if (> games 0) (list (here games)) '()) others)))
+        (if (store-remote? conn) (lend conn run all) all)))
+
+    ;; The most threads an engine of the run uses.
+    (defun threads (config)
+      (foldl max 1
+        (map (lambda (spec) (let ((n (string->number (or (assoc-ref "Threads" (spec-options spec)) "1")))) (if n (exact n) 1)))
+          (specs config))))
+
+    (defun lend (service run places)
+      (let ((id (of run 'id)) (tell (lambda (m) (let ((pid (whereis service))) (when pid (send pid m))))))
+        (tell (list 'slots-register id (or (of run 'owner) "") (threads (of run 'config))
+                (map (lambda (p) (cons (place-name p) (place-games p))) places) (self)))
+        (lent-places places
+          (lambda (ready) (tell (list 'slots-ready id ready)))
+          (lambda (place) (tell (list 'slots-release id place)))
+          (lambda (place) (tell (list 'slots-lost id place))))))
 
     (defun play-sprt! (conn id config conditions saved on-pair stop?)
       (let ((r (run-sprt! (of config 'new) (of config 'base) conditions (of config 'test)

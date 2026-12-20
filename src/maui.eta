@@ -12,6 +12,7 @@
 ;;;   eta run -- runs              every saved run
 ;;;   eta run -- export [run]      a run's games as PGN
 ;;;   eta run -- worker --engines DIR    lend this machine to another Maui
+;;;   eta run -- serve [--port N] [--user-header NAME]   trial: many people at once
 ;;;   eta run -- help              every option
 
 (module maui
@@ -46,6 +47,8 @@
         (engines (--engines) string #f ((help . "worker: the folder of engines it may run")))
         (listen (--listen) string "127.0.0.1:9100" ((help . "worker: where to wait for Maui")))
         (db (--db) string "maui.duckdb" ((help . "the file runs are saved in")))
+        (port (--port) int 0 ((help . "serve: the port on 127.0.0.1; 0 for one remembered for the app")))
+        (user-header (--user-header) string "" ((help . "serve: the header in which a proxy names the signed-in person")))
         (pgn (--out) string #f ((help . "export: the file to write")))
         (full (--no-adjudication) flag)
         (help (--help -h) flag)))
@@ -282,7 +285,7 @@
         (say "Wrote " (export-run! conn (of run 'id) (string-append "Maui run " number) (lambda (pair) (side-names (of run 'config) pair)) path)
           " games to " path)))
 
-    (define jobs-known '("sprt" "spsa" "match" "resume" "runs" "export" "worker"))
+    (define jobs-known '("sprt" "spsa" "match" "resume" "runs" "export" "worker" "serve"))
 
     (defun run-job (conn job jobs opts config)
       (cond (config (play conn (create-run! conn config (config-title config)) config opts))
@@ -300,6 +303,7 @@
           ((not (any? (lambda (j) (string=? j job)) jobs-known))
            (error (string-append "unknown command " job ": use " (join-with jobs-known ", "))))
           ((string=? job "worker") (work opts))
+          ((string=? job "serve") (serve-maui (full-path (args:get opts 'db)) (args:get opts 'port) (args:get opts 'user-header)))
           (else
             (let* ((config (cond ((string=? job "sprt") (sprt-config opts)) ((string=? job "spsa") (spsa-config opts)) ((string=? job "match") (match-config opts)) (else #f)))
                    (conn (store-open (full-path (args:get opts 'db))))

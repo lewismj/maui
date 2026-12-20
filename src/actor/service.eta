@@ -1,0 +1,412 @@
+;;; actor/service.eta -- The one actor that opens Maui's database, plays its
+;;; runs and lends out the places to play on.
+;;;
+;;; Pages, on your own machine or hosted, hold nothing that matters: they ask
+;;; the service, by its registered name, for what they show, and it tells them
+;;; what happens to the runs they watch. So a run carries on when its page
+;;; closes, and many people's runs play at once, sharing the places fairly
+;;; (domain/slots.eta).
+;;;
+;;; Asked, with a reply ('reply ref ok? value) or for the store ('store-reply
+;;; ref ok? value), see data/store.eta:
+;;;   ('store from ref op args)          a store operation
+;;;   ('start from ref spec)             play a run: spec is an alist of kind,
+;;;                                    id (to resume) or config, key-path,
+;;;                                    machines, owner and private; the value
+;;;                                    is the job's ticket
+;;;   ('stop from ref ticket)            stop a run being played
+;;;   ('playing from ref)                runs being played, as alists of ticket,
+;;;                                    id, kind, owner, stopping
+;;;   ('stop-all from ref)               stop every run; replies when all ended
+;;;   ('switch from ref path)            use another file; none may be playing
+;;;   ('close from ref)                  close the file if nothing is playing
+;;; Told:
+;;;   ('follow from key)                 send `from` what happens to the runs of
+;;;                                    an owner, key ('owner . name), or to one
+;;;                                    run, ('run . id), until it ends
+;;;   ('unfollow from key)
+;;; Sends to followers ('run-event ticket id message), message being one of
+;;; job.eta's or live.eta's.
+;;;
+;;; Each run has a relay: an actor that starts the job, is its owner and
+;;; watcher, and passes on what it says. The relay is linked to the service
+;;; and the job to the relay, so if the service ends, its runs end with it;
+;;; started again by its supervisor, it carries on with the runs that were
+;;; playing, when told to ('resume).
+
+(module actor.service
+  (import std.core std.collections std.actor std.actor.supervisor std.fs std.time common.core.text
+    domain.slots actor.job actor.match actor.worker data.store)
+  (export start-service! service-running? service-call service-stop! service-end!)
+  (begin
+
+    (define service-name (store-remote))
+
+    (defun service-running? () (let ((pid (whereis service-name))) (and pid (alive? pid) #t)))
+
+    ;; Ask the service; returns the value, or raises the error it gives.
+    (defun service-call (what . args)
+      (let ((pid (whereis service-name)))
+        (unless pid (error "Maui's service is not running"))
+        (let* ((ref (monitor pid))
+               (m (begin
+                    (send pid (append (list what (self) ref) args))
+                    (receive-match
+                      (lambda (m) (and (pair? m) (pair? (cdr m)) (equal? (cadr m) ref) (or (eq? (car m) 'reply) (eq? (car m) 'DOWN))))
+                      120000))))
+          (demonitor ref #t)
+          (cond ((not m) (error "Maui's service did not answer"))
+            ((eq? (car m) 'DOWN) (error "Maui's service stopped; try again"))
+            ((caddr m) (list-ref m 3))
+            (else (error (list-ref m 3)))))))
+
+    ;; Start the service for the database at `db`, under a supervisor that
+    ;; starts it again if it fails. Options, as an alist:
+    ;;   hosted   a pair takes as many slots as its engines' threads, the file
+    ;;            stays open, and runs that were playing carry on at start
+    ;; Returns once it answers.
+    (defun start-service! (db opts)
+      (unless (service-running?)
+        (register supervisor-name
+          (supervisor-start 'strategy 'one-for-one 'max-restarts 5 'max-seconds 60
+            'children (list (child-spec 'maui-service (lambda () (service-main db opts)) 'doc "Maui's database, runs and places"))))
+        (let wait ((n 0))
+          (unless (or (service-running?) (> n 200)) (time:sleep-ms 10) (wait (+ n 1)))))
+      (service-running?))
+
+    (define supervisor-name 'maui-service-supervisor)
+
+    ;; End the service and its supervisor at once, as if the process had
+    ;; stopped: its runs end where they are. For tests, and for leaving.
+    (defun service-end! ()
+      (let ((sup (whereis supervisor-name)) (pid (whereis service-name)))
+        (when sup (unregister supervisor-name) (kill sup))
+        (when pid (kill pid))
+        ;; The process would have let go of the file.
+        (when (whereis keeper-name) (catch (keeper-call 'close)))
+        (let wait ((n 0))
+          (when (and (< n 500) (or (service-running?) (and sup (alive? sup)))) (time:sleep-ms 10) (wait (+ n 1))))))
+
+    ;; Stop every run and wait for them to be saved.
+    (defun service-stop! () (when (service-running?) (catch (service-call 'stop-all))))
+
+    ;; --- state -----------------------------------------------------------
+    ;;
+    ;; One vector, changed only by the service's own actor:
+    ;;   0 db path      1 connection or #f    2 options
+    ;;   3 jobs: ((relay ref ticket id kind owner stopping) ...), as vectors
+    ;;   4 followers: ((pid ref key) ...)
+    ;;   5 slots (domain/slots.eta)           6 runs' actors by id, for slots
+    ;;   7 when the file was last used        8 the next run's age, for slots
+
+    (defun make-state (db opts) (vector db #f opts '() '() (slots-new) '() 0 0))
+    (defun st-db (st) (vector-ref st 0))
+    (defun st-hosted? (st) (if (assoc-ref 'hosted (vector-ref st 2)) #t #f))
+    (defun jobs (st) (vector-ref st 3))
+    (defun followers (st) (vector-ref st 4))
+
+    ;; --- the file's keeper -------------------------------------------------
+    ;;
+    ;; DuckDB lets a process open a file once, and a connection lives until it
+    ;; is closed, whoever held it. So the connection is kept by a small actor of
+    ;; its own, which outlives the service: started again, the service takes up
+    ;; the same connection, after undoing any transaction it was in the middle of.
+
+    (define keeper-name 'maui-database)
+
+    (defun keeper (path conn)
+      (let ((m (receive-after 'wait)))
+        (if (and (pair? m) (pair? (cdr m)) (pair? (cdr (cdr m))))
+          (let ((from (cadr m)) (ref (caddr m)))
+            (case (car m)
+              ((open)
+               (let* ((want (list-ref m 3))
+                      (r (attempt
+                           (lambda ()
+                             (if (and conn (equal? want path))
+                               conn
+                               (begin (when conn (catch (store-close! conn))) (store-open want)))))))
+                 (reply! from ref (car r) (cdr r))
+                 (if (car r) (keeper want (cdr r)) (keeper #f #f))))
+              ((close)
+               (when conn (catch (store-close! conn)))
+               (reply! from ref #t #t)
+               (keeper #f #f))
+              (else (keeper path conn))))
+          (keeper path conn))))
+
+    (defun keeper! ()
+      (or (whereis keeper-name)
+        (let ((pid (spawn (lambda () (keeper #f #f))))) (register keeper-name pid) pid)))
+
+    (defun keeper-call (what . args)
+      (let* ((pid (keeper!)) (ref (monitor pid))
+             (m (begin
+                  (send pid (append (list what (self) ref) args))
+                  (receive-match (lambda (m) (and (pair? m) (pair? (cdr m)) (equal? (cadr m) ref) (or (eq? (car m) 'reply) (eq? (car m) 'DOWN)))) 120000))))
+        (demonitor ref #t)
+        (cond ((not (and m (eq? (car m) 'reply))) (error "the database's keeper did not answer"))
+          ((caddr m) (list-ref m 3))
+          (else (error (list-ref m 3))))))
+
+    ;; The connection, opened if need be.
+    (defun conn! (st)
+      (vector-set! st 7 (time:monotonic-ms))
+      (or (vector-ref st 1)
+        (let ((c (store-recover! (keeper-call 'open (st-db st)))))
+          (vector-set! st 1 c)
+          (here-capacity! st)
+          c)))
+
+    (defun close! (st)
+      (when (vector-ref st 1)
+        (vector-set! st 1 #f)
+        (catch (keeper-call 'close))))
+
+    ;; On your own machine the file is closed when nothing plays, so the
+    ;; command line can use it in between.
+    (define idle-ms 250)
+    (defun maybe-close! (st)
+      (when (and (vector-ref st 1) (not (st-hosted? st)) (null? (jobs st))
+              (> (- (time:monotonic-ms) (vector-ref st 7)) idle-ms))
+        (close! st)))
+
+    (defun reply! (to ref ok value) (send to (list 'reply ref ok value)))
+
+    (defun attempt (thunk)
+      (let ((r (catch (cons 'ok (thunk)))))
+        (if (and (pair? r) (eq? (car r) 'ok)) (cons #t (cdr r)) (cons #f (error-text r)))))
+
+    ;; --- the store -------------------------------------------------------
+
+    (defun do-store! (st from ref op args)
+      (let ((r (attempt
+                 (lambda ()
+                   (when (and (eq? op 'delete-run) (job-by st (lambda (j) (equal? (car args) (job-id j)))))
+                     (error "this run is being played: stop it first"))
+                   (store-apply (conn! st) op args)))))
+        (send from (list 'store-reply ref (car r) (cdr r)))
+        (when (and (car r) (eq? op 'set-setting) (equal? "compute" (car args))) (here-capacity! st))))
+
+    ;; This machine has as many slots as the Compute page's games at once.
+    (defun here-capacity! (st)
+      (let* ((c (vector-ref st 1))
+             (compute (and c (store-setting c "compute" #f)))
+             (games (or (and compute (assoc-ref 'games compute)) cores)))
+        (set-slots! st (slots-set-place (vector-ref st 5) 'here games))
+        (lend! st)))
+
+    ;; --- jobs ------------------------------------------------------------
+
+    (defun job-relay (j) (vector-ref j 0))
+    (defun job-ticket (j) (vector-ref j 2))
+    (defun job-id (j) (vector-ref j 3))
+    (defun job-kind (j) (vector-ref j 4))
+    (defun job-owner (j) (vector-ref j 5))
+    (defun job-stopping? (j) (vector-ref j 6))
+
+    (defun job-by (st test) (let ((js (filter test (jobs st)))) (and (pair? js) (car js))))
+    (defun without-job! (st j) (vector-set! st 3 (filter (lambda (x) (not (eq? x j))) (jobs st))))
+
+    ;; The relay: starts the job with itself as owner, and passes on all.
+    (defun relay (service spec)
+      (let* ((of (lambda (k) (assoc-ref k spec)))
+             (pid (start-job! (store-remote) (of 'id) (of 'config) (of 'key-path) (of 'machines) (or (of 'owner) "") (of 'private)))
+             (ref (monitor pid)))
+        (link pid)
+        (let loop ()
+          (let ((m (receive-after 'wait)))
+            (cond
+              ((eq? m 'stop) (stop-job! pid) (loop))
+              ((and (pair? m) (eq? (car m) 'DOWN) (equal? (cadr m) ref))
+               (send service (list 'job-event (self) (list 'job-gone))))
+              (else
+                (send service (list 'job-event (self) m))
+                (if (and (pair? m) (or (eq? (car m) 'job-ended) (eq? (car m) 'job-failed))) 'done (loop))))))))
+
+    (defun start! (st spec)
+      (let ((id (assoc-ref 'id spec)))
+        (when (and id (job-by st (lambda (j) (equal? id (job-id j)))))
+          (error (string-append "run " (number->string id) " is being played already")))
+        (conn! st)
+        (let* ((service (self))
+               (pid (spawn (lambda () (relay service spec))))
+               (ref (begin (link pid) (monitor pid))))
+          (vector-set! st 3
+            (append (jobs st) (list (vector pid ref pid id (assoc-ref 'kind spec) (or (assoc-ref 'owner spec) "") #f))))
+          pid)))
+
+    (defun stop! (st ticket)
+      (let ((j (job-by st (lambda (j) (equal? ticket (job-ticket j))))))
+        (when (and j (not (job-stopping? j)))
+          (vector-set! j 6 #t)
+          (send (job-relay j) 'stop))
+        (if j #t #f)))
+
+    (defun playing (st)
+      (map (lambda (j) (list (cons 'ticket (job-ticket j)) (cons 'id (job-id j)) (cons 'kind (job-kind j))
+                         (cons 'owner (job-owner j)) (cons 'stopping (job-stopping? j))
+                         (cons 'slots (if (job-id j) (slots-run-use (vector-ref st 5) (job-id j)) 0))))
+        (jobs st)))
+
+    (defun tell! (st j m)
+      (let ((event (list 'run-event (job-ticket j) (job-id j) m)))
+        (for-each
+          (lambda (f)
+            (let ((key (caddr f)))
+              (when (or (and (eq? 'owner (car key)) (equal? (cdr key) (job-owner j)))
+                      (and (eq? 'run (car key)) (equal? (cdr key) (job-id j))))
+                (send (car f) event))))
+          (followers st))))
+
+    (defun job-event! (st relay m)
+      (let ((j (job-by st (lambda (j) (equal? relay (job-relay j))))))
+        (when j
+          (let ((what (and (pair? m) (car m))))
+            (when (eq? what 'job-started) (vector-set! j 3 (cadr m)))
+            (cond
+              ((eq? what 'job-gone)
+               (ended! st j (list 'job-failed "the run ended unexpectedly; what had finished is saved, and it can be resumed")))
+              ((or (eq? what 'job-ended) (eq? what 'job-failed)) (ended! st j m))
+              (else (tell! st j m)))))))
+
+    (defun ended! (st j m)
+      (demonitor (vector-ref j 1) #t)
+      (unlink (job-relay j))
+      (without-job! st j)
+      (when (job-id j) (forget-run! st (job-id j)))
+      (tell! st j m))
+
+    ;; --- followers -------------------------------------------------------
+
+    (defun follow! (st pid key)
+      (unless (any? (lambda (f) (and (equal? pid (car f)) (equal? key (caddr f)))) (followers st))
+        (vector-set! st 4 (cons (list pid (monitor pid) key) (followers st)))))
+
+    (defun unfollow! (st pid key)
+      (vector-set! st 4
+        (filter
+          (lambda (f)
+            (if (and (equal? pid (car f)) (or (not key) (equal? key (caddr f))))
+              (begin (demonitor (cadr f) #t) #f)
+              #t))
+          (followers st))))
+
+    ;; --- lending places --------------------------------------------------
+
+    (defun set-slots! (st s) (vector-set! st 5 s))
+
+    (defun forget-run! (st id)
+      (set-slots! st (slots-remove-run (vector-ref st 5) id))
+      (vector-set! st 6 (filter (lambda (r) (not (equal? id (car r)))) (vector-ref st 6)))
+      (lend! st))
+
+    ;; A pair takes one slot on your own machine, where games at once are
+    ;; counted, and as many as its threads when hosted.
+    (defun register! (st id owner threads caps pid)
+      (let ((s (vector-ref st 5)))
+        (vector-set! st 8 (+ 1 (vector-ref st 8)))
+        (vector-set! st 6 (cons (cons id pid) (filter (lambda (r) (not (equal? id (car r)))) (vector-ref st 6))))
+        ;; A worker has as many slots as it may play games.
+        (let ((s (foldl
+                   (lambda (s c)
+                     (if (eq? 'here (car c))
+                       s
+                       (slots-set-place s (car c) (max (cdr c) (or (assoc-ref (car c) (slots-places s)) 0)))))
+                   s caps)))
+          (set-slots! st (slots-add-run s id owner (if (st-hosted? st) threads 1) caps (vector-ref st 8))))
+        (lend! st)))
+
+    (defun no-limit (person) #f)
+
+    (defun lend! (st)
+      (let loop ()
+        (let ((next (slots-next (vector-ref st 5) no-limit)))
+          (when next
+            (set-slots! st (slots-grant (vector-ref st 5) (car next) (cdr next)))
+            (let ((pid (assoc-ref (car next) (vector-ref st 6))))
+              (if pid
+                (send pid (list 'slot (cdr next)))
+                (set-slots! st (slots-remove-run (vector-ref st 5) (car next)))))
+            (loop)))))
+
+    (defun slots! (st m)
+      (let ((s (vector-ref st 5)) (id (cadr m)))
+        (case (car m)
+          ((slots-register) (apply register! st (cdr m)))
+          ((slots-ready) (when (slots-run? s id) (set-slots! st (slots-ready s id (caddr m))) (lend! st)))
+          ((slots-release) (set-slots! st (slots-release s id (caddr m))) (lend! st))
+          ((slots-lost) (when (slots-run? s id) (set-slots! st (slots-cap s id (caddr m) 0)) (lend! st)))
+          (else #f))))
+
+    ;; --- the actor -------------------------------------------------------
+
+    ;; Stop every run, and answer `from` when all have ended (or 30 s on).
+    (defun stop-all! (st from ref)
+      (for-each (lambda (j) (stop! st (job-ticket j))) (jobs st))
+      (let ((end (+ (time:monotonic-ms) 30000)))
+        (let loop ()
+          (if (or (null? (jobs st)) (> (time:monotonic-ms) end))
+            (reply! from ref #t #t)
+            (let ((m (receive-after 500)))
+              (when m (handle! st m))
+              (loop))))))
+
+    ;; Carry on with the runs that were playing when the service last ended.
+    (defun resume! (st)
+      (let* ((c (conn! st))
+             (compute (store-setting c "compute" '()))
+             (key-path (fs:path-join (folder-of (st-db st)) "maui.key")))
+        (for-each
+          (lambda (id)
+            (let ((run (store-run c id)))
+              (catch
+                (start! st
+                  (list (cons 'kind (assoc-ref 'kind run)) (cons 'id id) (cons 'config #f) (cons 'key-path key-path)
+                    (cons 'machines (or (assoc-ref 'machines compute) '())) (cons 'owner (or (assoc-ref 'owner run) "")))))))
+          (store-playing c))))
+
+    (defun handle! (st m)
+      (let ((what (and (pair? m) (car m))))
+        (case what
+          ((store) (apply do-store! st (cdr m)))
+          ((job-event) (job-event! st (cadr m) (caddr m)))
+          ((slots-register slots-ready slots-release slots-lost) (slots! st m))
+          ((start)
+           (let ((r (attempt (lambda () (start! st (list-ref m 3))))))
+             (reply! (cadr m) (caddr m) (car r) (cdr r))))
+          ((stop) (reply! (cadr m) (caddr m) #t (stop! st (list-ref m 3))))
+          ((playing) (reply! (cadr m) (caddr m) #t (playing st)))
+          ((stop-all) (stop-all! st (cadr m) (caddr m)))
+          ((switch)
+           (let ((r (attempt
+                      (lambda ()
+                        (when (pair? (jobs st)) (error "stop the run being played first: it is saved in this database"))
+                        (close! st)
+                        (vector-set! st 0 (list-ref m 3))
+                        (conn! st)
+                        #t))))
+             (reply! (cadr m) (caddr m) (car r) (cdr r))))
+          ((close) (when (null? (jobs st)) (close! st)) (reply! (cadr m) (caddr m) #t #t))
+          ((follow) (follow! st (cadr m) (caddr m)))
+          ((unfollow) (unfollow! st (cadr m) (caddr m)))
+          ((resume) (resume! st))
+          ((DOWN)
+           (let ((j (job-by st (lambda (j) (equal? (cadr m) (vector-ref j 1))))))
+             (if j
+               (job-event! st (job-relay j) (list 'job-gone))
+               (vector-set! st 4 (filter (lambda (f) (not (equal? (cadr m) (cadr f)))) (followers st))))))
+          (else #f))))
+
+    (defun service-main (db opts)
+      ;; A relay that fails is reported by its monitor; it must not take the
+      ;; service with it.
+      (trap-exit! #t)
+      (register service-name (self))
+      (let ((st (make-state db opts)))
+        (when (st-hosted? st) (catch (resume! st)))
+        (let loop ()
+          (let ((m (receive-after 200)))
+            (when m (handle! st m))
+            (maybe-close! st)
+            (loop)))))))

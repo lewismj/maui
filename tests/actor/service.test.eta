@@ -1,0 +1,175 @@
+;;; tests/actor/service.test.eta -- Maui's service as hosted: runs outlive
+;;; their pages, people share the places fairly, and when the service or the
+;;; whole process stops during runs, every pair is still counted once.
+
+(module maui.service.tests
+  (import std.test std.core std.collections std.actor std.fs std.os std.process std.time std.ui
+    domain.adjudicate actor.engine actor.run actor.service data.store ui.session ui.shell)
+  (begin
+
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
+    (define on-windows? (if (os:getenv "SystemRoot") #t #f))
+    (define db (fs:path-join dir "service.duckdb"))
+
+    ;; The fake engine as a program of its own.
+    (define launcher
+      (let ((script (fs:path-normalize (fs:path-join (current-directory) "tests" "fake_engine.eta")))
+            (path (fs:path-join dir (if on-windows? "served.cmd" "served.sh"))))
+        (unless (file-exists? dir) (fs:make-directory dir))
+        (let ((p (open-output-file path)))
+          (write-string
+            (if on-windows? (string-append "@etai \"" script "\"\r\n") (string-append "#!/bin/sh\nexec etai '" script "'\n"))
+            p)
+          (close-port p))
+        (unless on-windows? (process:run "chmod" (list "+x" path)))
+        path))
+
+    (define hosted (list (cons 'hosted #t)))
+    (define conn (store-remote))
+
+    ;; A new file and a hosted service on it, with `games` slots here.
+    (defun fresh! (games)
+      (service-end!)
+      (for-each (lambda (f) (when (file-exists? f) (fs:delete-file f))) (list db (string-append db ".wal")))
+      (start-service! db hosted)
+      (store-set-setting! conn "compute" (list (cons 'games games) '(threads . 1) '(hash . 16) '(machines . ()))))
+
+    ;; A gauntlet of two fake engines: `pairs` pairs, at most `at-once` here.
+    (defun match-config (pairs at-once)
+      (list '(kind . "match") '(tc . "20+1") '(margin . 0) (cons 'rules default-rules) '(book . #f) '(seed . 1)
+        (cons 'at-once at-once)
+        (cons 'engines (list (make-spec "one" launcher '(("Hash" . "16"))) (make-spec "two" launcher '(("Hash" . "16")))))
+        '(format . "gauntlet") (cons 'rounds pairs)))
+
+    (defun start! (owner config)
+      (service-call 'start
+        (list (cons 'kind (assoc-ref 'kind config)) '(id . #f) (cons 'config config) (cons 'key-path (fs:path-join dir "none.key"))
+          '(machines . ()) (cons 'owner owner) '(private . #f))))
+
+    (defun playing () (catch (service-call 'playing)))
+    (defun playing-of (owner)
+      (let ((p (playing))) (if (list? p) (filter (lambda (j) (equal? owner (assoc-ref 'owner j))) p) '())))
+
+    ;; Wait up to `seconds` for `done?`.
+    (defun wait-for (seconds done?)
+      (let ((end (+ (time:monotonic-ms) (* 1000 seconds))))
+        (let loop ()
+          (cond ((done?) #t) ((> (time:monotonic-ms) end) #f) (else (time:sleep-ms 100) (loop))))))
+
+    ;; The id of `owner`'s run, once it has one.
+    (defun run-of (owner)
+      (wait-for 60 (lambda () (let ((j (playing-of owner))) (and (pair? j) (assoc-ref 'id (car j))))))
+      (assoc-ref 'id (car (playing-of owner))))
+
+    (defun status (id) (assoc-ref 'status (store-run conn id)))
+    (defun pairs-saved (id) (length (catch (store-results conn id))))
+
+    ;; Every pair once: as many results as pairs, numbered 0 to n-1, and two
+    ;; games for each.
+    (defun counted-once? (id n)
+      (let ((results (store-results conn id)))
+        (and (= n (length results))
+          (equal? (iota n) (sort-numbers (map car results)))
+          (= (* 2 n) (length (store-games conn id))))))
+
+    (defun sort-numbers (xs)
+      (foldl (lambda (sorted x) (let ins ((s sorted)) (cond ((null? s) (list x)) ((< x (car s)) (cons x s)) (else (cons (car s) (ins (cdr s)))))))
+        '() xs))
+
+    (define test-outlives
+      (make-test "a run carries on after the page that started it has closed"
+        (lambda ()
+          (fresh! 2)
+          ;; A page in an actor of its own, as ui:serve gives each tab.
+          (let ((page (spawn
+                        (lambda ()
+                          (let ((s (session-state db)))
+                            (ui:set! s 'who "ann")
+                            (start-session! s)
+                            (for-each (lambda (f) (form-set! s "sprt" (car f) (cdr f)))
+                              (list (cons 'new launcher) (cons 'base launcher) (cons 'base-options "Behave=crash")
+                                (cons 'tc "20+1") (cons 'games "8") (cons 'at-once 2)))
+                            (start-run! s "sprt"))))))
+            (let ((id (run-of "ann")))
+              (assert-true (wait-for 30 (lambda () (not (alive? page)))) "the page has gone")
+              (assert-true (wait-for 120 (lambda () (null? (playing-of "ann")))) "the run ended by itself")
+              (assert-true (member (status id) '("h0" "h1" "undecided")) (status id))
+              (assert-true (> (pairs-saved id) 0)))))))
+
+    (define test-fair
+      (make-test "a large run cannot keep a small one out"
+        (lambda ()
+          (fresh! 2)
+          (start! "ann" (match-config 12 2))
+          (let ((ann (run-of "ann")))
+            (wait-for 30 (lambda () (> (pairs-saved ann) 0)))
+            (start! "bob" (match-config 2 2))
+            (let ((bob (run-of "bob")))
+              (assert-true (wait-for 120 (lambda () (null? (playing-of "bob")))) "bob's run ended")
+              (assert-equal "done" (status bob))
+              (assert-true (counted-once? bob 2))
+              (assert-true (pair? (playing-of "ann")) "bob did not wait for all of ann's run")
+              (assert-true (< (pairs-saved ann) 12))
+              (assert-true (wait-for 180 (lambda () (null? (playing-of "ann")))) "ann's run ended")
+              (assert-equal "done" (status ann))
+              (assert-true (counted-once? ann 12)))))))
+
+    (define test-service-stops
+      (make-test "when the service stops during a run, it starts again and the run carries on, every pair once"
+        (lambda ()
+          (fresh! 2)
+          (start! "ann" (match-config 10 2))
+          (let* ((id (run-of "ann")) (old (whereis conn)))
+            (assert-true (wait-for 60 (lambda () (>= (pairs-saved id) 2))))
+            (kill old)
+            (assert-true (wait-for 30 (lambda () (let ((pid (whereis conn))) (and pid (not (equal? pid old)) (alive? pid))))) "started again")
+            (assert-true (wait-for 30 (lambda () (pair? (playing-of "ann")))) "the run was taken up again")
+            (assert-true (wait-for 180 (lambda () (null? (playing-of "ann")))) "and ended")
+            (assert-equal "done" (status id))
+            (assert-true (counted-once? id 10))))))
+
+    (define test-process-stops
+      (make-test "when the whole process stops during a run, the next start carries on, every pair once"
+        (lambda ()
+          (fresh! 2)
+          (start! "ann" (match-config 10 2))
+          (let ((id (run-of "ann")))
+            (assert-true (wait-for 60 (lambda () (>= (pairs-saved id) 2))))
+            ;; As if the process had been killed: nothing is told or saved.
+            (service-end!)
+            (let ((direct (store-open db)))
+              (assert-equal "running" (assoc-ref 'status (store-run direct id)))
+              (store-close! direct))
+            (start-service! db hosted)
+            (assert-true (wait-for 30 (lambda () (pair? (playing-of "ann")))) "the run was taken up")
+            (assert-true (wait-for 180 (lambda () (null? (playing-of "ann")))) "and ended")
+            (assert-equal "done" (status id))
+            (assert-true (counted-once? id 10))))))
+
+    (define test-everyone
+      (make-test "the Everyone page shows others' runs with their owners, but not private ones"
+        (lambda ()
+          (fresh! 2)
+          (let* ((ann (store-new-run! conn "match" "ann's run" (match-config 1 1) '() "ann" #f))
+                 (carol (store-new-run! conn "match" "carol's secret" (match-config 1 1) '() "carol" #t))
+                 (page (lambda (who)
+                         (let ((s (session-state db)))
+                           (ui:set! s 'who who)
+                           (start-session! s)
+                           (ui:set! s 'page "everyone")
+                           (refresh-everyone! s)
+                           s)))
+                 (ids (lambda (s) (map (lambda (r) (assoc-ref 'id r)) (everyone-rows s)))))
+            (let ((bob (page "bob")) (watcher (page "")) (carol-page (page "carol")))
+              (assert-equal (list ann) (ids bob))
+              (assert-equal "ann" (assoc-ref 'owner (car (everyone-rows bob))))
+              (assert-equal (list ann) (ids watcher))
+              (assert-equal (list carol ann) (ids carol-page) "carol sees her own private run")
+              (assert-equal '() (runs-of bob "match") "bob's own pages show only his runs")
+              (open-everyone! bob ann)
+              (assert-equal ann (car (ui:get bob 'everyone-run)))
+              (assert-true (pair? (ui:render (maui-view bob)))))))))
+
+    (define suite (make-group "service" (list test-outlives test-fair test-service-stops test-process-stops test-everyone)))
+    (print-tap (run suite))
+    (service-end!)))

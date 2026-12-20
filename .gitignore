@@ -31,3 +31,6 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Don't have any LLM files:
+.claude

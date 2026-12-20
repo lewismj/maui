@@ -2,7 +2,7 @@
 
 (module maui.data.tests
   (import std.test std.core std.collections std.fs std.os std.process chess.rules
-    domain.adjudicate domain.spsa actor.engine actor.game actor.jobs actor.run data.store data.pgn)
+    domain.adjudicate domain.spsa actor.engine actor.game actor.jobs actor.run data.store data.pgn db.duckdb)
   (begin
 
     (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
@@ -132,8 +132,8 @@
           (let* ((conn (store-open (fresh-db)))
                  (id (store-new-run! conn "sprt" "t" '() '()))
                  (save (lambda () (store-add-pair! conn id 0 (list g1 g2) #f))))
-            (save)
-            (assert-true (fails? save) "the same pair twice")
+            (assert-true (save) "the pair is saved")
+            (assert-false (save) "the same pair twice is ignored")
             (assert-equal 1 (length (store-results conn id)))
             (assert-equal (game-moves g1) (store-moves conn id 0 1))
             (assert-equal (game-moves g2) (store-moves conn id 0 2))
@@ -171,5 +171,33 @@
               (assert-equal "*" (pgn-header g "Result")))
             (store-close! conn)))))
 
-    (define suite (make-group "store" (list test-games test-resume test-half test-spsa test-changed)))
+    (define test-versions
+      (make-test "a file from Maui 0.1 is copied, then brought up to date"
+        (lambda ()
+          (let* ((path (fresh-db)) (backup (string-append path ".v0.backup")) (old (duckdb:open path)))
+            (when (file-exists? backup) (fs:delete-file backup))
+            ;; As Maui 0.1 left it: no owners, no version.
+            (duckdb:exec old "create table runs (id integer primary key, started varchar, kind varchar, status varchar, title varchar, config varchar, files varchar)")
+            (duckdb:exec old "insert into runs values (1, 'then', 'sprt', 'h1', 'old run', '()', '()')")
+            (duckdb:close! old)
+            (let ((conn (store-open path)))
+              (assert-equal store-version (store-setting conn "schema" 0))
+              (let ((run (car (store-runs conn))))
+                (assert-equal "old run" (assoc-ref 'title run))
+                (assert-equal "" (assoc-ref 'owner run))
+                (assert-false (assoc-ref 'private run)))
+              (let ((id (store-new-run! conn "sprt" "new" '() '() "alice" #t)))
+                (assert-equal "alice" (assoc-ref 'owner (store-run conn id)))
+                (assert-true (assoc-ref 'private (store-run conn id))))
+              (store-close! conn))
+            (assert-true (file-exists? backup) "the copy is made first")
+            (let ((copy (duckdb:open backup)))
+              (assert-equal "old run" (assoc-ref 'title (car (duckdb:query copy "select title from runs" '()))))
+              (duckdb:close! copy))
+            ;; Opened again: nothing more to do, and no second copy.
+            (fs:delete-file backup)
+            (store-close! (store-open path))
+            (assert-false (file-exists? backup))))))
+
+    (define suite (make-group "store" (list test-games test-resume test-half test-spsa test-changed test-versions)))
     (print-tap (run suite))))
