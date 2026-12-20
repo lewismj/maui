@@ -32,7 +32,21 @@
       (service-end!)
       (for-each (lambda (f) (when (file-exists? f) (fs:delete-file f))) (list db (string-append db ".wal")))
       (start-service! db hosted)
-      (store-set-setting! conn "compute" (list (cons 'games games) '(threads . 1) '(hash . 16) '(machines . ()))))
+      (store-set-setting! conn "compute" (list (cons 'games games) '(threads . 1) '(hash . 16) '(machines . ())))
+      ;; Signed in and approved (see access.test.eta for the rest).
+      (for-each (lambda (p) (store-set-person! conn p "approved" "test")) '("ann" "bob" "carol")))
+
+    ;; What a page for `who` sees, in an actor of its own as ui:serve gives
+    ;; each tab: (f s) is called on its state, once it has started, and its
+    ;; value returned.
+    (defun as-page (who f)
+      (let* ((me (self))
+             (pid (spawn (lambda ()
+                           (let ((s (session-state db)))
+                             (ui:set! s 'who who)
+                             (start-session! s)
+                             (send me (list 'seen (self) (catch (f s)))))))))
+        (caddr (receive-match (lambda (m) (and (pair? m) (eq? (car m) 'seen) (equal? (cadr m) pid))) 120000))))
 
     ;; A gauntlet of two fake engines: `pairs` pairs, at most `at-once` here.
     (defun match-config (pairs at-once)
@@ -152,24 +166,50 @@
           (fresh! 2)
           (let* ((ann (store-new-run! conn "match" "ann's run" (match-config 1 1) '() "ann" #f))
                  (carol (store-new-run! conn "match" "carol's secret" (match-config 1 1) '() "carol" #t))
-                 (page (lambda (who)
-                         (let ((s (session-state db)))
-                           (ui:set! s 'who who)
-                           (start-session! s)
-                           (ui:set! s 'page "everyone")
-                           (refresh-everyone! s)
-                           s)))
-                 (ids (lambda (s) (map (lambda (r) (assoc-ref 'id r)) (everyone-rows s)))))
-            (let ((bob (page "bob")) (watcher (page "")) (carol-page (page "carol")))
-              (assert-equal (list ann) (ids bob))
-              (assert-equal "ann" (assoc-ref 'owner (car (everyone-rows bob))))
-              (assert-equal (list ann) (ids watcher))
-              (assert-equal (list carol ann) (ids carol-page) "carol sees her own private run")
-              (assert-equal '() (runs-of bob "match") "bob's own pages show only his runs")
-              (open-everyone! bob ann)
-              (assert-equal ann (car (ui:get bob 'everyone-run)))
-              (assert-true (pair? (ui:render (maui-view bob)))))))))
+                 ;; The runs on the Everyone page, with their owners.
+                 (seen (lambda (who)
+                         (as-page who
+                           (lambda (s)
+                             (ui:set! s 'page "everyone")
+                             (refresh-everyone! s)
+                             (map (lambda (r) (cons (assoc-ref 'id r) (assoc-ref 'owner r))) (everyone-rows s)))))))
+            (assert-equal (list (cons ann "ann")) (seen "bob"))
+            (assert-equal (list (cons ann "ann")) (seen "") "a watcher")
+            (assert-equal (list (cons carol "carol") (cons ann "ann")) (seen "carol") "carol sees her own private run")
+            (assert-equal '() (seen "dave") "someone without access sees nothing")
+            (assert-equal (list '() ann #t)
+              (as-page "bob"
+                (lambda (s)
+                  (ui:set! s 'page "everyone")
+                  (refresh-everyone! s)
+                  (open-everyone! s ann)
+                  (list (runs-of s "match") (everyone-id s) (pair? (ui:render (maui-view s)))))))
+              "bob's own pages show only his runs; he can open ann's"))))
 
-    (define suite (make-group "service" (list test-outlives test-fair test-service-stops test-process-stops test-everyone)))
+    ;; Someone else's run being played shows its boards on the Everyone page,
+    ;; and its saved games can be played through there.
+    (define test-everyone-live
+      (make-test "the Everyone page shows the boards of another's run, and plays its games through"
+        (lambda ()
+          (fresh! 2)
+          (start! "ann" (match-config 6 2))
+          (let* ((id (run-of "ann"))
+                 (bob (let ((s (session-state db))) (ui:set! s 'who "bob") (start-session! s) (ui:set! s 'page "everyone") s))
+                 (ticking (lambda (done?) (lambda () (session-tick! bob) (done?)))))
+            (refresh-everyone! bob)
+            (open-everyone! bob id)
+            (assert-equal id (ui:get bob 'everyone-follows) "it follows the run being played")
+            (assert-true (wait-for 60 (ticking (lambda () (pair? (slots-of bob "everyone"))))) "boards appear")
+            (assert-true (pair? (ui:render (maui-view bob))))
+            (assert-true (wait-for 180 (ticking (lambda () (null? (playing-of "ann"))))) "the run ended")
+            (assert-true (wait-for 10 (ticking (lambda () (not (ui:get bob 'everyone-follows))))) "and is no longer followed")
+            (let ((games (cadr (view-ref (ui:get bob 'view-everyone) 'found))))
+              (assert-true (pair? games) "its games are listed")
+              (open-replay! bob "everyone" (car (car games)) (cadr (car games)))
+              (assert-true (wait-for 30 (ticking (lambda () (hash-map-ref (replay-of bob "everyone") 'data #f)))) "a game can be played through")
+              (assert-true (pair? (ui:render (maui-view bob)))))
+            (assert-equal '() (runs-of bob "match") "nothing of ann's is bob's")))))
+
+    (define suite (make-group "service" (list test-outlives test-fair test-service-stops test-process-stops test-everyone test-everyone-live)))
     (print-tap (run suite))
     (service-end!)))

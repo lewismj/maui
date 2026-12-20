@@ -9,14 +9,16 @@
 (module ui.session
   (import std.core std.collections std.actor std.fs std.time std.ui common.core.text
     domain.adjudicate domain.clock domain.record domain.spsa actor.engine actor.game actor.job actor.live actor.machines actor.run actor.service actor.worker data.store data.pgn ui.saver)
-  (export session-state start-session! session-tick! end-session!
+  (export session-state start-session! session-tick! end-session! handle!
     form-ref form-set! start-run! resume-run! stop-run! open-run! back-to-run! delete-run! export-games! game-pgn download-game!
     own-options shared-options add-engines! entrant entrant-ref entrant-set! remove-entrant! make-first!
     kind-title job-kind job-view playing? live? stopping? run-progress
     view-of view-ref games-a-minute runs-of many-engines?
     find-games! open-replay! close-replay! replay-of replay-ref replay-go! replay-auto! replay-neighbour!
     test-values!
-    compute-ref compute-set! owner-of refresh-everyone! open-everyone! everyone-rows
+    hosted? access-role admin-unlocked? named-admin? admin-page? open-admin! close-admin! admin-sign-in! admin-sign-out! ask-access!
+    refresh-people! set-person! person-limit-set! people-rows audit-rows set-private!
+    compute-ref compute-set! owner-of refresh-everyone! open-everyone! everyone-rows everyone-id slots-of board-key run-kind-of
     database-ref database-set! switch-database! set-downloads! read-facts!
     add-machine! remove-machine! check-machines! machine-text games-away)
   (begin
@@ -28,7 +30,11 @@
     ;; What the Compute page starts with: the most games at once on this
     ;; machine, the threads and hash (MB) of each engine, and other machines as
     ;; ((address . games) ...).
-    (define new-compute (list (cons 'games cores) (cons 'threads 1) (cons 'hash 256) (cons 'machines '())))
+    ;; Hosted, also: the most slots each person may use (0: no limit), with
+    ;; exceptions as ((person . slots) ...), and the most runs each may have
+    ;; playing or waiting.
+    (define new-compute (list (cons 'games cores) (cons 'threads 1) (cons 'hash 256) (cons 'machines '())
+                          (cons 'person-slots 0) (cons 'person-limits '()) (cons 'person-runs 4)))
 
     (define shared-form
       (list 'options "" 'tc "1+0.01" 'margin "20" 'book "" 'seed "1" 'at-once (max 1 (- cores 1)) 'adjudicate #t))
@@ -228,7 +234,15 @@
         ;; The Everyone page: everyone's runs that this page may see, as rows
         ;; of store-runs with what is playing (see refresh-everyone!); when
         ;; they were read; and the run opened there, as (id . run-view), or #f.
-        'everyone '() 'everyone-at 0 'everyone-run #f))
+        'everyone '() 'everyone-at 0
+        ;; The run opened there, as on a run's page; its boards, and the one
+        ;; enlarged; the run followed for them.
+        'view-everyone #f 'everyone-slots '() 'everyone-board #f 'everyone-follows #f
+        ;; Hosted: what this page may do, as the service's 'access gives it;
+        ;; busy when watchers have their share of the pages already; the page
+        ;; behind the admin password dialog, or #f, and why it was refused;
+        ;; whether the next run is private; the People page's rows and log.
+        'access #f 'busy #f 'admin-for #f 'admin-problem #f 'admin-checking #f 'private-new #f 'people '() 'audit '()))
 
     (defun job-kind (s) (let ((job (ui:get s 'job))) (and job (hash-map-ref job 'kind))))
     (defun playing? (s kind) (equal? kind (job-kind s)))
@@ -257,9 +271,96 @@
         (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (error (error-text r)))))
 
     ;; Who owns the runs this page starts: "" on your own machine, the person
-    ;; signed in when hosted, and #f for someone only watching.
+    ;; signed in when hosted, and #f for someone only watching or without
+    ;; access.
     (defun owner-of (s)
-      (let ((who (ui:get s 'who))) (cond ((not who) "") ((string=? who "") #f) (else who))))
+      (let ((who (ui:get s 'who)))
+        (cond ((not who) "") ((string=? who "") #f) ((member (access-role s) '(user admin)) who) (else #f))))
+
+    ;; --- access (hosted) -------------------------------------------------
+
+    (defun hosted? (s) (if (ui:get s 'who) #t #f))
+
+    ;; 'local on your own machine; otherwise as actor/service.eta: watcher,
+    ;; new, asked, refused, disabled, user or admin.
+    (defun access-role (s)
+      (cond ((not (hosted? s)) 'local) ((ui:get s 'access) (of (ui:get s 'access) 'role)) (else 'watcher)))
+
+    (defun named-admin? (s) (eq? 'admin (access-role s)))
+    (defun admin-unlocked? (s) (or (not (hosted? s)) (and (named-admin? s) (of (ui:get s 'access) 'admin) #t)))
+
+    ;; Pages that need admin rights when hosted.
+    (defun admin-page? (page) (member page '("compute" "database" "people")))
+
+    (defun open-admin! (s page) (ui:set! s 'admin-for page) (ui:set! s 'admin-problem #f))
+    (defun close-admin! (s) (ui:set! s 'admin-for #f) (ui:set! s 'admin-problem #f))
+
+    ;; Unlock admin rights for this page with the admin password, and open the
+    ;; page that asked for them.
+    (defun admin-sign-in! (s password)
+      (ui:set! s 'admin-problem #f)
+      (let ((r (catch (cons 'ok (service-call 'admin-login password)))))
+        (if (and (pair? r) (eq? (car r) 'ok))
+          (let ((page (ui:get s 'admin-for)))
+            (ui:set! s 'access (cdr r))
+            (close-admin! s)
+            (when page (ui:set! s 'page page) (admin-page-opened! s page)))
+          (ui:set! s 'admin-problem (error-text r)))))
+
+    (defun admin-sign-out! (s)
+      (guarded! s (lambda () (ui:set! s 'access (service-call 'admin-logout)) (ui:set! s 'page "home"))))
+
+    ;; Read what an admin page shows, now that it may be.
+    (defun admin-page-opened! (s page)
+      (cond ((string=? page "people") (refresh-people! s))
+        ((string=? page "compute") (load-compute! s))
+        ((string=? page "database") (guarded! s (lambda () (ui:set! s 'database (with-store s store-limits)))) (read-facts! s))
+        (else #f)))
+
+    (defun ask-access! (s reason)
+      (guarded! s
+        (lambda ()
+          (with-store s (lambda (conn) (store-ask-access! conn (ui:get s 'who) reason)))
+          (ui:set! s 'access (service-call 'access)))))
+
+    ;; Look again at what this page may do; load what it may now see.
+    (defun access-changed! (s)
+      (let ((before (access-role s)))
+        (ui:set! s 'access (catch (service-call 'access)))
+        (unless (list? (ui:get s 'access)) (ui:set! s 'access #f))
+        (unless (eq? before (access-role s))
+          (ui:set! s 'page "home")
+          (if (member (access-role s) '(watcher user admin))
+            (load-own! s)
+            (begin (ui:set! s 'runs '()) (for-each (lambda (k) (ui:set! s (view-key k) #f)) kinds))))))
+
+    (defun people-rows (s) (ui:get s 'people))
+    (defun audit-rows (s) (ui:get s 'audit))
+
+    (defun refresh-people! (s)
+      (guarded! s
+        (lambda ()
+          (with-store s
+            (lambda (conn)
+              (ui:set! s 'people (store-people conn))
+              (ui:set! s 'audit (store-audit conn 200)))))))
+
+    ;; status: "approved", "refused" or "disabled".
+    (defun set-person! (s person status)
+      (guarded! s
+        (lambda ()
+          (when (string=? person "") (error "type the person's name"))
+          (with-store s (lambda (conn) (store-set-person! conn person status (ui:get s 'who))))
+          (refresh-people! s)
+          (tell! s 'notice (string-append person ": " status)))))
+
+    ;; Make a run private, or not, which only its owner (or an admin) may.
+    (defun set-private! (s id private)
+      (guarded! s
+        (lambda ()
+          (with-store s (lambda (conn) (store-set-private! conn id private)))
+          (refresh-runs! s)
+          (refresh-everyone! s))))
 
     ;; --- compute -------------------------------------------------------
 
@@ -269,6 +370,14 @@
       (list (cons "Hash" (number->string (compute-ref s 'hash))) (cons "Threads" (number->string (compute-ref s 'threads)))))
 
     ;; Change a setting, for the next run. The forms keep to the most games.
+    ;; Set the slots of one person, or #f to give them everyone's again.
+    (defun person-limit-set! (s person n)
+      (guarded! s
+        (lambda ()
+          (when (string=? person "") (error "type the person's name"))
+          (let ((others (filter (lambda (x) (not (equal? person (car x)))) (compute-ref s 'person-limits))))
+            (compute-set! s 'person-limits (if n (append others (list (cons person n))) others))))))
+
     (defun compute-set! (s key v)
       (guarded! s
         (lambda ()
@@ -390,17 +499,68 @@
                             (cond ((of (car p) 'stopping) "Stopping") ((> (of (car p) 'slots) 0) "Playing") (else "Waiting for a slot"))))
                         r)))
                   (filter (lambda (r) (visible? s r)) runs))))
-            (let ((open (ui:get s 'everyone-run)))
-              (when open (read-everyone-run! s (car open))))))))
+            (let ((open (everyone-id s)))
+              (when open (read-everyone-run! s open)))))))
 
+    (defun everyone-id (s) (let ((v (ui:get s 'view-everyone))) (and v (view-ref v 'id))))
+
+    ;; Read the run opened on the Everyone page again, keeping what was chosen
+    ;; of its games; or close it if it may no longer be seen.
     (defun read-everyone-run! (s id)
-      (let ((r (filter (lambda (r) (equal? id (of r 'id))) (ui:get s 'everyone))))
-        (ui:set! s 'everyone-run
-          (and (pair? r) (cons id (with-store s (lambda (conn) (run-view conn id))))))))
+      (let ((row (filter (lambda (r) (equal? id (of r 'id))) (ui:get s 'everyone))) (old (ui:get s 'view-everyone)))
+        (if (null? row)
+          (close-everyone! s)
+          (with-store s
+            (lambda (conn)
+              (let* ((v (run-view conn id)) (same (and old (equal? id (view-ref old 'id))))
+                     (games (lambda (view) (of (view-ref view 'summary) 'games)))
+                     (fresh (run-hash id v)))
+                (ui:set! s 'view-everyone
+                  (if same
+                    (foldl (lambda (h key) (hash-map-assoc h key (view-ref old key))) fresh '(engine which found found-at))
+                    fresh))
+                (when (or (not same) (not (equal? (games old) (games (ui:get s 'view-everyone)))))
+                  (find! s conn 'view-everyone))
+                (follow-everyone! s (and (of (car row) 'state) id))))))))
 
-    (defun open-everyone! (s id) (guarded! s (lambda () (read-everyone-run! s id))))
+    (defun close-everyone! (s)
+      (follow-everyone! s #f)
+      (ui:set! s 'view-everyone #f)
+      (when (replay-of s "everyone") (close-replay! s)))
 
-    (defun view-key (kind) (case (string->symbol kind) ((sprt) 'view-sprt) ((spsa) 'view-spsa) (else 'view-match)))
+    ;; Follow the run being played that is open on the Everyone page, for its
+    ;; boards; `id` #f follows none.
+    (defun follow-everyone! (s id)
+      (let ((was (ui:get s 'everyone-follows)) (pid (whereis (store-remote))))
+        (unless (equal? was id)
+          (when (and was pid) (send pid (list 'unfollow (self) (cons 'run was)))))
+        (when (and id pid) (send pid (list 'follow (self) (cons 'run id))))
+        (unless (equal? was id)
+          (ui:set! s 'everyone-slots '())
+          (ui:set! s 'everyone-board #f))
+        (ui:set! s 'everyone-follows id)))
+
+    (defun open-everyone! (s id)
+      (guarded! s
+        (lambda ()
+          (unless (equal? id (everyone-id s))
+            (when (replay-of s "everyone") (close-replay! s))
+            (ui:set! s 'everyone-slots '())
+            (ui:set! s 'everyone-board #f))
+          (read-everyone-run! s id))))
+
+    (defun view-key (kind) (case (string->symbol kind) ((sprt) 'view-sprt) ((spsa) 'view-spsa) ((everyone) 'view-everyone) (else 'view-match)))
+
+    ;; The boards shown on a page, and the key of the one enlarged. The
+    ;; Everyone page has its own.
+    (defun slots-of (s kind)
+      (cond ((string=? kind "everyone") (ui:get s 'everyone-slots))
+        ((equal? kind (ui:get s 'slots-kind #f)) (ui:get s 'slots))
+        (else '())))
+    (defun board-key (kind) (if (string=? kind "everyone") 'everyone-board 'board))
+    ;; What kind of run a page shows: its own, or the opened one's.
+    (defun run-kind-of (s kind)
+      (if (string=? kind "everyone") (let ((v (ui:get s 'view-everyone))) (if v (of (view-ref v 'config) 'kind) "match")) kind))
     ;; The run on a page, or #f: a hash of id, config, status, summary,
     ;; history (newest first), charted (the history as the chart has it), engines,
     ;; pairs (recent ones, newest first), found (its games that fit engine and
@@ -435,10 +595,13 @@
     (defun show-run! (s key id v)
       (let ((config (car v)))
         (when (string=? "spsa" (of config 'kind)) (ui:set! s 'parameter #f))
-        (ui:set! s key
-          (hash-map 'charted (charted (reverse (list-ref v 3)) #f) 'id id 'config config 'status (cadr v) 'summary (caddr v) 'history (reverse (list-ref v 3))
-            'engines (list-ref v 4) 'pairs '() 'found #f 'found-at 0 'stale #f 'engine (if (many-engines? config) #f 0) 'which "all" 'started (time:monotonic-ms) 'before (of (caddr v) 'games)))
+        (ui:set! s key (run-hash id v))
         (config->form! s config)))
+
+    (defun run-hash (id v)
+      (let ((config (car v)))
+        (hash-map 'charted (charted (reverse (list-ref v 3)) #f) 'id id 'config config 'status (cadr v) 'summary (caddr v) 'history (reverse (list-ref v 3))
+          'engines (list-ref v 4) 'pairs '() 'found #f 'found-at 0 'stale #f 'engine (if (many-engines? config) #f 0) 'which "all" 'started (time:monotonic-ms) 'before (of (caddr v) 'games))))
 
     (defun load! (s id)
       (with-store s
@@ -622,8 +785,12 @@
       (unless (service-running?) (start-service! (ui:get s 'db) '()))
       (let ((pid (whereis (store-remote))))
         (ui:set! s 'service-ref (monitor pid))
+        ;; Hosted, the page says who it is for before anything else.
+        (when (hosted? s)
+          (let ((a (service-call 'page (ui:get s 'who))))
+            (if (eq? a 'busy) (ui:set! s 'busy (time:monotonic-ms)) (ui:set! s 'access a))))
         (when (owner-of s) (send pid (list 'follow (self) (cons 'owner (owner-of s)))))
-        (unless (ui:get s 'job)
+        (unless (or (ui:get s 'job) (not (owner-of s)))
           (let ((mine (filter (lambda (j) (equal? (owner-of s) (of j 'owner))) (service-call 'playing))))
             (when (pair? mine) (take-up! s (car mine)))))))
 
@@ -639,29 +806,43 @@
       (guarded! s
         (lambda ()
           (join-service! s)
-          (ui:set! s 'compute (with-store s (lambda (conn) (store-setting conn "compute" new-compute))))
-          ;; Saved settings may lack the newest ones.
-          (ui:update! s 'compute (lambda (c) (map (lambda (d) (cons (car d) (or (of c (car d)) (cdr d)))) new-compute)))
-          (ui:set! s 'database (with-store s store-limits))
-          (ui:set! s 'downloads (with-store s (lambda (conn) (store-setting conn "downloads" (default-downloads)))))
-          (check-machines! s)
-          (keep-within! s)
-          (refresh-runs! s)
-          (for-each
-            (lambda (kind) (let ((runs (runs-of s kind))) (when (pair? runs) (load! s (of (car runs) 'id)))))
-            kinds))))
+          (when (and (not (ui:get s 'busy)) (member (access-role s) '(local watcher user admin)))
+            (load-own! s)))))
+
+    (defun load-compute! (s)
+      (ui:set! s 'compute (with-store s (lambda (conn) (store-setting conn "compute" new-compute))))
+      ;; Saved settings may lack the newest ones.
+      (ui:update! s 'compute (lambda (c) (map (lambda (d) (cons (car d) (or (of c (car d)) (cdr d)))) new-compute))))
+
+    ;; What a page shows: its person's newest run of each kind, and what is
+    ;; needed to start one. A watcher has none.
+    (defun load-own! (s)
+      (when (owner-of s)
+        (load-compute! s)
+        (ui:set! s 'database (with-store s store-limits))
+        (ui:set! s 'downloads (with-store s (lambda (conn) (store-setting conn "downloads" (default-downloads)))))
+        (unless (hosted? s) (check-machines! s))
+        (keep-within! s))
+      (refresh-runs! s)
+      (for-each
+        (lambda (kind) (let ((runs (runs-of s kind))) (when (pair? runs) (load! s (of (car runs) 'id)))))
+        kinds))
 
     (defun export-games! (s kind)
       (guarded! s
         (lambda ()
           (let* ((view (view-of s kind)) (id (view-ref view 'id)) (config (view-ref view 'config)) (title (string-append "Maui run " (number->string id))))
+            (if (hosted? s)
+              ;; Hosted, files go to the browser, never to the server's disk.
+              (ui:download (with-store s (lambda (conn) (run->pgn conn id title (lambda (pair) (side-names config pair)))))
+                (string-append "run-" (number->string id) ".pgn") "application/x-chess-pgn")
             (open-saver! s (string-append "Save the games of run " (number->string id)) (string-append "run-" (number->string id) ".pgn") ".pgn"
               (lambda (path)
                 (guarded! s
                   (lambda ()
                     (let ((n (with-store s (lambda (conn) (export-run! conn id title (lambda (pair) (side-names config pair)) path)))))
                       (tell! s 'notice (string-append "Wrote " (number->string n) " games to " path))
-                      #t)))))))))
+                      #t))))))))))
 
     ;; One game of the run on a page as PGN: as saved, or as its board has it
     ;; while it is played or waits for the other game of its pair.
@@ -671,7 +852,7 @@
              (saved (with-store s (lambda (conn) (let ((g (store-game conn run pair game))) (and g (cons g (store-moves conn run pair game))))))))
         (if saved
           (game->pgn event round (car sides) (cadr sides) (car saved) (cdr saved))
-          (let* ((slots (filter (lambda (x) (and (= pair (hash-map-ref x 'pair)) (= game (hash-map-ref x 'game)))) (if (live? s kind) (ui:get s 'slots) '())))
+          (let* ((slots (filter (lambda (x) (and (= pair (hash-map-ref x 'pair)) (= game (hash-map-ref x 'game)))) (if (or (live? s kind) (string=? kind "everyone")) (slots-of s kind) '())))
                  (slot (if (null? slots) (error "this game was not saved") (car slots)))
                  (data (hash-map-ref slot 'data)) (result (or (hash-map-ref slot 'result) '(#f unterminated))))
             (sans->pgn event round (car sides) (cadr sides) (car result) (cadr result)
@@ -682,6 +863,8 @@
       (guarded! s
         (lambda ()
           (let ((text (game-pgn s kind pair game)) (number (game-number pair game)))
+            (if (hosted? s)
+              (ui:download text (string-append "run-" (number->string (view-ref (view-of s kind) 'id)) "-game-" number ".pgn") "application/x-chess-pgn")
             (open-saver! s (string-append "Save game " number) (string-append "run-" (number->string (view-ref (view-of s kind) 'id)) "-game-" number ".pgn") ".pgn"
               (lambda (path)
                 (guarded! s
@@ -690,7 +873,7 @@
                       (write-string text port)
                       (close-port port))
                     (tell! s 'notice (string-append "Saved " path))
-                    #t))))))))
+                    #t)))))))))
 
     ;; --- playing -------------------------------------------------------
 
@@ -700,7 +883,7 @@
       (let ((ticket
               (service-call 'start
                 (list (cons 'kind kind) (cons 'id id) (cons 'config config) (cons 'key-path (key-path s))
-                  (cons 'machines (compute-ref s 'machines)) (cons 'owner (owner-of s)) (cons 'private #f)))))
+                  (cons 'machines (compute-ref s 'machines)) (cons 'owner (owner-of s)) (cons 'private (and (hosted? s) (ui:get s 'private-new)))))))
         (clear-boards! s)
         (ui:set! s 'slots-kind kind)
         (close-replay! s)
@@ -765,15 +948,15 @@
       (cond ((null? xs) #f) ((p (car xs)) (cons new (cdr xs)))
         (else (let ((rest (replace-first p new (cdr xs)))) (and rest (cons (car xs) rest))))))
 
-    (defun show-game! (s pair game data)
-      (let ((slots (ui:get s 'slots)) (slot (hash-map 'pair pair 'game game 'data data 'result #f)))
-        (ui:set! s 'slots
+    (defun show-game! (s pair game data . key)
+      (let* ((key (if (pair? key) (car key) 'slots)) (slots (ui:get s key)) (slot (hash-map 'pair pair 'game game 'data data 'result #f)))
+        (ui:set! s key
           (or (replace-first (lambda (x) (= pair (hash-map-ref x 'pair))) slot slots)
             (replace-first slot-ended? slot slots)
             (append slots (list slot))))))
 
-    (defun end-game! (s pair game result)
-      (ui:update! s 'slots
+    (defun end-game! (s pair game result . key)
+      (ui:update! s (if (pair? key) (car key) 'slots)
         (lambda (slots)
           (map
             (lambda (x)
@@ -790,13 +973,22 @@
           ((machine) (apply set-machine-state! s (cdr m)))
           ((replay) (apply show-replay! s (cdr m)))
           ((run-event) (run-event! s (cadr m) (caddr m) (list-ref m 3)))
+          ((access-changed) (access-changed! s))
           ((DOWN) (when (equal? (cadr m) (ui:get s 'service-ref)) (service-lost! s)))
           (else #f))))
 
     ;; Something has happened to a run this page follows.
     (defun run-event! (s ticket id m)
       (let ((job (ui:get s 'job)) (what (and (pair? m) (car m))))
+        (when (and id (equal? id (ui:get s 'everyone-follows)))
+          (case what
+            ((live) (show-game! s (cadr m) (caddr m) (list-ref m 3) 'everyone-slots))
+            ((live-over) (end-game! s (cadr m) (caddr m) (drop 3 m) 'everyone-slots))
+            ((job-ended job-failed) (ui:set! s 'everyone-at 0))
+            (else #f)))
         (cond
+          ;; Only the Everyone page follows it.
+          ((and (eq? what 'live) (not (and job (equal? ticket (hash-map-ref job 'ticket))))) #f)
           ((eq? what 'machine) (apply set-machine-state! s (cdr m)))
           ((and job (equal? ticket (hash-map-ref job 'ticket))) (handle-job! s m))
           ;; Its person started it on another page.
@@ -836,7 +1028,12 @@
     (define facts-ms 5000)
     (define everyone-ms 2000)
 
+    ;; A page turned away for being one watcher too many ends soon after it
+    ;; has said so, to free its place.
+    (define busy-ms 3000)
+
     (defun session-tick! (s)
+      (when (and (ui:get s 'busy) (> (- (time:monotonic-ms) (ui:get s 'busy)) busy-ms)) (exit (self) 'busy))
       (when (> (time:monotonic-ms) (ui:get s 'message-ends)) (clear-messages! s))
       (replay-tick! s)
       ;; Between runs the file is left alone, for the command line.

@@ -80,19 +80,8 @@
         (for-each one-line opening)
         (append (list (local-spec folder (car pair)) (local-spec folder (cadr pair))) (drop 2 pair))))
 
-    ;; Stop the pair played by `player` if `owner` goes away: the actor that
-    ;; asked for it, or its machine.
-    (defun guard! (owner player)
-      (spawn
-        (lambda ()
-          (let ((gone (monitor owner)) (over (monitor player)))
-            (let loop ()
-              (let ((m (receive-after 'wait)))
-                (cond ((not (and (pair? m) (eq? (car m) 'DOWN))) (loop))
-                  ((equal? (cadr m) over) #t)
-                  ((equal? (cadr m) gone) (send player 'stop) (loop))
-                  (else (loop)))))))))
-
+    ;; guard! (match.eta) stops the pair if the actor that asked for it, or its
+    ;; machine, goes away.
     (defun play (folder owner id pair)
       (guard! owner (self))
       (play-for! owner id (lambda () (local-pair folder pair))))

@@ -3,7 +3,7 @@
 
 (module data.pgn
   (import std.core std.collections std.io chess.rules domain.uci actor.game data.store)
-  (export write-game game->pgn sans->pgn export-run!)
+  (export write-game game->pgn sans->pgn export-run! run->pgn)
   (begin
 
     (defun result-text (winner) (case winner ((white) "1-0") ((black) "0-1") ((draw) "1/2-1/2") (else "*")))
@@ -64,7 +64,16 @@
     ;; Write every game of a run to `path`; returns how many. `(names
     ;; pair)` lists the two engines' names, the first having white in game 1.
     (defun export-run! (conn run event names path)
-      (let ((port (open-output-file path)) (games (store-games conn run)))
+      (let* ((port (open-output-file path)) (n (write-run! conn run event names port)))
+        (close-port port)
+        n))
+
+    ;; The same, as text.
+    (defun run->pgn (conn run event names)
+      (let ((port (open-output-string))) (write-run! conn run event names port) (get-output-string port)))
+
+    (defun write-run! (conn run event names port)
+      (let ((games (store-games conn run)))
         (for-each
           (lambda (g)
             (let* ((pair (car g)) (n (cadr g)) (first-white? (= n 1)) (sides (names pair)))
@@ -75,5 +84,4 @@
                 (caddr g)
                 (store-moves conn run pair n))))
           games)
-        (close-port port)
         (length games)))))

@@ -189,14 +189,37 @@
     ;; Openings are read here, so other machines do not need the book.
     ;; Played through Maui's service (`conn` is its name), the places are
     ;; shared with other runs, and the service lends them a pair at a time.
+    ;; A worker lost during the run is tried again each minute, and used again
+    ;; if it is back.
     (defun places (conn run away)
       (let* ((config (of run 'config)) (book (of config 'book)) (games (of config 'at-once))
+             (files (filter (lambda (f) (not (equal? book (car f)))) (of run 'files)))
+             (join (lambda (machine) (and away (join-machine (car away) machine files (caddr away)))))
+             ;; ((address . place name) ...) of the machines joined
+             (joined (vector '()))
              (others
-               (if away
-                 (join-machines (car away) (cadr away) (filter (lambda (f) (not (equal? book (car f)))) (of run 'files)) (caddr away))
-                 '()))
+               (filter pair?
+                 (map
+                   (lambda (machine)
+                     (let ((p (join machine)))
+                       (when p (vector-set! joined 0 (cons (cons (car machine) (place-name p)) (vector-ref joined 0))))
+                       p))
+                   (if away (cadr away) '()))))
+             (rejoin
+               (lambda (names)
+                 (filter pair?
+                   (map
+                     (lambda (machine)
+                       (let ((was (assoc-ref (car machine) (vector-ref joined 0))))
+                         (and was (not (member was names))
+                           (let ((p (join machine)))
+                             (when p
+                               (vector-set! joined 0 (cons (cons (car machine) (place-name p))
+                                                       (filter (lambda (j) (not (equal? (car j) (car machine)))) (vector-ref joined 0)))))
+                             p))))
+                     (if away (cadr away) '())))))
              (all (append (if (> games 0) (list (here games)) '()) others)))
-        (if (store-remote? conn) (lend conn run all) all)))
+        (place-spec all (and (store-remote? conn) (lend conn run all)) rejoin)))
 
     ;; The most threads an engine of the run uses.
     (defun threads (config)
@@ -208,10 +231,11 @@
       (let ((id (of run 'id)) (tell (lambda (m) (let ((pid (whereis service))) (when pid (send pid m))))))
         (tell (list 'slots-register id (or (of run 'owner) "") (threads (of run 'config))
                 (map (lambda (p) (cons (place-name p) (place-games p))) places) (self)))
-        (lent-places places
+        (list
           (lambda (ready) (tell (list 'slots-ready id ready)))
           (lambda (place) (tell (list 'slots-release id place)))
-          (lambda (place) (tell (list 'slots-lost id place))))))
+          (lambda (place) (tell (list 'slots-lost id place)))
+          (lambda (place games) (tell (list 'slots-gained id place games))))))
 
     (defun play-sprt! (conn id config conditions saved on-pair stop?)
       (let ((r (run-sprt! (of config 'new) (of config 'base) conditions (of config 'test)

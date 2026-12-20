@@ -10,7 +10,7 @@
 (module actor.machines
   (import std.core std.collections std.actor std.actor.node std.actor.agent std.fs std.os std.regex common.core.text
     actor.match actor.worker)
-  (export read-key check-address machine-state join-machines)
+  (export read-key check-address machine-state join-machine join-machines)
   (begin
 
     ;; The key: the first line of a file.
@@ -107,9 +107,9 @@
     ;; The places to play on those machines that can be used (see match.eta).
     ;; Calls (tell address games text) with how each one is, now and later.
     (defun join-machines (key-path machines files tell)
-      (filter pair?
-        (map
-          (lambda (machine)
-            (let ((r (catch (cons 'ok (join! (read-key key-path) machine files tell)))))
-              (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (begin (tell (car machine) 0 (error-text r)) #f))))
-          machines)))))
+      (filter pair? (map (lambda (machine) (join-machine key-path machine files tell)) machines)))
+
+    ;; The place to play on one machine, or #f if it cannot be used.
+    (defun join-machine (key-path machine files tell)
+      (let ((r (catch (cons 'ok (join! (read-key key-path) machine files tell)))))
+        (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) (begin (tell (car machine) 0 (error-text r)) #f))))))

@@ -20,6 +20,15 @@
 ;;;   ('stop-all from ref)               stop every run; replies when all ended
 ;;;   ('switch from ref path)            use another file; none may be playing
 ;;;   ('close from ref)                  close the file if nothing is playing
+;;;   ('page from ref person)            a hosted page, for `person` as the
+;;;                                    sign-in proxy gives it ("" for a
+;;;                                    watcher); the value is its access, as
+;;;                                    for 'access, or 'busy if watchers have
+;;;                                    their share of the pages already
+;;;   ('access from ref)                 what the asking page may do: an alist
+;;;                                    of person, role and admin (see below)
+;;;   ('admin-login from ref password)   unlock admin rights for this page
+;;;   ('admin-logout from ref)
 ;;; Told:
 ;;;   ('follow from key)                 send `from` what happens to the runs of
 ;;;                                    an owner, key ('owner . name), or to one
@@ -33,10 +42,23 @@
 ;;; and the job to the relay, so if the service ends, its runs end with it;
 ;;; started again by its supervisor, it carries on with the runs that were
 ;;; playing, when told to ('resume).
+;;;
+;;; When hosted, every request from a page is checked against its person's
+;;; account as it is now, not as it was when the page opened. A page's
+;;; person is what it said when it registered ('page), which ui:serve took
+;;; from the proxy's header. Requests from Maui's own actors, such as a run
+;;; saving its games, are not from a page and are not checked. Roles:
+;;;   watcher   not signed in: may watch runs that are not private
+;;;   new, asked, refused, disabled
+;;;             signed in without access: may only ask for it, once
+;;;   user      approved: plays and watches runs, sees their own private ones
+;;;   admin     named in the admins file (actor/access.eta); has admin rights
+;;;             on a page for 30 minutes after their admin password, and
+;;;             after each use: Compute, Database, People, and every run
 
 (module actor.service
   (import std.core std.collections std.actor std.actor.supervisor std.fs std.time common.core.text
-    domain.slots actor.job actor.match actor.worker data.store)
+    domain.slots actor.access actor.job actor.match actor.worker data.store)
   (export start-service! service-running? service-call service-stop! service-end!)
   (begin
 
@@ -98,8 +120,11 @@
     ;;   4 followers: ((pid ref key) ...)
     ;;   5 slots (domain/slots.eta)           6 runs' actors by id, for slots
     ;;   7 when the file was last used        8 the next run's age, for slots
+    ;;   9 hosted pages: (#(pid ref person admin-until) ...)
+    ;;  10 failed admin passwords: ((person count . until) ...)
+    ;;  11 the Compute page's settings, as last saved
 
-    (defun make-state (db opts) (vector db #f opts '() '() (slots-new) '() 0 0))
+    (defun make-state (db opts) (vector db #f opts '() '() (slots-new) '() 0 0 '() '() '()))
     (defun st-db (st) (vector-ref st 0))
     (defun st-hosted? (st) (if (assoc-ref 'hosted (vector-ref st 2)) #t #f))
     (defun jobs (st) (vector-ref st 3))
@@ -182,9 +207,12 @@
     (defun do-store! (st from ref op args)
       (let ((r (attempt
                  (lambda ()
-                   (when (and (eq? op 'delete-run) (job-by st (lambda (j) (equal? (car args) (job-id j)))))
-                     (error "this run is being played: stop it first"))
-                   (store-apply (conn! st) op args)))))
+                   (let ((after (check-store st from op args)))
+                     (when (and (eq? op 'delete-run) (job-by st (lambda (j) (equal? (car args) (job-id j)))))
+                       (error "this run is being played: stop it first"))
+                     (let ((value (after (store-apply (conn! st) op args))))
+                       (when (eq? op 'set-person) (person-changed! st (car args) (cadr args)))
+                       value))))))
         (send from (list 'store-reply ref (car r) (cdr r)))
         (when (and (car r) (eq? op 'set-setting) (equal? "compute" (car args))) (here-capacity! st))))
 
@@ -193,6 +221,7 @@
       (let* ((c (vector-ref st 1))
              (compute (and c (store-setting c "compute" #f)))
              (games (or (and compute (assoc-ref 'games compute)) cores)))
+        (vector-set! st 11 (or compute '()))
         (set-slots! st (slots-set-place (vector-ref st 5) 'here games))
         (lend! st)))
 
@@ -204,6 +233,7 @@
     (defun job-kind (j) (vector-ref j 4))
     (defun job-owner (j) (vector-ref j 5))
     (defun job-stopping? (j) (vector-ref j 6))
+    (defun job-private? (j) (vector-ref j 7))
 
     (defun job-by (st test) (let ((js (filter test (jobs st)))) (and (pair? js) (car js))))
     (defun without-job! (st j) (vector-set! st 3 (filter (lambda (x) (not (eq? x j))) (jobs st))))
@@ -233,7 +263,7 @@
                (pid (spawn (lambda () (relay service spec))))
                (ref (begin (link pid) (monitor pid))))
           (vector-set! st 3
-            (append (jobs st) (list (vector pid ref pid id (assoc-ref 'kind spec) (or (assoc-ref 'owner spec) "") #f))))
+            (append (jobs st) (list (vector pid ref pid id (assoc-ref 'kind spec) (or (assoc-ref 'owner spec) "") #f (if (assoc-ref 'private spec) #t #f)))))
           pid)))
 
     (defun stop! (st ticket)
@@ -245,7 +275,7 @@
 
     (defun playing (st)
       (map (lambda (j) (list (cons 'ticket (job-ticket j)) (cons 'id (job-id j)) (cons 'kind (job-kind j))
-                         (cons 'owner (job-owner j)) (cons 'stopping (job-stopping? j))
+                         (cons 'owner (job-owner j)) (cons 'private (job-private? j)) (cons 'stopping (job-stopping? j))
                          (cons 'slots (if (job-id j) (slots-run-use (vector-ref st 5) (job-id j)) 0))))
         (jobs st)))
 
@@ -317,11 +347,17 @@
           (set-slots! st (slots-add-run s id owner (if (st-hosted? st) threads 1) caps (vector-ref st 8))))
         (lend! st)))
 
-    (defun no-limit (person) #f)
+    ;; When hosted, each person may use at most the Compute page's slots for
+    ;; them: a number for everyone, 0 for no limit, with exceptions by name.
+    (defun person-limit (st)
+      (let* ((compute (vector-ref st 11)) (all (or (assoc-ref 'person-slots compute) 0)) (some (or (assoc-ref 'person-limits compute) '())))
+        (lambda (person)
+          (let ((n (if (assoc person some) (cdr (assoc person some)) all)))
+            (and (st-hosted? st) (number? n) (> n 0) n)))))
 
     (defun lend! (st)
       (let loop ()
-        (let ((next (slots-next (vector-ref st 5) no-limit)))
+        (let ((next (slots-next (vector-ref st 5) (person-limit st))))
           (when next
             (set-slots! st (slots-grant (vector-ref st 5) (car next) (cdr next)))
             (let ((pid (assoc-ref (car next) (vector-ref st 6))))
@@ -337,7 +373,228 @@
           ((slots-ready) (when (slots-run? s id) (set-slots! st (slots-ready s id (caddr m))) (lend! st)))
           ((slots-release) (set-slots! st (slots-release s id (caddr m))) (lend! st))
           ((slots-lost) (when (slots-run? s id) (set-slots! st (slots-cap s id (caddr m) 0)) (lend! st)))
+          ((slots-gained)
+           (when (slots-run? s id)
+             (let* ((place (caddr m)) (games (list-ref m 3))
+                    (s (slots-set-place s place (max games (or (assoc-ref place (slots-places s)) 0)))))
+               (set-slots! st (slots-cap s id place games))
+               (lend! st))))
           (else #f))))
+
+    ;; --- who is asking (hosted) ------------------------------------------
+
+    (defun pages (st) (vector-ref st 9))
+    (defun page-of (st pid) (let ((ps (filter (lambda (p) (equal? pid (vector-ref p 0))) (pages st)))) (and (pair? ps) (car ps))))
+    (defun admins-path (st) (assoc-ref 'admins (vector-ref st 2)))
+
+    ;; Watchers may have at most this share of the pages, so that people who
+    ;; play runs can always get in.
+    (define watchers-share 0.6)
+    (defun most-watchers (st) (exact (floor (* watchers-share (or (assoc-ref 'max-pages (vector-ref st 2)) 200)))))
+
+    (defun page! (st from ref person)
+      (let ((watchers (length (filter (lambda (p) (equal? "" (vector-ref p 2))) (pages st)))))
+        (if (and (equal? person "") (not (page-of st from)) (>= watchers (most-watchers st)))
+          (reply! from ref #t 'busy)
+          (let ((r (attempt
+                     (lambda ()
+                       (unless (string? person) (error "a page's person is a string"))
+                       (unless (page-of st from)
+                         (vector-set! st 9 (cons (vector from (monitor from) person 0) (pages st))))
+                       (access st from)))))
+            (reply! from ref (car r) (cdr r))))))
+
+    (defun role (st person)
+      (cond ((equal? person "") 'watcher)
+        ((admin-named? (admins-path st) person) 'admin)
+        (else
+          (let ((p (store-person (conn! st) person)))
+            (if p (let ((status (assoc-ref 'status p))) (if (string=? status "approved") 'user (string->symbol status))) 'new)))))
+
+    ;; What the page of `pid` may do, as an alist of person, role and admin
+    ;; (whether its admin rights are unlocked). Not a page: Maui's own.
+    (defun access (st pid)
+      (let ((p (page-of st pid)))
+        (if (not p)
+          (list (cons 'person #f) (cons 'role 'internal) (cons 'admin #t))
+          (let* ((person (vector-ref p 2)) (r (role st person)))
+            (list (cons 'person person) (cons 'role r) (cons 'admin (and (eq? r 'admin) (> (vector-ref p 3) (time:monotonic-ms)))))))))
+
+    (defun person-of (a) (assoc-ref 'person a))
+    (defun role-of (a) (assoc-ref 'role a))
+    (defun internal? (a) (eq? 'internal (role-of a)))
+
+    ;; Each raises the error to give unless the page may; each returns the
+    ;; page's access.
+    (defun reader! (st pid)
+      (let ((a (access st pid)))
+        (unless (member (role-of a) '(internal watcher user admin))
+          (error (if (eq? 'disabled (role-of a)) "your access has been turned off" "you do not have access yet")))
+        a))
+
+    (defun user! (st pid)
+      (let ((a (reader! st pid)))
+        (unless (member (role-of a) '(internal user admin)) (error "sign in to do this"))
+        a))
+
+    (define admin-ms 1800000)
+    (defun admin! (st pid)
+      (let ((a (access st pid)) (p (page-of st pid)))
+        (unless (internal? a)
+          (unless (eq? 'admin (role-of a)) (error "only an admin may do this"))
+          (unless (assoc-ref 'admin a) (error "enter your admin password first"))
+          (vector-set! p 3 (+ (time:monotonic-ms) admin-ms)))
+        a))
+
+    (defun admin? (a) (and (assoc-ref 'admin a) #t))
+
+    ;; A row of store-runs, or a job, that the page may see.
+    (defun row-visible? (a owner private)
+      (or (internal? a) (not private) (equal? owner (person-of a)) (admin? a)))
+
+    (defun run-row (st id) (let ((r (store-run (conn! st) id))) (or r (error "there is no such run"))))
+
+    ;; Whether the page may read run `id`; raises if not.
+    (defun readable! (st pid id)
+      (let ((a (reader! st pid)))
+        (unless (internal? a)
+          (let ((r (run-row st id)))
+            (unless (row-visible? a (assoc-ref 'owner r) (assoc-ref 'private r)) (error "there is no such run"))))
+        a))
+
+    ;; Whether the page may change run `id`: its owner's, or an admin's.
+    (defun owned! (st pid id)
+      (let ((a (user! st pid)))
+        (unless (internal? a)
+          (let ((r (run-row st id)))
+            (unless (equal? (person-of a) (assoc-ref 'owner r))
+              (admin! st pid)
+              (audit! st (person-of a) "changed another's run" (number->string id)))))
+        a))
+
+    (defun audit! (st person what detail) (catch (store-audit! (conn! st) (or person "") what detail)))
+
+    (define run-reads '(run results halves spsa-state spsa-history games game moves engine-stats find-games))
+    ;; What only Maui's own actors may do.
+    (define internal-only '(new-run finish-run add-pair add-game playing last-run audit!))
+
+    ;; Check a store operation from `pid`; returns what to do to its value.
+    (defun check-store (st pid op args)
+      (let ((same (lambda (x) x)) (a (access st pid)))
+        (cond
+          ((internal? a) same)
+          ((member op run-reads) (readable! st pid (car args)) same)
+          ((eq? op 'runs)
+           (reader! st pid)
+           (lambda (rows) (filter (lambda (r) (row-visible? a (assoc-ref 'owner r) (assoc-ref 'private r))) rows)))
+          ((eq? op 'setting)
+           (if (member (car args) '("compute" "downloads")) (user! st pid) (admin! st pid))
+           same)
+          ((eq? op 'limits) (user! st pid) same)
+          ((eq? op 'facts) (admin! st pid) same)
+          ((member op '(set-setting limit))
+           (admin! st pid)
+           (audit! st (person-of a) (string-append "changed " (if (eq? op 'limit) "database" (car args))) (datum-text (cdr args)))
+           same)
+          ((eq? op 'delete-run) (owned! st pid (car args)) (audit! st (person-of a) "deleted a run" (number->string (car args))) same)
+          ((eq? op 'set-private) (owned! st pid (car args)) same)
+          ((member op '(people audit)) (admin! st pid) same)
+          ((eq? op 'set-person)
+           (admin! st pid)
+           (when (equal? (car args) (person-of a)) (error "you cannot change your own access"))
+           (unless (equal? (caddr args) (person-of a)) (error "a decision is in the name of who made it"))
+           (audit! st (person-of a) (cadr args) (car args))
+           same)
+          ((eq? op 'person)
+           (unless (equal? (car args) (person-of a)) (admin! st pid))
+           same)
+          ((eq? op 'ask-access)
+           (unless (and (equal? (car args) (person-of a)) (eq? 'new (role-of a))) (error "you have asked already"))
+           (unless (and (string? (cadr args)) (<= (string-length (cadr args)) 500)) (error "say why in at most 500 characters"))
+           (audit! st (person-of a) "asked for access" "")
+           same)
+          (else (error "this cannot be done from a page")))))
+
+    (defun datum-text (x) (let ((p (open-output-string))) (write x p) (let ((s (get-output-string p))) (if (> (string-length s) 400) (substring s 0 400) s))))
+
+    ;; The most runs a person may have playing or waiting at once.
+    (defun most-runs (st) (let ((n (assoc-ref 'person-runs (vector-ref st 11)))) (if (and (number? n) (> n 0)) n 4)))
+
+    ;; A run to start for the page: its owner is the page's person, whatever
+    ;; the spec says.
+    (defun start-spec (st pid spec)
+      (let ((a (user! st pid)))
+        (if (internal? a)
+          spec
+          (let ((person (person-of a)) (id (assoc-ref 'id spec)))
+            (when id (owned! st pid id))
+            (when (>= (length (filter (lambda (j) (equal? person (job-owner j))) (jobs st))) (most-runs st))
+              (error (string-append "you have " (number->string (most-runs st)) " runs playing or waiting already")))
+            (cons (cons 'owner (if id (assoc-ref 'owner (run-row st id)) person))
+              (cons (cons 'private (if id (assoc-ref 'private (run-row st id)) (and (assoc-ref 'private spec) #t)))
+                (filter (lambda (x) (not (member (car x) '(owner private)))) spec)))))))
+
+    (defun may-stop! (st pid ticket)
+      (let ((a (user! st pid)) (j (job-by st (lambda (j) (equal? ticket (job-ticket j))))))
+        (when (and j (not (internal? a)) (not (equal? (person-of a) (job-owner j))))
+          (admin! st pid)
+          (audit! st (person-of a) "stopped another's run" (if (job-id j) (number->string (job-id j)) "")))))
+
+    (defun may-follow? (st pid key)
+      (let ((a (catch (reader! st pid))))
+        (and (pair? a) (list? a)
+          (or (internal? a)
+            (and (eq? 'owner (car key)) (equal? (cdr key) (person-of a)))
+            (and (eq? 'run (car key)) (pair? (catch (readable! st pid (cdr key)))))))))
+
+    ;; A person's access changed: their pages look again, and a person no
+    ;; longer approved has their runs stopped. They can be resumed.
+    (defun person-changed! (st person status)
+      (for-each (lambda (p) (when (equal? person (vector-ref p 2)) (send (vector-ref p 0) (list 'access-changed)))) (pages st))
+      (unless (string=? status "approved")
+        (for-each (lambda (j) (when (equal? person (job-owner j)) (stop! st (job-ticket j)))) (jobs st))))
+
+    ;; --- admin passwords -------------------------------------------------
+    ;;
+    ;; Checking a password takes a good part of a second, by design, so it is
+    ;; done in an actor of its own while the service carries on. After five
+    ;; wrong ones in a row, a person must wait 15 minutes.
+
+    (define most-tries 5)
+    (define wait-ms 900000)
+
+    (defun failures (st person) (or (assoc-ref person (vector-ref st 10)) (cons 0 0)))
+    (defun set-failures! (st person f)
+      (vector-set! st 10 (cons (cons person f) (filter (lambda (x) (not (equal? person (car x)))) (vector-ref st 10)))))
+
+    (defun admin-login! (st from ref password)
+      (let* ((a (access st from)) (person (person-of a)) (f (and person (failures st person))))
+        (cond
+          ((not (and (page-of st from) (eq? 'admin (role-of a)))) (reply! from ref #f "only an admin may do this"))
+          ((> (cdr f) (time:monotonic-ms))
+           (reply! from ref #f
+             (string-append "too many wrong passwords: try again in "
+               (number->string (exact (ceiling (/ (- (cdr f) (time:monotonic-ms)) 60000)))) " minutes")))
+          (else
+            (let ((service (self)) (path (admins-path st)))
+              (spawn
+                (lambda ()
+                  (send service (list 'admin-checked from ref person (if (catch (admin-check path person password)) #t #f))))))))))
+
+    (defun admin-checked! (st from ref person ok)
+      (let ((p (page-of st from)))
+        (cond
+          ((not p) #f)
+          (ok
+           (set-failures! st person (cons 0 0))
+           (vector-set! p 3 (+ (time:monotonic-ms) admin-ms))
+           (audit! st person "admin sign-in" "")
+           (reply! from ref #t (access st from)))
+          (else
+            (let* ((f (failures st person)) (n (+ 1 (car f))))
+              (set-failures! st person (if (>= n most-tries) (cons 0 (+ (time:monotonic-ms) wait-ms)) (cons n 0)))
+              (audit! st person "wrong admin password" (if (>= n most-tries) "locked for 15 minutes" ""))
+              (reply! from ref #f "that is not your admin password"))))))
 
     ;; --- the actor -------------------------------------------------------
 
@@ -363,7 +620,8 @@
               (catch
                 (start! st
                   (list (cons 'kind (assoc-ref 'kind run)) (cons 'id id) (cons 'config #f) (cons 'key-path key-path)
-                    (cons 'machines (or (assoc-ref 'machines compute) '())) (cons 'owner (or (assoc-ref 'owner run) "")))))))
+                    (cons 'machines (or (assoc-ref 'machines compute) '())) (cons 'owner (or (assoc-ref 'owner run) ""))
+                    (cons 'private (assoc-ref 'private run)))))))
           (store-playing c))))
 
     (defun handle! (st m)
@@ -371,31 +629,47 @@
         (case what
           ((store) (apply do-store! st (cdr m)))
           ((job-event) (job-event! st (cadr m) (caddr m)))
-          ((slots-register slots-ready slots-release slots-lost) (slots! st m))
+          ((slots-register slots-ready slots-release slots-lost slots-gained) (slots! st m))
           ((start)
-           (let ((r (attempt (lambda () (start! st (list-ref m 3))))))
+           (let ((r (attempt (lambda () (start! st (start-spec st (cadr m) (list-ref m 3)))))))
              (reply! (cadr m) (caddr m) (car r) (cdr r))))
-          ((stop) (reply! (cadr m) (caddr m) #t (stop! st (list-ref m 3))))
-          ((playing) (reply! (cadr m) (caddr m) #t (playing st)))
-          ((stop-all) (stop-all! st (cadr m) (caddr m)))
+          ((stop)
+           (let ((r (attempt (lambda () (may-stop! st (cadr m) (list-ref m 3)) (stop! st (list-ref m 3))))))
+             (reply! (cadr m) (caddr m) (car r) (cdr r))))
+          ((playing)
+           (let ((r (attempt (lambda () (reader! st (cadr m)) (let ((a (access st (cadr m)))) (filter (lambda (j) (row-visible? a (assoc-ref 'owner j) (assoc-ref 'private j))) (playing st)))))))
+             (reply! (cadr m) (caddr m) (car r) (cdr r))))
+          ((stop-all)
+           (let ((r (attempt (lambda () (admin! st (cadr m))))))
+             (if (car r) (stop-all! st (cadr m) (caddr m)) (reply! (cadr m) (caddr m) #f (cdr r)))))
+          ((page) (page! st (cadr m) (caddr m) (list-ref m 3)))
+          ((access) (reply! (cadr m) (caddr m) #t (access st (cadr m))))
+          ((admin-login) (admin-login! st (cadr m) (caddr m) (list-ref m 3)))
+          ((admin-checked) (apply admin-checked! st (cdr m)))
+          ((admin-logout)
+           (let ((p (page-of st (cadr m)))) (when p (vector-set! p 3 0)))
+           (reply! (cadr m) (caddr m) #t (access st (cadr m))))
           ((switch)
            (let ((r (attempt
                       (lambda ()
+                        (when (page-of st (cadr m)) (error "the file cannot be changed on the hosted site"))
                         (when (pair? (jobs st)) (error "stop the run being played first: it is saved in this database"))
                         (close! st)
                         (vector-set! st 0 (list-ref m 3))
                         (conn! st)
                         #t))))
              (reply! (cadr m) (caddr m) (car r) (cdr r))))
-          ((close) (when (null? (jobs st)) (close! st)) (reply! (cadr m) (caddr m) #t #t))
-          ((follow) (follow! st (cadr m) (caddr m)))
+          ((close) (when (and (null? (jobs st)) (not (page-of st (cadr m)))) (close! st)) (reply! (cadr m) (caddr m) #t #t))
+          ((follow) (when (may-follow? st (cadr m) (caddr m)) (follow! st (cadr m) (caddr m))))
           ((unfollow) (unfollow! st (cadr m) (caddr m)))
           ((resume) (resume! st))
           ((DOWN)
            (let ((j (job-by st (lambda (j) (equal? (cadr m) (vector-ref j 1))))))
              (if j
                (job-event! st (job-relay j) (list 'job-gone))
-               (vector-set! st 4 (filter (lambda (f) (not (equal? (cadr m) (cadr f)))) (followers st))))))
+               (begin
+                 (vector-set! st 4 (filter (lambda (f) (not (equal? (cadr m) (cadr f)))) (followers st)))
+                 (vector-set! st 9 (filter (lambda (p) (not (equal? (cadr m) (vector-ref p 1)))) (pages st)))))))
           (else #f))))
 
     (defun service-main (db opts)

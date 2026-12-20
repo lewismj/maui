@@ -26,13 +26,15 @@ primitives = [
   "%chess-halfmoves/1",
   "%chess-move-number/1",
   "%chess-read-openings/4",
+  "%password-hash/3",
+  "%password-salt/1",
 ]
 
 # The build writes each sha256.
 [[native.targets]]
 triple = "x86_64-pc-windows-msvc"
 artifact = "libs/amd64/maui_chess.dll"
-sha256 = "413f49685e009c10d68853e7763431c1b7974c27994bf72d83e4d9c4d28bfc27"
+sha256 = "d1bbe2b8b6fbc09a1f4be510c87ada11fd51cac5db82854b7d654f2df4b38efb"
 
 [[native.targets]]
 triple = "x86_64-unknown-linux-gnu"

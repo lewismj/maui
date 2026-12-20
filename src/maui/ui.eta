@@ -3,7 +3,7 @@
 
 (module maui.ui
   (import std.core std.collections std.fs std.ui)
-  (export maui:board maui:controls maui:evals maui:list maui:dial)
+  (export maui:board maui:controls maui:evals maui:list maui:dial maui:password)
   (begin
 
     ;; Each element's folder holds its script and what that loads, and nothing
@@ -16,6 +16,16 @@
     (ui:register-widget! 'maui/evals (script "evals" "evals.js"))
     (ui:register-widget! 'maui/list (script "list" "list.js"))
     (ui:register-widget! 'maui/dial (script "dial" "dial.js"))
+    (ui:register-widget! 'maui/password (script "password" "password.js"))
+
+    ;; A password field and its button. The text is not shown, and is sent
+    ;; only when entered, to 'on-enter: it is never a prop. Props: 'button
+    ;; (its text), 'busy #t (while it is checked).
+    (defun maui:password (label . args)
+      (let ((enter (cadr (member 'on-enter args))))
+        (apply ui:node 'maui/password 'label label
+          (append (without 'on-enter args)
+            (list 'on-enter (lambda (ev) (let ((v (ui:event-ref ev "value" #f))) (when (string? v) (enter v)))))))))
 
     ;; A whole number to turn or to type. Props: 'min, 'max, 'step, 'whole #t,
     ;; 'value, 'log #t (equal turns multiply equally), 'hint (a line under the

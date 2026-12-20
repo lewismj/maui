@@ -22,7 +22,7 @@
 
     (defun board (kind view slot . props)
       ;; In SPSA both sides are the same engine, so there are no names to show.
-      (let ((names (if (string=? kind "spsa") '("" "") (sides view slot))))
+      (let ((names (if (and view (string=? "spsa" (assoc-ref 'kind (view-ref view 'config)))) '("" "") (sides view slot))))
         (apply maui:board (of slot 'squares)
           'from (of slot 'from) 'to (of slot 'to)
           'white (car names) 'black (cadr names)
@@ -50,7 +50,7 @@
               (append
                 (map
                   (lambda (entry)
-                    (board kind (view-of s kind) (cdr entry) 'flex 1 'on-click (lambda (ev) (ui:set! s 'board (car entry)))))
+                    (board kind (view-of s kind) (cdr entry) 'flex 1 'on-click (lambda (ev) (ui:set! s (board-key kind) (car entry)))))
                   row)
                 ;; Keep a short last row's boards the size of the others.
                 (map (lambda (i) (ui:column 'flex 1)) (iota (- n (length row)))))))
@@ -66,13 +66,13 @@
           props)))
 
     (defun enlarged (s kind slots)
-      (let* ((at (ui:get s 'board)) (slot (list-ref slots at)) (pair (hash-map-ref slot 'pair)) (game (hash-map-ref slot 'game)) (result (hash-map-ref slot 'result))
-             (turn (lambda (by) (lambda () (ui:set! s 'board (modulo (+ at by) (length slots)))))))
+      (let* ((key (board-key kind)) (at (ui:get s key)) (slot (list-ref slots at)) (pair (hash-map-ref slot 'pair)) (game (hash-map-ref slot 'game)) (result (hash-map-ref slot 'result))
+             (turn (lambda (by) (lambda () (ui:set! s key (modulo (+ at by) (length slots)))))))
         (list
           (ui:row 'flex 0 'align "center"
             (maui:controls "Boards"
               (append
-                (list (list "all" "All boards" #f (lambda () (ui:set! s 'board #f)))
+                (list (list "all" "All boards" #f (lambda () (ui:set! s key #f)))
                   (list "previous" "Previous" #f (turn -1))
                   (list "next" "Next" #f (turn 1))
                   (list "download" "Download PGN" #f (lambda () (download-game! s kind pair game))))
@@ -94,7 +94,7 @@
                  (part (lambda (label text) (ui:column 'flex 1 (ui:text label 'muted #t) (ui:text text)))))
             (ui:panel
               (ui:row 'flex 0
-                (case (string->symbol kind)
+                (case (string->symbol (run-kind-of s kind))
                   ((sprt) (list (part "New" (engine 'new)) (part "Base" (engine 'base))))
                   ((spsa) (part "Engine" (engine 'engine)))
                   (else
@@ -107,10 +107,14 @@
     (defun waiting (s kind)
       (ui:panel 'title "Games"
         (ui:text
-          (if (playing? s kind)
-            "Checking the engines and their files; the boards appear when the first games start."
-            "The boards show here while a run plays. Choose the engines on the left and press Start.")
+          (cond ((string=? kind "everyone") "The boards show here when its next games start.")
+            ((playing? s kind) "Checking the engines and their files; the boards appear when the first games start.")
+            (else "The boards show here while a run plays. Choose the engines on the left and press Start."))
           'muted #t)))
+
+    ;; Whether the run open on the Everyone page is being played.
+    (defun everyone-playing? (s)
+      (let ((id (everyone-id s))) (and id (equal? id (ui:get s 'everyone-follows)))))
 
     ;; Over a saved run opened while another of its kind plays.
     (defun way-back (s)
@@ -120,10 +124,11 @@
           (ui:button "Back to it" 'variant "primary" 'on-click (lambda (ev) (back-to-run! s))))))
 
     (defun games-view (s kind)
-      (let ((slots (if (equal? kind (ui:get s 'slots-kind #f)) (ui:get s 'slots) '())))
+      (let ((slots (slots-of s kind)) (at (ui:get s (board-key kind))))
         (cond ((and (playing? s kind) (not (live? s kind))) (list (way-back s) (header s kind)))
+          ((and (null? slots) (string=? kind "everyone")) (if (everyone-playing? s) (list (header s kind) (waiting s kind)) (header s kind)))
           ((null? slots) (if (and (not (playing? s kind)) (has-games? s kind)) #f (waiting s kind)))
-          ((and (ui:get s 'board) (< (ui:get s 'board) (length slots))) (enlarged s kind slots))
+          ((and at (< at (length slots))) (enlarged s kind slots))
           (else (list (header s kind) (grid s kind slots))))))
 
     ;; --- saved games ---------------------------------------------------

@@ -48,7 +48,9 @@
 
     ;; Show the picker. `what` is 'engine, 'book, 'database or 'folder, `now` the present choice
     ;; or "", and (choose path) is called with the new one.
+    ;; Not on the hosted site: nobody may look through its disks.
     (defun open-picker! (s title what now choose)
+      (when (ui:get s 'who #f) (error "files on the server cannot be chosen on the hosted site"))
       (ui:set! s 'picker (hash-map 'title title 'what what 'folder (home) 'entries '() 'problem #f 'choose choose 'chosen #f))
       (start! s now))
 

@@ -8,6 +8,7 @@
  */
 
 #include "chess.hpp"
+#include "password.hpp"
 
 #include "eta/native/runtime_binding.h"
 #include "eta/native/sdk.h"
@@ -526,6 +527,33 @@ struct Primitive {
 };
 
 /// eta.toml declares the same names and arities.
+// ---------------------------------------------------------------------------
+// Passwords (password.hpp)
+// ---------------------------------------------------------------------------
+
+// The most iterations, so that a mistake cannot hold an actor for hours.
+constexpr std::int64_t kMostIterations = 10'000'000;
+
+Result password_hash(const Runtime& rt, const PrimitiveArgs args) {
+    auto password = string_arg(rt, args[0], "password:hash");
+    if (!password) return std::unexpected(password.error());
+    auto salt = string_arg(rt, args[1], "password:hash");
+    if (!salt) return std::unexpected(salt.error());
+    auto iterations = integer_arg(rt, args[2], "password:hash");
+    if (!iterations) return std::unexpected(iterations.error());
+    if (*iterations < 1 || *iterations > kMostIterations) return user_error("password:hash: iterations out of range");
+    const auto bytes = maui_password::pbkdf2_sha256(*password, maui_password::from_hex(*salt),
+                                                    static_cast<std::uint64_t>(*iterations), 32);
+    return make_string(rt, maui_password::to_hex(bytes));
+}
+
+Result password_salt(const Runtime& rt, const PrimitiveArgs args) {
+    auto n = integer_arg(rt, args[0], "password:salt");
+    if (!n) return std::unexpected(n.error());
+    if (*n < 1 || *n > 1024) return user_error("password:salt: from 1 to 1024 bytes");
+    return make_string(rt, maui_password::random_hex(static_cast<std::size_t>(*n)));
+}
+
 constexpr Primitive kPrimitives[] = {
     {"%chess-board", 1, &board_new},
     {"%chess-fen", 1, &board_fen},
@@ -540,6 +568,8 @@ constexpr Primitive kPrimitives[] = {
     {"%chess-halfmoves", 1, &board_halfmoves},
     {"%chess-move-number", 1, &board_move_number},
     {"%chess-read-openings", 4, &read_openings},
+    {"%password-hash", 3, &password_hash},
+    {"%password-salt", 1, &password_salt},
 };
 
 /// The callables of each runtime, kept only for hosts that do not copy them.

@@ -12,13 +12,16 @@
 ;;;   eta run -- runs              every saved run
 ;;;   eta run -- export [run]      a run's games as PGN
 ;;;   eta run -- worker --engines DIR    lend this machine to another Maui
-;;;   eta run -- serve [--port N] [--user-header NAME]   trial: many people at once
+;;;   eta run -- serve [--port N] [--user-header NAME] [--admins FILE] [--max-pages N]
+;;;                                many people at once, behind a sign-in proxy
+;;;   eta run -- admin --name NAME [--admins FILE]   name an admin, or give
+;;;                                them a new password (asked for, twice)
 ;;;   eta run -- help              every option
 
 (module maui
   (import std.core std.collections std.args std.fs std.io std.regex std.time common.core.text
     domain.sprt domain.spsa domain.match domain.clock domain.adjudicate actor.engine actor.game actor.jobs
-    actor.machines actor.run actor.worker data.store data.pgn ui.shell)
+    actor.access actor.machines actor.run actor.worker data.store data.pgn ui.shell)
   (begin
 
     (define specs
@@ -49,6 +52,9 @@
         (db (--db) string "maui.duckdb" ((help . "the file runs are saved in")))
         (port (--port) int 0 ((help . "serve: the port on 127.0.0.1; 0 for one remembered for the app")))
         (user-header (--user-header) string "" ((help . "serve: the header in which a proxy names the signed-in person")))
+        (admins (--admins) string "maui.admins" ((help . "serve, admin: the file naming the admins, with their password hashes")))
+        (pages (--max-pages) int 200 ((help . "serve: the most pages open at once; watchers may have 60% of them")))
+        (name (--name) string #f ((help . "admin: the person, as the sign-in proxy names them")))
         (pgn (--out) string #f ((help . "export: the file to write")))
         (full (--no-adjudication) flag)
         (help (--help -h) flag)))
@@ -285,7 +291,20 @@
         (say "Wrote " (export-run! conn (of run 'id) (string-append "Maui run " number) (lambda (pair) (side-names (of run 'config) pair)) path)
           " games to " path)))
 
-    (define jobs-known '("sprt" "spsa" "match" "resume" "runs" "export" "worker" "serve"))
+    (define jobs-known '("sprt" "spsa" "match" "resume" "runs" "export" "worker" "serve" "admin"))
+
+    ;; Name an admin in the admins file, with a password typed twice. The
+    ;; terminal shows what is typed: run it where nobody is looking.
+    (defun name-admin (opts)
+      (let ((name (args:get opts 'name)) (path (full-path (args:get opts 'admins))))
+        (unless name (error "admin: give --name, as the sign-in proxy names the person"))
+        (out "Admin password for ") (out name) (out " (at least 12 characters): ")
+        (let ((first (read-line)))
+          (out "Again: ")
+          (let ((second (read-line)))
+            (unless (and first (equal? first second)) (error "the two passwords differ"))
+            (admin-set! path name first)
+            (say name " is an admin, in " path)))))
 
     (defun run-job (conn job jobs opts config)
       (cond (config (play conn (create-run! conn config (config-title config)) config opts))
@@ -303,7 +322,10 @@
           ((not (any? (lambda (j) (string=? j job)) jobs-known))
            (error (string-append "unknown command " job ": use " (join-with jobs-known ", "))))
           ((string=? job "worker") (work opts))
-          ((string=? job "serve") (serve-maui (full-path (args:get opts 'db)) (args:get opts 'port) (args:get opts 'user-header)))
+          ((string=? job "admin") (name-admin opts))
+          ((string=? job "serve")
+           (serve-maui (full-path (args:get opts 'db)) (args:get opts 'port) (args:get opts 'user-header)
+             (full-path (args:get opts 'admins)) (args:get opts 'pages)))
           (else
             (let* ((config (cond ((string=? job "sprt") (sprt-config opts)) ((string=? job "spsa") (spsa-config opts)) ((string=? job "match") (match-config opts)) (else #f)))
                    (conn (store-open (full-path (args:get opts 'db))))

@@ -1,9 +1,10 @@
 ;;; ui/everyone.eta -- The Everyone page: the runs of everyone that this page
 ;;; may see, playing, waiting and finished, with their owners; and the one
-;;; opened, with its results so far. Nothing here changes a run.
+;;; opened, with its results so far, its boards while it plays, and its
+;;; games to play through. Nothing here changes a run.
 
 (module ui.everyone
-  (import std.core std.collections std.ui common.core.text actor.run maui.ui ui.session ui.results)
+  (import std.core std.collections std.ui common.core.text actor.run maui.ui ui.session ui.results ui.games)
   (export everyone-view)
   (begin
 
@@ -14,7 +15,7 @@
     (defun state-text (r) (or (of r 'state) (status-text (of r 'status))))
 
     (defun runs-list (s rows)
-      (let ((open (ui:get s 'everyone-run)))
+      (let ((open (everyone-id s)))
         (maui:list '(("Run" "left") ("Owner" "left") ("Kind" "left") ("Games" "right") ("State" "left") ("Engines" "wide"))
           (map
             (lambda (r)
@@ -22,21 +23,21 @@
                 (number->string (of r 'games)) (state-text r) (of r 'title)))
             rows)
           'title "Everyone's runs"
-          'selected (and open (index-of (car open) (map (lambda (r) (of r 'id)) rows) 0))
+          'selected (and open (index-of open (map (lambda (r) (of r 'id)) rows) 0))
           'on-select (lambda (i) (open-everyone! s (of (list-ref rows i) 'id)))
           'max-height 700)))
 
     (defun index-of (x xs i) (cond ((null? xs) #f) ((equal? x (car xs)) i) (else (index-of x (cdr xs) (+ i 1)))))
 
-    ;; A run as run-view gives it: (config status summary history engines).
-    (defun run-panel (s id v rows)
-      (let* ((config (car v)) (summary (caddr v)) (row (filter (lambda (r) (equal? id (of r 'id))) rows))
-             (p (run-progress (hash-map 'config config 'summary summary)))
+    ;; The run opened, a view as on a run's own page.
+    (defun run-panel (s v rows)
+      (let* ((id (view-ref v 'id)) (config (view-ref v 'config)) (summary (view-ref v 'summary)) (row (filter (lambda (r) (equal? id (of r 'id))) rows))
+             (p (run-progress v))
              (done (cadr p)) (total (caddr p)))
         (ui:panel 'title (string-append "Run " (number->string id))
           (ui:text (config-title config))
           (ui:text (string-append "Owner: " (owner-text (and (pair? row) (of (car row) 'owner)))) 'muted #t)
-          (ui:progress (if (pair? row) (state-text (car row)) (status-text (cadr v)))
+          (ui:progress (if (pair? row) (state-text (car row)) (status-text (view-ref v 'status)))
             'value (if (> total 0) (/ (* 1.0 done) total) 0)
             'detail (string-append (number->string done) " / " (number->string total) " " (if (string=? (car p) "Games") "games" "pairs")))
           (ui:row 'flex 0
@@ -52,13 +53,17 @@
               #f)))))
 
     (defun everyone-view (s)
-      (let ((rows (everyone-rows s)) (open (ui:get s 'everyone-run)))
-        (ui:row
-          (ui:column
-            (if (null? rows)
-              (ui:panel 'title "Everyone's runs" (ui:text "No runs yet." 'muted #t))
-              (runs-list s rows)))
-          (ui:column 'width 520
-            (if open
-              (run-panel s (car open) (cdr open) rows)
-              (ui:panel 'title "A run" (ui:text "Choose a run to see how it is going." 'muted #t)))))))))
+      (let ((rows (everyone-rows s)) (v (ui:get s 'view-everyone)))
+        (ui:column
+          (ui:row 'flex 0
+            (ui:column
+              (if (null? rows)
+                (ui:panel 'title "Everyone's runs" (ui:text "No runs yet." 'muted #t))
+                (runs-list s rows)))
+            (ui:column 'width 520
+              (if v
+                (run-panel s v rows)
+                (ui:panel 'title "A run" (ui:text "Choose a run to see how it is going, its boards and its games." 'muted #t)))))
+          (cond ((not v) #f)
+            ((replay-of s "everyone") (replay-view s "everyone"))
+            (else (list (games-view s "everyone") (games-table s "everyone")))))))))

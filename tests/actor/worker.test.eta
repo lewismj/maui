@@ -31,11 +31,14 @@
 
     (defun source-folder (name) (folder-of (fs:module-source-path name)))
     ;; A worker as (process . address).
-    (defun start-worker! (most)
+    (defun start-worker! (most . at)
       (let* ((separator (if on-windows? ";" ":"))
              (p (process:spawn "etai"
-                  (list "--path" (join-with (map (lambda (m) (folder-of (source-folder m))) '(actor.worker chess.rules std.core)) separator)
-                    "tests/worker.eta" "--" key engines (number->string most)) '())))
+                  (append
+                    (list "--path" (join-with (map (lambda (m) (folder-of (source-folder m))) '(actor.worker chess.rules std.core)) separator)
+                      "tests/worker.eta" "--" key engines (number->string most))
+                    at)
+                  '())))
         (cons p (process:read-line p 30000))))
 
     (define one (start-worker! 1))
@@ -139,7 +142,77 @@
               (assert-equal 16 (length (store-games conn id))))
             (service-end!)))))
 
-    (define suite (make-group "worker" (list test-refused test-guarded test-lost test-none test-lost-lent)))
+    ;; A worker lost during a run, and started again at the same address, is
+    ;; used again before the run ends; meanwhile the run waits for it.
+    (define test-back
+      (make-test "a machine lost during a run is used again when it comes back"
+        (lambda ()
+          (let* ((address "127.0.0.1:29417")
+                 (four (start-worker! 2 address))
+                 (db (fs:path-join dir "back.duckdb"))
+                 (conn (store-remote))
+                 (heard (vector '()))
+                 (listen! (lambda ()
+                            (let loop ()
+                              (let ((m (receive-after 0)))
+                                (when m
+                                  (when (and (pair? m) (eq? (car m) 'run-event) (pair? (list-ref m 3)) (eq? 'machine (car (list-ref m 3))))
+                                    (vector-set! heard 0 (cons (cdr (list-ref m 3)) (vector-ref heard 0))))
+                                  (loop))))))
+                 (wait-for (lambda (seconds done?)
+                             (let ((end (+ (time:monotonic-ms) (* 1000 seconds))))
+                               (let loop () (listen!) (cond ((done?) #t) ((> (time:monotonic-ms) end) #f) (else (time:sleep-ms 100) (loop)))))))
+                 (lost? (lambda () (any? (lambda (h) (= 0 (cadr h))) (vector-ref heard 0)))))
+            (set-rejoin-ms! 2000)
+            (service-end!)
+            (for-each (lambda (f) (when (file-exists? f) (fs:delete-file f))) (list db (string-append db ".wal")))
+            (start-service! db (list (cons 'hosted #t)))
+            (send (whereis conn) (list 'follow (self) (cons 'owner "ann")))
+            (service-call 'start
+              (list '(kind . "match") '(id . #f) (cons 'key-path key-path) (cons 'machines (list (cons address 2))) '(owner . "ann") '(private . #f)
+                (cons 'config
+                  ;; Nothing here: every pair is played on the worker.
+                  (list '(kind . "match") '(tc . "20+1") '(margin . 0) (cons 'rules default-rules) '(book . #f) '(seed . 1) '(at-once . 0)
+                    (cons 'engines (list (make-spec "a" engine '(("Hash" . "16"))) (make-spec "b" engine '(("Hash" . "16")))))
+                    '(format . "gauntlet") '(rounds . 6)))))
+            (let* ((playing (lambda () (let ((p (catch (service-call 'playing)))) (if (list? p) p '()))))
+                   (id (begin (wait-for 60 (lambda () (and (pair? (playing)) (assoc-ref 'id (car (playing)))))) (assoc-ref 'id (car (playing))))))
+              (assert-true (wait-for 60 (lambda () (>= (length (store-results conn id)) 2))))
+              (process:kill (car four))
+              (assert-true (wait-for 30 lost?) "the run heard that the machine was lost")
+              (assert-true (pair? (playing)) "and waits for it")
+              (let ((five (start-worker! 2 address)))
+                (assert-true (wait-for 180 (lambda () (null? (playing)))) "the run ended")
+                (assert-equal "done" (assoc-ref 'status (store-run conn id)))
+                (assert-equal 6 (length (store-results conn id)))
+                ;; Ready, lost, then ready again (newest first).
+                (assert-true (> (cadr (car (vector-ref heard 0))) 0) "it was used again")
+                (process:kill (car five))))
+            (set-rejoin-ms! 60000)
+            (service-end!)))))
+
+    ;; A pair that has run past the longest it could take is asked to stop,
+    ;; and killed if it does not.
+    (define test-overdue
+      (make-test "a pair that never ends is stopped, then killed"
+        (lambda ()
+          (let* ((me (self))
+                 (stubborn (spawn (lambda () (let loop () (let ((m (receive-after 'wait))) (send me (list 'got m)) (loop))))))
+                 (pair (make-pair #f #f '(movetime 10) 0 default-rules '() #f #f #f))
+                 (old (- (time:monotonic-ms) 100000))
+                 (fresh (list 1 stubborn #f pair 'here (time:monotonic-ms) #f))
+                 (late (list 2 stubborn #f pair 'here old #f)))
+            (let ((after (stop-overdue! (list fresh late))))
+              (assert-equal fresh (car after) "a pair within its time is left alone")
+              (assert-true (number? (list-ref (cadr after) 6)) "a late one is marked")
+              (assert-equal '(got stop) (receive-after 5000))
+              (assert-true (alive? stubborn))
+              ;; Asked 16 s ago and still there.
+              (stop-overdue! (list (append (take 6 late) (list (- (time:monotonic-ms) 16000)))))
+              (time:sleep-ms 200)
+              (assert-false (alive? stubborn)))))))
+
+    (define suite (make-group "worker" (list test-refused test-guarded test-lost test-none test-lost-lent test-back test-overdue)))
     (print-tap (run suite))
     (process:kill (car one))
     (process:kill (car two))))

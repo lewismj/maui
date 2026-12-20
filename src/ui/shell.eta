@@ -2,8 +2,8 @@
 ;;; matches, Compute and Database. Opening one shows its page, with a way back home.
 
 (module ui.shell
-  (import std.core std.collections std.ui actor.run actor.service ui.session ui.setup ui.games ui.results ui.picker ui.saver ui.compute ui.database ui.everyone)
-  (export run-maui serve-maui maui-view)
+  (import std.core std.collections std.ui actor.run actor.service ui.session ui.setup ui.games ui.results ui.picker ui.saver ui.compute ui.database ui.everyone ui.people)
+  (export run-maui serve-maui maui-view open-page! shown-sections)
   (begin
 
     ;; (kind title about icon)
@@ -26,7 +26,27 @@
           "network")
         (list "database" "Database"
           "Where runs are kept, how much memory and how many threads that may use, and where downloads go."
-          "database")))
+          "database")
+        (list "people" "People"
+          "Who may use this site: answer requests, let people in, turn them off, and what admins did."
+          "shield-check")))
+
+    ;; The pages this page's person may see. Hosted, Compute and Database
+    ;; show to people who play runs, and ask for the admin password.
+    (defun shown-sections (s)
+      (let ((role (access-role s)))
+        (filter
+          (lambda (sec)
+            (let ((kind (car sec)))
+              (case role
+                ((local) (not (string=? kind "people")))
+                ((watcher) (string=? kind "everyone"))
+                ((user) (not (string=? kind "people")))
+                ((admin) #t)
+                (else #f))))
+          sections)))
+
+    (defun rows-of (xs n) (if (null? xs) '() (cons (take (min n (length xs)) xs) (rows-of (drop (min n (length xs)) xs) n))))
 
     (defun section (kind) (find-section kind sections))
     (defun find-section (kind ss) (if (string=? kind (car (car ss))) (car ss) (find-section kind (cdr ss))))
@@ -34,9 +54,14 @@
     (defun open-page! (s page)
       (ui:set! s 'picker #f)
       (ui:set! s 'saver #f)
-      (ui:set! s 'page page)
-      (when (string=? page "database") (read-facts! s))
-      (when (string=? page "everyone") (refresh-everyone! s)))
+      (if (and (hosted? s) (admin-page? page) (not (admin-unlocked? s)))
+        (open-admin! s page)
+        (begin
+          (close-admin! s)
+          (ui:set! s 'page page)
+          (when (string=? page "database") (read-facts! s))
+          (when (string=? page "people") (refresh-people! s))
+          (when (string=? page "everyone") (refresh-everyone! s)))))
 
     (define card-width 340)
 
@@ -54,9 +79,9 @@
             (cond ((not who) #f)
               ((string=? who "") (ui:text "Watching, not signed in" 'muted #t))
               (else (ui:text (string-append "Signed in as " who) 'muted #t))))
-          (ui:row 'flex 0 (map (lambda (sec) (card s sec)) (take 3 sections)))
-          (ui:divider)
-          (ui:row 'flex 0 (map (lambda (sec) (card s sec)) (drop 3 sections)))
+          (let ((shown (shown-sections s)))
+            (map (lambda (row) (ui:row 'flex 0 (map (lambda (sec) (card s sec)) row))) (rows-of shown 3)))
+          (if (eq? 'watcher (access-role s)) (ui:text "Sign in at the site's front page to test your own engines." 'muted #t) #f)
           (if (or (ui:get s 'failure) (ui:get s 'problem)) (ui:text (or (ui:get s 'failure) (ui:get s 'problem)) 'tone "critical") #f))))
 
     (defun page-view (s kind)
@@ -64,7 +89,10 @@
         (ui:row 'flex 0 'align "center"
           (ui:button "\x2190;" 'variant "highlight" 'on-click (lambda (ev) (open-page! s "home")))
           (ui:heading (cadr (section kind))))
-        (cond ((string=? kind "compute") (compute-view s))
+        (cond ((not (member kind (map car (shown-sections s)))) (ui:text "This page is not open to you." 'muted #t))
+          ((and (hosted? s) (admin-page? kind) (not (admin-unlocked? s))) (ui:text "Admin rights have locked again: go back and open this page again." 'muted #t))
+          ((string=? kind "compute") (compute-view s))
+          ((string=? kind "people") (people-view s))
           ((string=? kind "everyone") (everyone-view s))
           ((string=? kind "database") (database-view s))
           (else
@@ -91,10 +119,14 @@
           #f)))
 
     (defun maui-view (s)
-      (let ((page (ui:get s 'page)))
+      (let ((page (ui:get s 'page)) (role (access-role s)))
         (ui:window (if (string=? page "home") "Maui" (string-append "Maui - " (cadr (section page))))
           'id "eta.app.maui" 'show-title #f 'window-width 1760 'window-height 1000
-          (if (string=? page "home") (home-view s) (page-view s page))
+          (cond ((ui:get s 'busy) (busy-view s))
+            ((member role '(new asked refused disabled)) (access-view s))
+            ((string=? page "home") (home-view s))
+            (else (page-view s page)))
+          (if (ui:get s 'admin-for) (admin-dialog s) #f)
           (progress-box s))))
 
     ;; Open the app on the database at path `db`; returns when its last page
@@ -110,13 +142,17 @@
     ;; so they carry on when their page closes. `user-header` names the
     ;; request header in which a proxy in front gives the signed-in person; ""
     ;; for none.
-    (defun serve-maui (db port user-header)
-      (start-service! db (list (cons 'hosted #t)))
+    ;; `admins` is the admins file (actor/access.eta); `pages` the most pages
+    ;; open at once, of which watchers may have a share.
+    (defun serve-maui (db port user-header admins pages)
+      (start-service! db (list (cons 'hosted #t) (cons 'admins admins) (cons 'max-pages pages)))
       (ui:serve maui-view
         (lambda (who)
           (let ((s (session-state db)))
             (ui:set! s 'who (or (hash-map-ref who "user" #f) ""))
             (start-session! s)
             s))
-        'id "eta.app.maui.serve" 'port port 'user-header user-header
+        'id "eta.app.maui.serve" 'port port 'user-header user-header 'max-sessions pages
+        ;; ui:serve takes the page actor's messages itself, and passes them on.
+        'on-message handle!
         'on-tick session-tick! 'tick-ms 100))))

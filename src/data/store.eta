@@ -14,11 +14,12 @@
 
 (module data.store
   (import std.core std.collections std.actor std.regex std.time db.duckdb actor.game)
-  (export store-open store-close! store-recover! store-remote store-remote? store-apply store-backup!
+  (export store-open store-close! store-recover! store-remote store-remote? store-apply store-do store-backup!
     store-new-run! store-delete-run! store-finish-run! store-run store-runs store-last-run store-set-private! store-playing
     store-add-pair! store-add-game! store-results store-halves store-spsa-state store-spsa-history
     store-setting store-set-setting! store-limits store-limit! store-facts store-ours?
-    store-games store-game store-moves store-engine-stats store-find-games store-version)
+    store-games store-game store-moves store-engine-stats store-find-games store-version
+    store-people store-person store-ask-access! store-set-person! store-audit! store-audit)
   (begin
 
     ;; Version 0, as Maui 0.1 made it.
@@ -37,7 +38,10 @@
       (list
         ;; 1: runs have an owner ("" on your own machine) and may be private.
         '("alter table runs add column owner varchar default ''"
-          "alter table runs add column private boolean default false")))
+          "alter table runs add column private boolean default false")
+        ;; 2: people who asked to use the hosted site, and what was done there.
+        '("create table people (person varchar primary key, status varchar, reason varchar, asked varchar, decided_by varchar, decided varchar)"
+          "create table audit (happened varchar, person varchar, what varchar, detail varchar)")))
 
     (define store-version (length migrations))
 
@@ -147,6 +151,12 @@
     (defun store-moves (conn . args) (store-do conn 'moves args))
     (defun store-engine-stats (conn . args) (store-do conn 'engine-stats args))
     (defun store-find-games (conn . args) (store-do conn 'find-games args))
+    (defun store-people (conn . args) (store-do conn 'people args))
+    (defun store-person (conn . args) (store-do conn 'person args))
+    (defun store-ask-access! (conn . args) (store-do conn 'ask-access args))
+    (defun store-set-person! (conn . args) (store-do conn 'set-person args))
+    (defun store-audit! (conn . args) (store-do conn 'audit! args))
+    (defun store-audit (conn . args) (store-do conn 'audit args))
 
     ;; --- limits --------------------------------------------------------
 
@@ -190,6 +200,47 @@
 
     (defun %store-set-setting! (conn name value)
       (duckdb:query conn "insert or replace into settings values (?, ?)" (list name (datum->text value))))
+
+    ;; --- people (hosted) -------------------------------------------------
+    ;;
+    ;; A person is who the sign-in proxy says. Their status is "asked",
+    ;; "approved", "refused" or "disabled". Admins are not kept here: they are
+    ;; named up front (actor/access.eta).
+
+    (defun now-text () (number->string (time:now-ms)))
+
+    (define person-columns "person, status, reason, asked, decided_by, decided")
+
+    (defun %store-people (conn)
+      (duckdb:query conn (string-append "select " person-columns " from people order by asked desc") '()))
+
+    (defun %store-person (conn person)
+      (one conn (string-append "select " person-columns " from people where person = ?") (list person)))
+
+    ;; Ask for access, once: #f if they have asked already, whatever came of it.
+    (defun %store-ask-access! (conn person reason)
+      (if (%store-person conn person)
+        #f
+        (begin
+          (duckdb:query conn "insert into people values (?, 'asked', ?, ?, '', '')" (list person reason (now-text)))
+          #t)))
+
+    ;; Approve, refuse, disable or approve again; an admin may add someone
+    ;; who has not asked.
+    (defun %store-set-person! (conn person status by)
+      (unless (member status '("approved" "refused" "disabled")) (error (string-append "no such status: " status)))
+      (if (%store-person conn person)
+        (duckdb:query conn "update people set status = ?, decided_by = ?, decided = ? where person = ?" (list status by (now-text) person))
+        (duckdb:query conn "insert into people values (?, ?, '', ?, ?, ?)" (list person status (now-text) by (now-text))))
+      (%store-person conn person))
+
+    (defun %store-audit! (conn person what detail)
+      (duckdb:query conn "insert into audit values (?, ?, ?, ?)" (list (now-text) person what detail))
+      #t)
+
+    ;; The newest `n` entries, newest first.
+    (defun %store-audit (conn n)
+      (duckdb:query conn "select happened, person, what, detail from audit order by cast(happened as bigint) desc limit ?" (list n)))
 
     ;; --- runs ----------------------------------------------------------
 
@@ -441,4 +492,5 @@
         (cons 'spsa-history %store-spsa-history) (cons 'setting %store-setting) (cons 'set-setting %store-set-setting!)
         (cons 'limits %store-limits) (cons 'limit %store-limit!) (cons 'facts %store-facts) (cons 'games %store-games)
         (cons 'game %store-game) (cons 'moves %store-moves) (cons 'engine-stats %store-engine-stats)
-        (cons 'find-games %store-find-games)))))
+        (cons 'find-games %store-find-games) (cons 'people %store-people) (cons 'person %store-person)
+        (cons 'ask-access %store-ask-access!) (cons 'set-person %store-set-person!) (cons 'audit! %store-audit!) (cons 'audit %store-audit)))))

@@ -109,10 +109,39 @@
                   'detail (string-append (number->string done) " / " (number->string total)))
                 (ui:kv (list (cons "Games a minute" (number->string (exact (round (games-a-minute view)))))))))))))
 
+    ;; Hosted: how the slots are shared between people (actor/service.eta).
+    (defun people-panel (s)
+      (let ((limits (compute-ref s 'person-limits)))
+        (list
+          (ui:panel 'title "Each person"
+            (maui:dial "Most slots for each person" 'min 0 'max 4096 'step 1 'whole #t 'value (compute-ref s 'person-slots)
+              'hint "0 for no limit. A slot is a core for one game"
+              'on-change (lambda (v) (compute-set! s 'person-slots v)))
+            (maui:dial "Most runs playing or waiting" 'min 1 'max 100 'step 1 'whole #t 'value (compute-ref s 'person-runs)
+              'hint "For each person"
+              'on-change (lambda (v) (compute-set! s 'person-runs v))))
+          (ui:panel 'title "Exceptions"
+            (if (null? limits)
+              (ui:text "Everyone has the same limit." 'muted #t)
+              (maui:list '(("Person" "left") ("Most slots" "right"))
+                (map (lambda (x) (list (car x) (if (= 0 (cdr x)) "no limit" (number->string (cdr x))))) limits)
+                'delete-label "Give the usual limit"
+                'on-delete (lambda (i) (person-limit-set! s (car (list-ref limits i)) #f))
+                'max-height 240 'flex 0))
+            (ui:row 'flex 0 'align "end"
+              (ui:column (entry s 'new-person "Person" "their GitHub name"))
+              (ui:column 'width 110 (entry s 'new-person-slots "Slots" "0: no limit"))
+              (ui:button "Set"
+                'on-click (lambda (ev)
+                            (let ((n (string->number (ui:get s 'new-person-slots ""))))
+                              (if (and n (integer? n) (>= n 0))
+                                (person-limit-set! s (ui:get s 'new-person "") (exact n))
+                                (ui:set! s 'problem "slots: a whole number, 0 for no limit"))))))))))
+
     (defun compute-view (s)
       (let ((kind (job-kind s)))
         (ui:row
-          (ui:column 'width 340 (settings-panel s)
+          (ui:column 'width 340 (settings-panel s) (if (hosted? s) (people-panel s) #f)
             (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f))
           (ui:column (machines-panel s) (actors-panel s kind))
           (ui:column 'width 400 (activity-panel s kind) (load-panel s)))))))

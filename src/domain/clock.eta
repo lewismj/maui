@@ -7,7 +7,7 @@
 
 (module domain.clock
   (import std.core std.regex)
-  (export parse-limit limit->text new-clock clock-ms clock-after limit-timed? go-command search-deadline)
+  (export parse-limit limit->text new-clock clock-ms clock-after limit-timed? go-command search-deadline pair-longest-ms)
   (begin
 
     (define tc-form "^(?:([0-9]+)/)?([0-9]*\\.?[0-9]+)(?:\\+([0-9]*\\.?[0-9]+))?$")
@@ -88,4 +88,20 @@
 
     ;; How long to wait for a move before giving the engine up for hung.
     (defun search-deadline (limit clock margin untimed-ms)
-      (if (limit-timed? limit) (+ (car clock) margin 1000) untimed-ms))))
+      (if (limit-timed? limit) (+ (car clock) margin 1000) untimed-ms))
+
+    ;; The longest a pair of games can take under `limit`, with `margin` ms
+    ;; forgiven a move: two games of at most 600 half-moves, each side
+    ;; using all its time, and a minute to start the engines. Searches by
+    ;; nodes or depth have no clock, and are given an hour.
+    (define most-moves 300)
+    (defun pair-longest-ms (limit margin)
+      (let ((side
+              (case (car limit)
+                ((clock)
+                 (let* ((moves (cadr limit)) (base (caddr limit)) (inc (list-ref limit 3))
+                        (periods (if (> moves 0) (exact (ceiling (/ most-moves moves))) 1)))
+                   (+ (* base periods) (* most-moves (+ inc margin)))))
+                ((movetime) (* most-moves (+ (cadr limit) margin)))
+                (else #f))))
+        (if side (+ 60000 (* 4 side)) 3600000)))))

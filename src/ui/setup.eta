@@ -15,8 +15,10 @@
           'flex 0
           (ui:row 'flex 0 'align "center"
             (ui:column (ui:text label 'muted #t) (ui:text (if (string=? path "") "None chosen" (file-name path))))
-            (ui:button "Choose..."
-              'on-click (lambda (ev) (open-picker! s label what path (lambda (p) (form-set! s kind key p)))))
+            (if (hosted? s)
+              #f
+              (ui:button "Choose..."
+                'on-click (lambda (ev) (open-picker! s label what path (lambda (p) (form-set! s kind key p))))))
             (if (and (eq? what 'book) (not (string=? path "")))
               (ui:button "Clear" 'on-click (lambda (ev) (form-set! s kind key "")))
               #f)))))
@@ -155,7 +157,7 @@
     (defun playing-panel (s kind)
       (ui:panel 'title (if (job-view s) "Playing" "Starting")
         (ui:text (string-append "Each finished " (if (string=? kind "match") "game" "pair") " is saved. Stop at any time and resume later.") 'muted #t)
-        (ui:text "Closing this page stops the run too." 'muted #t)
+        (ui:text (if (hosted? s) "The run carries on when this page closes." "Closing this page stops the run too.") 'muted #t)
         (stop-button s)))
 
     (defun setup-view (s kind)
@@ -167,5 +169,11 @@
               (case (string->symbol kind) ((sprt) (sprt-form s)) ((spsa) (spsa-form s)) (else (match-form s)))
               (if (job-kind s)
                 (ui:text (string-append "One run plays at a time, and one is playing: " (kind-title (job-kind s)) ".") 'tone "warning")
-                (ui:button "Start" 'variant "primary" 'on-click (lambda (ev) (start-run! s kind)))))))
+                (list
+                  (if (hosted? s)
+                    (list
+                      (ui:toggle "Private" 'value (ui:get s 'private-new) 'on-change (lambda (v) (ui:set! s 'private-new v)))
+                      (ui:text (if (ui:get s 'private-new) "Only you will see this run." "Anyone on the internet can watch this run and its games.") 'muted #t))
+                    #f)
+                  (ui:button "Start" 'variant "primary" 'on-click (lambda (ev) (start-run! s kind))))))))
         (messages s)))))

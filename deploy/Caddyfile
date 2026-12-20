@@ -1,0 +1,80 @@
+# Maui hosted (docs/plan/hosting_plan.md). Caddy is the only thing facing the
+# internet; Maui and oauth2-proxy listen on loopback only.
+#
+#   {$MAUI_SITE}    people who run tests: signed in with GitHub, through
+#                   oauth2-proxy, which names them in X-Maui-User
+#   {$MAUI_WATCH}   watchers: no sign-in, and never an X-Maui-User
+#
+# Two host names, not two paths: a page's person is fixed by the requests of
+# its live connection, which has the same path on both.
+#
+# Environment: MAUI_SITE, MAUI_WATCH (host names), MAUI_PORT (Maui's port),
+# MAUI_TOKEN (the ?t= of the address Maui prints; the same for everyone).
+{
+	admin off
+}
+
+(maui) {
+	# Maui wants its token on the page address; add it, so people can use
+	# the site's plain address.
+	@bare {
+		path /
+		not query t=*
+	}
+	redir @bare /?t={$MAUI_TOKEN} 302
+
+	# A live connection only from this site: Eta's server does not check.
+	@foreign {
+		path /ws*
+		not header Origin https://{hostport}
+	}
+	respond @foreign "Forbidden" 403
+
+	# No browser may name a person: only oauth2-proxy, below. Some servers
+	# read _ as -, so both.
+	request_header -X-Maui-User
+	request_header -X_Maui_User
+}
+
+(maui-upstream) {
+	reverse_proxy 127.0.0.1:{$MAUI_PORT} {
+		header_up Host {upstream_hostport}
+	}
+}
+
+{$MAUI_SITE} {
+	import maui
+
+	# GitHub sign-in itself.
+	handle /oauth2/* {
+		reverse_proxy 127.0.0.1:4180 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Uri {uri}
+		}
+	}
+
+	handle {
+		# Asks oauth2-proxy whether the request is signed in; if so, it
+		# copies the person into X-Maui-User. Not signed in: to GitHub.
+		forward_auth 127.0.0.1:4180 {
+			uri /oauth2/auth
+			header_up X-Real-IP {remote_host}
+			copy_headers X-Auth-Request-User>X-Maui-User
+			@unsigned status 401
+			handle_response @unsigned {
+				redir * /oauth2/sign_in?rd={scheme}://{hostport}{uri} 302
+			}
+		}
+		import maui-upstream
+	}
+}
+
+{$MAUI_WATCH} {
+	import maui
+	import maui-upstream
+}
+
+# Bots must not fill the machine. Maui gives watchers 60% of its pages
+# (--max-pages); limit connections for each address too, in the firewall, as
+# Caddy has no limit of its own without a plugin, e.g. with nftables:
+#   tcp dport 443 ct count over 20 reject

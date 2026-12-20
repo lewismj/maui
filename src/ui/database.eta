@@ -21,9 +21,12 @@
               (append (list (cons "Size" (size-text (of facts 'size))))
                 (map (lambda (k) (cons (car k) (number->string (of facts (cdr k))))) '(("Runs" . runs) ("Games" . games) ("Moves" . moves))))
               '()))
-          (ui:button "Open another..."
-            'on-click (lambda (ev) (open-picker! s "Open a database" 'database (ui:get s 'db) (lambda (path) (switch-database! s path)))))
-          (ui:text "Another one stays open until Maui closes. To start with it, use: eta run -- --db <file>" 'muted #t))))
+          (if (hosted? s)
+            (ui:text "The hosted site keeps the database it was started with." 'muted #t)
+            (list
+              (ui:button "Open another..."
+                'on-click (lambda (ev) (open-picker! s "Open a database" 'database (ui:get s 'db) (lambda (path) (switch-database! s path)))))
+              (ui:text "Another one stays open until Maui closes. To start with it, use: eta run -- --db <file>" 'muted #t))))))
 
     (defun engine-panel (s)
       (let ((set (lambda (key) (lambda (v) (database-set! s key v)))))
@@ -51,4 +54,4 @@
             (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
             (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'muted #t) #f))
           (ui:column (engine-panel s))
-          (ui:column (downloads-panel s)))))))
+          (if (hosted? s) #f (ui:column (downloads-panel s))))))))

@@ -1,0 +1,251 @@
+;;; tests/actor/access.test.eta -- Who may do what on the hosted site. Each
+;;; person is a page actor asking the service itself, as a page would if its
+;;; buttons were not there: hiding a button is not the check.
+
+(module maui.access.tests
+  (import std.test std.core std.collections std.actor std.fs std.os std.process std.time
+    std.ui common.core.text domain.adjudicate actor.access actor.engine actor.service data.store ui.session ui.shell)
+  (begin
+
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
+    (define db (fs:path-join dir "access.duckdb"))
+    (define admins (fs:path-join dir "access.admins"))
+    (define conn (store-remote))
+
+    (defun remove! (f) (when (file-exists? f) (fs:delete-file f)))
+
+    ;; A hosted service with two admins, and at most 5 pages: 3 for watchers.
+    (defun fresh! ()
+      (service-end!)
+      (unless (file-exists? dir) (fs:make-directory dir))
+      (for-each remove! (list db (string-append db ".wal") admins))
+      (admin-set! admins "root" "correct horse battery")
+      (admin-set! admins "boss" "another long password")
+      (start-service! db (list (cons 'hosted #t) (cons 'admins admins) (cons 'max-pages 5))))
+
+    ;; A page for `person`: an actor that registers, then does what it is
+    ;; told, as data, and answers with (ok . value) or (failed . why).
+    (defun page (person)
+      (let* ((me (self))
+             (pid (spawn
+                    (lambda ()
+                      (let ((first (catch (service-call 'page person))))
+                        (send me (list 'registered (self) first))
+                        (let loop ()
+                          (let ((m (receive-after 'wait)))
+                            (cond
+                              ((and (pair? m) (eq? (car m) 'do))
+                               (let ((r (catch (cons 'ok
+                                                 (if (eq? (caddr m) 'store)
+                                                   (store-do (store-remote) (list-ref m 3) (list-ref m 4))
+                                                   (apply service-call (list-ref m 3) (list-ref m 4)))))))
+                                 (send (cadr m) (list 'done (self) (if (and (pair? r) (eq? (car r) 'ok)) r (cons 'failed (error-text r))))))
+                               (loop))
+                              ((and (pair? m) (eq? (car m) 'access-changed)) (send me (list 'told (self) m)) (loop))
+                              ((eq? m 'end) #t)
+                              (else (loop)))))))))
+             (r (receive-match (lambda (m) (and (pair? m) (eq? (car m) 'registered) (equal? (cadr m) pid))) 30000)))
+        (cons pid (caddr r))))
+
+    ;; What `p` got when it asked: (ok . value) or (failed . why).
+    (defun ask (p kind what args)
+      (send (car p) (list 'do (self) kind what args))
+      (caddr (receive-match (lambda (m) (and (pair? m) (eq? (car m) 'done) (equal? (cadr m) (car p)))) 60000)))
+
+    (defun call (p what . args) (ask p 'call what args))
+    (defun store (p op . args) (ask p 'store op args))
+    (defun ok? (r) (eq? 'ok (car r)))
+    (defun value (r) (cdr r))
+    (defun refused? (r) (eq? 'failed (car r)))
+
+    (defun role (p) (assoc-ref 'role (value (call p 'access))))
+
+    ;; The fake engine as a program of its own.
+    (define fake
+      (let ((script (fs:path-normalize (fs:path-join (current-directory) "tests" "fake_engine.eta")))
+            (on-windows? (if (os:getenv "SystemRoot") #t #f)))
+        (unless (file-exists? dir) (fs:make-directory dir))
+        (let* ((path (fs:path-join dir (if on-windows? "access.cmd" "access.sh"))) (p (open-output-file path)))
+          (write-string
+            (if on-windows? (string-append "@etai \"" script "\"\r\n") (string-append "#!/bin/sh\nexec etai '" script "'\n"))
+            p)
+          (close-port p)
+          (unless on-windows? (process:run "chmod" (list "+x" path)))
+          path)))
+
+    (defun config (private)
+      (list '(kind . "match") '(tc . "20+1") '(margin . 0) (cons 'rules default-rules) '(book . #f) '(seed . 1) '(at-once . 1)
+        (cons 'engines (list (make-spec "one" fake '()) (make-spec "two" fake '())))
+        '(format . "gauntlet") '(rounds . 1)))
+
+    (define test-admins-file
+      (make-test "admins are named in a file, with a slow hash of their password"
+        (lambda ()
+          (fresh!)
+          (assert-true (admin-named? admins "root"))
+          (assert-false (admin-named? admins "ann"))
+          (assert-true (admin-check admins "root" "correct horse battery"))
+          (assert-false (admin-check admins "root" "correct horse batterY"))
+          (assert-false (admin-check admins "ann" "correct horse battery"))
+          (assert-true (pair? (catch (admin-set! admins "x" "short"))) "a short password is refused")
+          ;; A new password replaces the old.
+          (admin-set! admins "boss" "a different long password")
+          (assert-false (admin-check admins "boss" "another long password"))
+          (assert-true (admin-check admins "boss" "a different long password"))
+          (assert-equal 2 (length (admins-read admins))))))
+
+    (define test-watchers
+      (make-test "a watcher sees runs that are not private, and can change nothing"
+        (lambda ()
+          (fresh!)
+          (let* ((open (store-new-run! conn "match" "open" (config #f) '() "ann" #f))
+                 (hidden (store-new-run! conn "match" "hidden" (config #t) '() "ann" #t))
+                 (w (page "")))
+            (assert-equal 'watcher (assoc-ref 'role (cdr w)))
+            (assert-equal (list open) (map (lambda (r) (assoc-ref 'id r)) (value (store w 'runs))))
+            (assert-true (ok? (store w 'results open)))
+            (assert-true (refused? (store w 'results hidden)) "a private run's games")
+            (assert-true (refused? (store w 'run hidden)))
+            (assert-true (refused? (call w 'start (list '(kind . "match") '(id . #f) (cons 'config (config #f)) '(machines . ()) '(key-path . "k")))))
+            (assert-true (refused? (store w 'set-setting "compute" '())))
+            (assert-true (refused? (store w 'setting "compute" '())))
+            (assert-true (refused? (store w 'delete-run open)))
+            (assert-true (refused? (store w 'new-run "match" "mine" (config #f) '() "" #f)))
+            (assert-true (refused? (store w 'add-pair open 0 '() '())))
+            (assert-true (refused? (call w 'stop-all)))
+            (assert-true (refused? (call w 'switch db)))
+            (assert-true (refused? (call w 'admin-login "correct horse battery")))
+            (assert-true (refused? (store w 'people)))
+            ;; Watchers have 3 of the 5 pages; a fourth is turned away.
+            (page "") (page "")
+            (assert-equal 'busy (cdr (page "")))
+            (assert-equal 'new (assoc-ref 'role (cdr (page "carol")))) "people who sign in still get in"))))
+
+    (define test-asking
+      (make-test "someone signed in asks for access once, and an admin answers"
+        (lambda ()
+          (fresh!)
+          (let ((ann (page "ann")) (root (page "root")))
+            (assert-equal 'new (role ann))
+            (assert-true (refused? (store ann 'runs)) "nothing until approved")
+            (assert-true (refused? (store ann 'ask-access "bob" "for bob")) "only for themselves")
+            (assert-true (ok? (store ann 'ask-access "ann" "I write Tiki")))
+            (assert-true (refused? (store ann 'ask-access "ann" "again")))
+            (assert-equal 'asked (role ann))
+            ;; An admin must give their password first.
+            (assert-equal 'admin (role root))
+            (assert-true (refused? (store root 'people)))
+            (assert-true (refused? (call root 'admin-login "wrong password here")))
+            (assert-true (ok? (call root 'admin-login "correct horse battery")))
+            (assert-equal "asked" (assoc-ref 'status (car (value (store root 'people)))))
+            (assert-true (refused? (store ann 'set-person "ann" "approved" "ann")) "nobody approves themselves")
+            (assert-true (refused? (store root 'set-person "ann" "approved" "boss")) "nor in another's name")
+            (assert-true (ok? (store root 'set-person "ann" "approved" "root")))
+            (assert-true (receive-match (lambda (m) (and (pair? m) (eq? (car m) 'told) (equal? (cadr m) (car ann)))) 10000) "ann's page was told")
+            (assert-equal 'user (role ann))
+            (assert-true (ok? (store ann 'runs)))
+            ;; Admin rights are for that page only.
+            (assert-true (refused? (store (page "root") 'people)))
+            (assert-true (ok? (call root 'admin-logout)))
+            (assert-true (refused? (store root 'people)))
+            ;; What admins did is kept.
+            (assert-true (ok? (call root 'admin-login "correct horse battery")))
+            (let ((log (map (lambda (r) (assoc-ref 'what r)) (value (store root 'audit 50)))))
+              (assert-true (member "approved" log))
+              (assert-true (member "wrong admin password" log))
+              (assert-true (member "asked for access" log)))))))
+
+    (define test-lockout
+      (make-test "five wrong admin passwords lock the account for 15 minutes"
+        (lambda ()
+          (fresh!)
+          (let ((boss (page "boss")))
+            (for-each (lambda (i) (assert-true (refused? (call boss 'admin-login "not the password")))) (iota 5))
+            (let ((r (call boss 'admin-login "another long password")))
+              (assert-true (refused? r) "even the right one, now")
+              (assert-true (string-contains? (value r) "try again")))))))
+
+    (define test-users
+      (make-test "a user plays their own runs only, and an admin can stop or turn off anyone"
+        (lambda ()
+          (fresh!)
+          (store-set-setting! conn "compute" (list (cons 'games 2) '(threads . 1) '(hash . 16) '(machines . ())))
+          (store-set-person! conn "ann" "approved" "root")
+          (store-set-person! conn "bob" "approved" "root")
+          (let* ((ann (page "ann")) (bob (page "bob")) (root (page "root"))
+                 (spec (lambda (private) (list '(kind . "match") '(id . #f) (cons 'config (config private)) '(machines . ()) '(key-path . "k")
+                                           '(owner . "root") (cons 'private private))))
+                 (ticket (value (call ann 'start (spec #t)))))
+            (assert-true (wait-for 30 (lambda () (let ((p (value (call ann 'playing)))) (and (pair? p) (assoc-ref 'id (car p)))))) "ann's run started")
+            (let* ((job (car (value (call ann 'playing)))) (id (assoc-ref 'id job)))
+              (assert-equal "ann" (assoc-ref 'owner job) "the owner is who asked, whatever the spec says")
+              (assert-equal '() (value (call bob 'playing)) "bob does not see ann's private run")
+              (assert-true (refused? (store bob 'run id)))
+              (assert-true (refused? (call bob 'stop ticket)))
+              (assert-true (refused? (store bob 'set-private id #f)))
+              (assert-true (refused? (store bob 'set-setting "compute" '())))
+              (assert-true (refused? (store ann 'set-setting "compute" '())) "Compute is for admins")
+              (assert-true (ok? (store ann 'setting "compute" '())) "but users may read it")
+              (assert-true (refused? (store ann 'facts)) "and Database is for admins")
+              ;; Turning ann off stops her run, and tells her page.
+              (call root 'admin-login "correct horse battery")
+              (assert-equal 1 (length (value (call root 'playing))) "an admin sees private runs")
+              (assert-true (ok? (store root 'set-person "ann" "disabled" "root")))
+              (assert-true (receive-match (lambda (m) (and (pair? m) (eq? (car m) 'told) (equal? (cadr m) (car ann)))) 10000))
+              (assert-true (wait-for 60 (lambda () (null? (value (call root 'playing))))) "her run stopped")
+              (assert-equal 'disabled (role ann))
+              (assert-true (refused? (store ann 'runs)))
+              (assert-true (refused? (call ann 'start (spec #f))))
+              (assert-true (ok? (store root 'set-person "ann" "approved" "root")))
+              (assert-true (ok? (store ann 'run id)) "approved again, her runs are there"))))))
+
+    ;; A page as ui:serve makes it, in an actor of its own: (f s) on its
+    ;; state once started, and that value returned.
+    (defun as-page (who f)
+      (let* ((me (self))
+             (pid (spawn (lambda ()
+                           (let ((s (session-state db)))
+                             (ui:set! s 'who who)
+                             (start-session! s)
+                             (send me (list 'seen (self) (catch (f s)))))))))
+        (caddr (receive-match (lambda (m) (and (pair? m) (eq? (car m) 'seen) (equal? (cadr m) pid))) 120000))))
+
+    (defun drawn? (s) (pair? (ui:render (maui-view s))))
+    (defun tabs (s) (map car (shown-sections s)))
+
+    (define test-screens
+      (make-test "each person sees their own screens, and the admin dialog unlocks Compute and People"
+        (lambda ()
+          (fresh!)
+          (store-set-person! conn "bob" "approved" "root")
+          (assert-equal (list '("everyone") #t) (as-page "" (lambda (s) (list (tabs s) (drawn? s)))) "a watcher")
+          (assert-equal (list 'new '() #t) (as-page "dave" (lambda (s) (list (access-role s) (tabs s) (drawn? s)))) "someone without access")
+          (assert-equal (list '("sprt" "spsa" "match" "compute" "everyone" "database") "compute" "home" #t)
+            (as-page "bob"
+              (lambda (s)
+                (open-page! s "compute")
+                (list (tabs s) (ui:get s 'admin-for) (ui:get s 'page) (drawn? s))))
+            "a user: Compute asks for the admin password")
+          (assert-equal (list "home" "that is not your admin password" "compute" #f "people" #t #t)
+            (as-page "root"
+              (lambda (s)
+                (open-page! s "compute")
+                (let ((before (ui:get s 'page)))
+                  (admin-sign-in! s "not it at all")
+                  (let ((wrong (ui:get s 'admin-problem)))
+                    (admin-sign-in! s "correct horse battery")
+                    (let ((page (ui:get s 'page)) (dialog (ui:get s 'admin-for)))
+                      (open-page! s "people")
+                      (list before wrong page dialog (ui:get s 'page) (drawn? s) (list? (people-rows s))))))))
+            "an admin"))))
+
+    (defun wait-for (seconds done?)
+      (let ((end (+ (time:monotonic-ms) (* 1000 seconds))))
+        (let loop () (cond ((done?) #t) ((> (time:monotonic-ms) end) #f) (else (time:sleep-ms 100) (loop))))))
+
+    (defun string-contains? (text part)
+      (let ((n (string-length text)) (m (string-length part)))
+        (let loop ((i 0)) (cond ((> (+ i m) n) #f) ((string=? part (substring text i (+ i m))) #t) (else (loop (+ i 1)))))))
+
+    (print-tap (run (make-group "access" (list test-admins-file test-watchers test-asking test-lockout test-users test-screens))))
+    (service-end!)))

@@ -1,0 +1,121 @@
+;;; ui/people.eta -- The hosted site's screens about who may use it: asking
+;;; for access, the People page where admins answer, and the admin password
+;;; dialog. What they allow is checked again by the service
+;;; (actor/service.eta); these only show it.
+
+(module ui.people
+  (import std.core std.collections std.time std.ui common.core.text maui.ui ui.session)
+  (export people-view access-view admin-dialog busy-view)
+  (begin
+
+    (defun of (alist key) (assoc-ref key alist))
+
+    (defun when-text (ms-text)
+      (let ((ms (and (string? ms-text) (string->number ms-text))))
+        (if (not ms)
+          ""
+          (let ((minutes (exact (floor (/ (- (time:now-ms) ms) 60000)))))
+            (cond ((< minutes 60) (string-append (number->string minutes) " min ago"))
+              ((< minutes 2880) (string-append (number->string (exact (floor (/ minutes 60)))) " h ago"))
+              (else (string-append (number->string (exact (floor (/ minutes 1440)))) " days ago")))))))
+
+    ;; --- signed in, without access ---------------------------------------
+
+    (defun access-view (s)
+      (let ((role (access-role s)) (who (ui:get s 'who)))
+        (ui:column 'align "center"
+          (ui:column 'width 560
+            (ui:heading "Maui")
+            (ui:text (string-append "Signed in as " who) 'muted #t)
+            (case role
+              ((new)
+               (ui:panel 'title "Ask for access"
+                 (ui:text "Maui runs on a few shared machines, so an admin lets people in. Say who you are and what you would like to test." 'muted #t)
+                 (ui:input "Why" 'multiline #t 'rows 4 'value (ui:get s 'access-reason "") 'on-change (lambda (v) (ui:set! s 'access-reason v)))
+                 (ui:button "Ask" 'variant "primary" 'on-click (lambda (ev) (ask-access! s (ui:get s 'access-reason ""))))))
+              ((asked) (ui:panel 'title "Waiting" (ui:text "You have asked for access. An admin will look at it; this page changes when they do." 'muted #t)))
+              ((refused) (ui:panel 'title "Not this time" (ui:text "An admin has said no to your request." 'muted #t)))
+              ((disabled) (ui:panel 'title "Turned off" (ui:text "Your access has been turned off. Your runs are kept." 'muted #t)))
+              (else #f))
+            (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
+            (ui:text "Anyone may watch runs that are not private, at the site's /watch page." 'muted #t)))))
+
+    (defun busy-view (s)
+      (ui:column 'align "center"
+        (ui:column 'width 560
+          (ui:heading "Maui is busy")
+          (ui:text "Too many people are watching just now. Try again in a few minutes." 'muted #t))))
+
+    ;; --- the admin password ----------------------------------------------
+
+    (defun admin-dialog (s)
+      (let ((page (ui:get s 'admin-for)))
+        (ui:float 'title "Admin" 'corner "top-right" 'width 380
+          (if (named-admin? s)
+            (list
+              (ui:text (string-append "Opening " page " needs your admin password.") 'muted #t)
+              (maui:password "Admin password" 'button "Unlock" 'on-enter (lambda (v) (admin-sign-in! s v)))
+              (if (ui:get s 'admin-problem) (ui:text (ui:get s 'admin-problem) 'tone "critical") #f))
+            (ui:text "Only admins can open this." 'muted #t))
+          (ui:button "Cancel" 'on-click (lambda (ev) (close-admin! s))))))
+
+    ;; --- the People page -------------------------------------------------
+
+    (defun status-title (status)
+      (cond ((equal? status "asked") "Asking") ((equal? status "approved") "Approved") ((equal? status "refused") "Refused")
+        ((equal? status "disabled") "Turned off") (else status)))
+
+    (defun people-list (s rows)
+      (maui:list '(("Person" "left") ("State" "left") ("Asked" "left") ("Why" "wide") ("By" "left"))
+        (map (lambda (p) (list (of p 'person) (status-title (of p 'status)) (when-text (of p 'asked)) (of p 'reason) (of p 'decided_by))) rows)
+        'title "People"
+        'selected (let ((i (index-of (ui:get s 'person-open #f) (map (lambda (p) (of p 'person)) rows) 0))) i)
+        'on-select (lambda (i) (ui:set! s 'person-open (of (list-ref rows i) 'person)))
+        'max-height 520 'flex 0))
+
+    (defun index-of (x xs i) (cond ((null? xs) #f) ((equal? x (car xs)) i) (else (index-of x (cdr xs) (+ i 1)))))
+
+    (defun person-panel (s rows)
+      (let* ((name (ui:get s 'person-open #f)) (found (filter (lambda (p) (equal? name (of p 'person))) rows)))
+        (ui:panel 'title (if (pair? found) name "A person")
+          (if (null? found)
+            (ui:text "Choose someone to approve, refuse or turn off." 'muted #t)
+            (let ((status (of (car found) 'status)) (act (lambda (label status) (ui:button label 'on-click (lambda (ev) (set-person! s name status))))))
+              (list
+                (ui:text (string-append "State: " (status-title status)))
+                (ui:row 'flex 0
+                  (if (equal? status "approved") #f (act "Approve" "approved"))
+                  (if (equal? status "asked") (act "Refuse" "refused") #f)
+                  (if (equal? status "approved") (act "Turn off" "disabled") #f))
+                (ui:text "Turning someone off ends their pages and stops their runs at once; their runs are kept." 'muted #t)))))))
+
+    (defun add-panel (s)
+      (ui:panel 'title "Let someone in"
+        (ui:text "Someone who has not asked yet, by their GitHub name." 'muted #t)
+        (ui:row 'flex 0 'align "end"
+          (ui:column (ui:input "Person" 'value (ui:get s 'person-new "") 'on-change (lambda (v) (ui:set! s 'person-new v))))
+          (ui:button "Approve" 'on-click (lambda (ev) (set-person! s (ui:get s 'person-new "") "approved"))))))
+
+    (defun audit-list (s)
+      (let ((rows (audit-rows s)))
+        (if (null? rows)
+          (ui:panel 'title "What admins did" (ui:text "Nothing yet." 'muted #t))
+          (maui:list '(("When" "left") ("Who" "left") ("What" "left") ("Detail" "wide"))
+            (map (lambda (r) (list (when-text (of r 'happened)) (of r 'person) (of r 'what) (of r 'detail))) rows)
+            'title "What admins did, and sign-ins"
+            'max-height 420 'flex 0))))
+
+    (defun people-view (s)
+      (let ((rows (people-rows s)))
+        (ui:row
+          (ui:column
+            (if (null? rows) (ui:panel 'title "People" (ui:text "Nobody has asked yet." 'muted #t)) (people-list s rows))
+            (audit-list s))
+          (ui:column 'width 420
+            (person-panel s rows)
+            (add-panel s)
+            (ui:panel 'title "Admin"
+              (ui:text "Admins are named in the admins file on the server, not here." 'muted #t)
+              (ui:button "Lock admin rights" 'on-click (lambda (ev) (admin-sign-out! s))))
+            (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
+            (if (ui:get s 'notice) (ui:text (ui:get s 'notice)) #f)))))))

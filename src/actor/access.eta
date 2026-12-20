@@ -1,0 +1,70 @@
+;;; actor/access.eta -- Who may do what on the hosted site.
+;;;
+;;; Everyone signs in with GitHub, through a proxy in front that names them
+;;; in a request header; Maui never sees their password. People ask for
+;;; access, and admins approve them (data/store.eta keeps who).
+;;;
+;;; Admins are named up front, in a file on the server that only its owner
+;;; can change: one line each, the person's name as the proxy gives it, and
+;;; a slow hash of their admin password. Opening Compute, Database or People
+;;; asks for that password, so a stolen GitHub sign-in is not enough. Nobody
+;;; can make themselves, or anyone else, an admin from the site.
+;;;
+;;; A line of the file: name iterations salt hash, separated by spaces; lines
+;;; starting with # are notes.
+
+(module actor.access
+  (import std.core std.collections std.io std.regex std.fs chess.password)
+  (export admins-read admin-named? admin-check admin-set! admin-iterations)
+  (begin
+
+    ;; OWASP's figure for PBKDF2-HMAC-SHA256 (2023).
+    (define admin-iterations 600000)
+
+    (defun read-lines (path)
+      (if (not (and path (file-exists? path)))
+        '()
+        (let ((port (open-input-file path)))
+          (let loop ((lines '()))
+            (let ((line (read-line port)))
+              (if (not line)
+                (begin (close-port port) (reverse lines))
+                (loop (cons line lines))))))))
+
+    (defun words (line) (filter (lambda (w) (not (string=? w ""))) (vector->list (regex:split "[ \t\r]+" line))))
+
+    ;; ((name iterations salt hash) ...)
+    (defun admins-read (path)
+      (filter
+        (lambda (entry) (= 4 (length entry)))
+        (map
+          (lambda (line)
+            (let ((w (words line)))
+              (if (and (= 4 (length w)) (not (string=? "#" (substring (car w) 0 1))) (string->number (cadr w)))
+                (list (car w) (string->number (cadr w)) (caddr w) (list-ref w 3))
+                '())))
+          (read-lines path))))
+
+    (defun entry-of (path name)
+      (let ((found (filter (lambda (e) (string=? name (car e))) (admins-read path)))) (and (pair? found) (car found))))
+
+    (defun admin-named? (path name) (and path name (not (string=? name "")) (entry-of path name) #t))
+
+    ;; Whether `password` is the admin password of `name`.
+    (defun admin-check (path name password)
+      (let ((e (and (string? password) (entry-of path name))))
+        (and e (string=? (list-ref e 3) (password:hash password (caddr e) (cadr e))))))
+
+    ;; Name `name` an admin with `password`, or give them a new one.
+    (defun admin-set! (path name password)
+      (when (or (regex:search "[ \t\r\n#]" name) (string=? name "")) (error "a name without spaces or #"))
+      (when (< (string-length password) 12) (error "an admin password needs at least 12 characters"))
+      (let* ((salt (password:salt 16))
+             (line (string-append name " " (number->string admin-iterations) " " salt " " (password:hash password salt admin-iterations)))
+             (others (filter (lambda (l) (let ((w (words l))) (not (and (pair? w) (string=? name (car w)))))) (read-lines path)))
+             (port (open-output-file path)))
+        (for-each (lambda (l) (write-string l port) (write-string "\n" port))
+          (append (if (null? others) (list "# Maui's admins: name iterations salt hash. Change with: eta run -- admin --name NAME") others)
+            (list line)))
+        (close-port port)
+        #t))))
