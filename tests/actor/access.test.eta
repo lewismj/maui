@@ -3,8 +3,8 @@
 ;;; buttons were not there: hiding a button is not the check.
 
 (module maui.access.tests
-  (import std.test std.core std.collections std.actor std.fs std.os std.process std.time
-    std.ui common.core.text domain.adjudicate actor.access actor.engine actor.service data.store ui.session ui.shell)
+  (import std.test std.core std.collections std.actor std.fs std.io std.os std.process std.regex std.time
+    std.ui common.core.text domain.adjudicate actor.access actor.engine actor.service data.store data.mongo_store db.mongodb ui.session ui.shell)
   (begin
 
     (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
@@ -15,10 +15,10 @@
     (defun remove! (f) (when (file-exists? f) (fs:delete-file f)))
 
     ;; A hosted service with two admins, and at most 5 pages: 3 for watchers.
-    (defun fresh! ()
+    (defun fresh! more
       (service-end!)
       (unless (file-exists? dir) (fs:make-directory dir))
-      (for-each remove! (list db (string-append db ".wal") admins))
+      (for-each remove! (list db (string-append db ".wal") admins (fs:path-join dir "maui.store")))
       (admin-set! admins "root" "correct horse battery")
       (admin-set! admins "boss" "another long password")
       (start-service! db (list (cons 'hosted #t) (cons 'admins admins) (cons 'max-pages 5))))
@@ -214,13 +214,13 @@
     (defun tabs (s) (map car (shown-sections s)))
 
     (define test-screens
-      (make-test "each person sees their own screens, and the admin dialog unlocks Compute and People"
+      (make-test "each person sees their own screens, and the admin dialog unlocks Compute and Users"
         (lambda ()
           (fresh!)
           (store-set-person! conn "bob" "approved" "root")
-          (assert-equal (list '("everyone") #t) (as-page "" (lambda (s) (list (tabs s) (drawn? s)))) "a watcher")
+          (assert-equal (list '("everyone" "sign-in") #t) (as-page "" (lambda (s) (list (tabs s) (drawn? s)))) "a watcher")
           (assert-equal (list 'new '() #t) (as-page "dave" (lambda (s) (list (access-role s) (tabs s) (drawn? s)))) "someone without access")
-          (assert-equal (list '("sprt" "spsa" "match" "compute" "everyone" "database") "compute" "home" #t)
+          (assert-equal (list '("sprt" "spsa" "match" "compute" "everyone" "database" "books") "compute" "home" #t)
             (as-page "bob"
               (lambda (s)
                 (open-page! s "compute")
@@ -239,6 +239,136 @@
                       (list before wrong page dialog (ui:get s 'page) (drawn? s) (list? (people-rows s))))))))
             "an admin"))))
 
+    ;; An admin signs in on the Sign in page with their admin name and
+    ;; password, and comes home with Compute, Database and Users open.
+    (define test-admin-sign-in
+      (make-test "an admin signs in with name and password; nobody else can, and a signed-in page stays who it is"
+        (lambda ()
+          (fresh!)
+          (store-set-person! conn "bob" "approved" "root")
+          (assert-equal (list 'watcher "" "that is not your admin password" #t)
+            (as-page "" (lambda (s) (open-page! s "sign-in") (sign-in-admin! s "root" "not it at all")
+                          (list (access-role s) (ui:get s 'who) (ui:get s 'admin-problem) (drawn? s))))
+            "a wrong password")
+          (assert-equal (list 'watcher "that is not an admin's name and password")
+            (as-page "" (lambda (s) (sign-in-admin! s "bob" "correct horse battery") (list (access-role s) (ui:get s 'admin-problem))))
+            "not an admin")
+          (assert-equal (list 'admin "root" #t "home" '("sprt" "spsa" "match" "compute" "everyone" "database" "people" "books") #t)
+            (as-page "" (lambda (s) (open-page! s "sign-in") (sign-in-admin! s "root" "correct horse battery")
+                          (list (access-role s) (ui:get s 'who) (admin-unlocked? s) (ui:get s 'page) (tabs s) (drawn? s))))
+            "the admin")
+          (assert-equal "bob" (as-page "bob" (lambda (s) (sign-in-admin! s "root" "correct horse battery") (ui:get s 'who)))
+            "a signed-in page"))))
+
+    ;; The first start with no admins makes one, with its password in a file.
+    (define test-first-admin
+      (make-test "the first start makes admin 'admin', once, with its password written beside the file"
+        (lambda ()
+          (let* ((path (fs:path-join dir "first.admins")) (file (fs:path-normalize (fs:path-join dir "initial-admin-password"))))
+            (for-each remove! (list path file))
+            (let* ((made (admin-first! path)) (line (read-first-line file)) (password (cadr (vector->list (regex:split " " line)))))
+              (assert-equal file made)
+              (assert-true (admin-check path "admin" password))
+              (assert-equal #f (admin-first! path) "not again")
+              (for-each remove! (list path file)))))))
+
+    ;; Opening books: admins add and remove them; anyone signed in lists them
+    ;; and plays one by name, and nothing else.
+    (define test-books
+      (make-test "admins add and remove books; a run plays one by name, never a path"
+        (lambda ()
+          (fresh!)
+          (let ((books (fs:path-join dir "books")))
+            (when (and (file-exists? books) (fs:directory? books)) (for-each (lambda (f) (remove! (fs:path-join books f))) (fs:list-directory books))))
+          (store-set-setting! conn "compute" (list (cons 'games 2) '(threads . 1) '(hash . 16) '(machines . ())))
+          (store-set-person! conn "bob" "approved" "root")
+          (let* ((bob (page "bob")) (root (page "root"))
+                 (epd "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1\nrnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1\n")
+                 (spec (lambda (book) (list '(kind . "match") '(id . #f)
+                                        (cons 'config (map (lambda (x) (if (eq? (car x) 'book) (cons 'book book) x)) (config #f)))
+                                        '(machines . ()) '(key-path . "k")))))
+            (assert-true (refused? (call bob 'book-add "two.epd" epd)) "only admins add books")
+            (assert-true (refused? (call root 'book-add "two.epd" epd)) "not without the admin password")
+            (call root 'admin-login "correct horse battery")
+            (assert-equal 2 (value (call root 'book-add "two.epd" epd)))
+            (assert-true (refused? (call root 'book-add "two.epd" epd)) "not over a book of that name")
+            (assert-true (refused? (call root 'book-add "bad.epd" "hello")) "not what is no book")
+            (assert-true (refused? (call root 'book-add "../up.epd" epd)) "not outside the folder")
+            (assert-equal "two.epd 2" (let ((b (car (value (call bob 'books))))) (string-append (car b) " " (number->string (caddr b)))))
+            (assert-true (refused? (call bob 'start (spec (fs:path-join dir "access.cmd")))) "not a path")
+            (assert-true (refused? (call bob 'start (spec "none.epd"))) "not a book that is not there")
+            (let ((ticket (value (call bob 'start (spec "two.epd")))))
+              (assert-true (wait-for 30 (lambda () (let ((p (value (call bob 'playing)))) (and (pair? p) (assoc-ref 'id (car p)))))) "it plays")
+              (let ((id (assoc-ref 'id (car (value (call bob 'playing))))))
+                (assert-equal (fs:path-normalize (fs:path-join dir "books" "two.epd"))
+                  (fs:path-normalize (assoc-ref 'book (assoc-ref 'config (value (store bob 'run id))))))
+                (call bob 'stop ticket)
+                (assert-true (wait-for 60 (lambda () (null? (value (call bob 'playing))))))))
+            (assert-true (refused? (call bob 'book-remove "two.epd")))
+            (assert-true (ok? (call root 'book-remove "two.epd")))
+            (assert-equal '() (value (call bob 'books)))))))
+
+    ;; An admin's run pages show everyone's runs: one being played is taken
+    ;; up when opened, to stop it, and a stopped one can be resumed.
+    (define test-admin-runs
+      (make-test "an admin sees everyone's runs, stops one being played, and resumes it for its owner"
+        (lambda ()
+          (fresh!)
+          (store-set-setting! conn "compute" (list (cons 'games 2) '(threads . 1) '(hash . 16) '(machines . ())))
+          (store-set-person! conn "bob" "approved" "root")
+          (let* ((bob (page "bob"))
+                 (ticket (value (call bob 'start (list '(kind . "match") '(id . #f) (cons 'config (config #f)) '(machines . ()) '(key-path . "k"))))))
+            (assert-true (wait-for 30 (lambda () (let ((p (value (call bob 'playing)))) (and (pair? p) (assoc-ref 'id (car p)))))))
+            (let ((id (assoc-ref 'id (car (value (call bob 'playing))))))
+              (assert-equal (list (list id) #t #t #f)
+                (as-page ""
+                  (lambda (s)
+                    (sign-in-admin! s "root" "correct horse battery")
+                    (let ((runs (map (lambda (r) (assoc-ref 'id r)) (runs-of s "match"))))
+                      (open-run! s id)
+                      (let ((taken (if (ui:get s 'job) #t #f)))
+                        (stop-run! s)
+                        (list runs taken (stopping? s) (ui:get s 'problem))))))
+                "seen, taken up and stopped")
+              (assert-true (wait-for 60 (lambda () (null? (value (call bob 'playing))))) "it stopped")
+              (assert-equal (list #t #f)
+                (as-page ""
+                  (lambda (s)
+                    (sign-in-admin! s "root" "correct horse battery")
+                    (open-run! s id)
+                    (resume-run! s "match")
+                    (let ((r (list (if (ui:get s 'job) #t #f) (ui:get s 'problem)))) (stop-run! s) r)))
+                "resumed")
+              (assert-equal "bob" (assoc-ref 'owner (car (value (call bob 'playing)))) "still bob's")
+              (assert-true (wait-for 60 (lambda () (null? (value (call bob 'playing))))))
+              (send (car bob) 'end))))))
+
+    ;; Where runs are kept: an admin switches between the data folder's
+    ;; DuckDB file and MongoDB, copying the runs; nobody else, and nowhere else.
+    (define test-switch-store
+      (make-test "an admin moves the runs to MongoDB and back; the choice is kept"
+        (lambda ()
+          (fresh!)
+          (store-set-person! conn "bob" "approved" "root")
+          (store-new-run! conn "sprt" "kept" '((kind . "sprt")) '() "bob" #f)
+          (if (not (eq? #t (catch (mongo:with-client (mongo-uri) (lambda (c) (mongo:ping c)) '((server-selection-timeout-ms . 1500))))))
+            (begin (display "  (no MongoDB here: not tried)\n") (assert-true #t))
+            (let ((bob (page "bob")) (root (page "root")))
+              (mongo:with-client (mongo-uri) (lambda (c) (mongo:command c "maui_switch_test" '(("dropDatabase" . 1)))))
+              (assert-true (refused? (call bob 'switch "mongodb:maui_switch_test" #t)) "not a user")
+              (call root 'admin-login "correct horse battery")
+              (assert-true (refused? (call root 'switch (fs:path-join dir "elsewhere.duckdb") #f)) "not any file")
+              (assert-equal "mongodb:maui_switch_test" (value (call root 'switch "mongodb:maui_switch_test" #t)))
+              (assert-equal '("kept") (map (lambda (r) (assoc-ref 'title r)) (value (store bob 'runs))) "the run came along")
+              (assert-equal "mongodb:maui_switch_test" (read-first-line (fs:path-join dir "maui.store")) "and the choice is kept")
+              (assert-true (ok? (call root 'switch "duckdb" #f)))
+              (assert-equal '("kept") (map (lambda (r) (assoc-ref 'title r)) (value (store bob 'runs))) "back on the file")
+              (mongo:with-client (mongo-uri) (lambda (c) (mongo:command c "maui_switch_test" '(("dropDatabase" . 1)))))
+              (remove! (fs:path-join dir "maui.store")))))))
+
+    (defun read-first-line (path)
+      (let* ((port (open-input-file path)) (line (read-line port))) (close-port port) line))
+
     (defun wait-for (seconds done?)
       (let ((end (+ (time:monotonic-ms) (* 1000 seconds))))
         (let loop () (cond ((done?) #t) ((> (time:monotonic-ms) end) #f) (else (time:sleep-ms 100) (loop))))))
@@ -247,5 +377,5 @@
       (let ((n (string-length text)) (m (string-length part)))
         (let loop ((i 0)) (cond ((> (+ i m) n) #f) ((string=? part (substring text i (+ i m))) #t) (else (loop (+ i 1)))))))
 
-    (print-tap (run (make-group "access" (list test-admins-file test-watchers test-asking test-lockout test-users test-screens))))
+    (print-tap (run (make-group "access" (list test-admins-file test-watchers test-asking test-lockout test-users test-screens test-admin-sign-in test-first-admin test-books test-admin-runs test-switch-store))))
     (service-end!)))

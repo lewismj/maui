@@ -23,6 +23,21 @@
               (ui:button "Clear" 'on-click (lambda (ev) (form-set! s kind key "")))
               #f)))))
 
+    ;; Hosted, a book from the Books page, by name; here, any file.
+    (defun book-field (s kind)
+      (if (not (hosted? s))
+        (file-field s kind 'book "Opening book" 'book)
+        (let ((books (book-rows s)) (now (form-ref s kind 'book)))
+          (if (null? books)
+            (ui:column 'flex 0
+              (ui:text "Opening book" 'muted #t)
+              (ui:text "No books yet: an admin adds them on the Books page." 'muted #t))
+            (ui:select "Opening book"
+              (cons (cons "" "None")
+                (map (lambda (b) (cons (car b) (string-append (car b) " (" (number->string (caddr b)) " openings)"))) books))
+              'value (if (string=? now "") "" (file-name now))
+              'on-change (lambda (v) (form-set! s kind 'book v)))))))
+
     (defun conditions (s kind)
       (list
         (field s kind 'tc "Time control" 'placeholder "1+0.01, nodes=20000, depth=8")
@@ -32,7 +47,7 @@
                   (string-append "Here, and " (number->string (games-away s)) " on other machines")
                   (string-append "Up to " (number->string (compute-ref s 'games)) "; more on the Compute page"))
           'on-change (lambda (v) (form-set! s kind 'at-once (min v (compute-ref s 'games)))))
-        (file-field s kind 'book "Opening book" 'book)
+        (book-field s kind)
         (if (string=? "" (form-ref s kind 'book))
           (ui:text "Without a book every game starts alike, so games may repeat and prove little." 'tone "warning")
           #f)

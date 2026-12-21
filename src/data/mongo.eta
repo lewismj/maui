@@ -16,7 +16,7 @@
 
 (module data.mongo
   (import std.core std.collections db.mongodb)
-  (export mongo-setup! mongo-collections)
+  (export mongo-setup! mongo-setup-with! mongo-collections)
   (begin
 
     ;; (name (index-keys unique?) ...)
@@ -26,14 +26,23 @@
         (list "spsa" (list '(("run" . 1) ("pair" . 1)) #t))
         (list "tournament" (list '(("run" . 1) ("pair" . 1)) #t))
         (list "users" (list '(("person" . 1)) #t))
-        (list "configuration" (list '(("name" . 1)) #t) (list '(("kind" . 1) ("happened" . -1)) #f))))
+        ;; Settings by name; audit entries have none.
+        (list "configuration" (list '(("name" . 1)) #t 'named) (list '(("kind" . 1) ("happened" . -1)) #f))))
 
     ;; Make database `db` ready at `uri`. Returns ((collection . made?) ...):
     ;; made? is #t for one created now, #f for one that was there.
+    ;; An earlier setup made configuration's name index for every document,
+    ;; which audit entries, without a name, cannot share: replace it.
+    (defun drop-unpartial! (client db name)
+      (catch (mongo:command client db (list (cons "dropIndexes" name) (cons "index" "name_1")))))
+
     (defun mongo-setup! (uri db)
       (unless (and (string? uri) (> (string-length uri) 0)) (error "no MongoDB connection string: set MAUI_MONGO_URI"))
-      (mongo:with-client uri
-        (lambda (client)
+      (mongo:with-client uri (lambda (client) (mongo-setup-with! client db))
+        '((app-name . "maui") (server-selection-timeout-ms . 5000))))
+
+    ;; The same, with a client already connected (each connection costs time).
+    (defun mongo-setup-with! (client db)
           (mongo:ping client)
           (let ((there (mongo:list-collections client db)))
             (map
@@ -42,8 +51,11 @@
                   (when made (mongo:command client db (list (cons "create" name))))
                   (for-each
                     (lambda (index)
-                      (mongo:create-index! (mongo:collection client db name) (car index) (list (cons 'unique (cadr index)))))
+                      (let ((named (and (pair? (cdr (cdr index))) (eq? 'named (caddr index)))))
+                        (when named (drop-unpartial! client db name))
+                        (mongo:create-index! (mongo:collection client db name) (car index)
+                          (append (list (cons 'unique (cadr index)))
+                            (if named (list (cons 'partial-filter-expression '(("name" . (("$exists" . #t))))) (cons 'name "name_unique")) '())))))
                     (cdr spec))
                   (cons name made)))
-              mongo-collections)))
-        '((app-name . "maui") (server-selection-timeout-ms . 5000))))))
+              mongo-collections)))))

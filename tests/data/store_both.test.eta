@@ -1,0 +1,98 @@
+;;; tests/data/store_both.test.eta -- The MongoDB store answers as the DuckDB
+;;; file does: the same operations on each, compared. Uses a MongoDB on this
+;;; machine (MAUI_MONGO_URI, or localhost) in databases of its own, which it
+;;; removes; without one, it passes and says it was not tried.
+
+(module maui.store-both.tests
+  (import std.test std.core std.collections std.fs db.mongodb data.store data.mongo_store)
+  (begin
+
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
+    (defun duck-path () (unless (file-exists? dir) (fs:make-directory dir))
+      (let ((p (fs:path-join dir "both.duckdb")))
+        (for-each (lambda (f) (when (file-exists? f) (fs:delete-file f))) (list p (string-append p ".wal")))
+        p))
+
+    (define reachable?
+      (eq? #t (catch (mongo:with-client (mongo-uri) (lambda (c) (mongo:ping c)) '((server-selection-timeout-ms . 1500))))))
+
+    (defun drop! (name) (mongo:with-client (mongo-uri) (lambda (c) (mongo:command c name '(("dropDatabase" . 1))))))
+
+    (defun move (uci cp depth ms nodes) (list uci (and cp (list 'cp cp)) depth ms nodes))
+    (define opening '("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1" "e7e5"))
+    (define g1 (list 'white 'checkmate (list (move "g1f3" 20 10 100 5000) (move "b8c6" -15 9 90 #f) (move "f1c4" 30 #f 80 4000)) opening))
+    (define g2 (list 'draw 'repetition (list (move "d2d4" 10 8 50 3000) (list "d7d5" (list 'mate -3) 7 60 2500)) opening))
+    (define g3 (list 'black 'time-forfeit '() opening))
+
+    ;; Everything each store says, after the same writes.
+    (defun story (conn)
+      (store-set-setting! conn "compute" '((games . 3)))
+      (store-ask-access! conn "ann" "to test")
+      (store-set-person! conn "ann" "approved" "root")
+      (store-audit! conn "root" "did" "this")
+      (let* ((a (store-new-run! conn "sprt" "A v B" '((kind . "sprt") (x . 1)) '(("f" . "sha")) "ann" #f))
+             (b (store-new-run! conn "match" "C, D" '((kind . "match")) '() "" #t)))
+        (store-add-pair! conn a 0 (list g1 g2) '((1 2) 3))
+        (store-add-pair! conn a 1 (list g2 g3) '((4 5) 6))
+        (store-add-pair! conn a 1 (list g2 g3) '((4 5) 6))
+        (store-add-game! conn b 0 1 g1)
+        (store-add-game! conn b 0 2 g2)
+        (store-add-game! conn b 1 1 g3)
+        (store-finish-run! conn a "h1")
+        (store-set-private! conn b #f)
+        (list
+          (list 'ids a b)
+          (store-setting conn "compute" #f) (store-setting conn "none" 'no)
+          (map (lambda (p) (list (assoc-ref 'person p) (assoc-ref 'status p) (assoc-ref 'decided_by p))) (store-people conn))
+          (map (lambda (x) (list (assoc-ref 'person x) (assoc-ref 'what x) (assoc-ref 'detail x))) (store-audit conn 10))
+          (map (lambda (r) (map (lambda (k) (assoc-ref k r)) '(id kind status title owner private games))) (store-runs conn))
+          (let ((r (store-run conn a))) (map (lambda (k) (assoc-ref k r)) '(id kind status title config files owner private)))
+          (store-last-run conn #f) (store-last-run conn #t) (store-playing conn)
+          (store-results conn a) (store-results conn b) (store-halves conn b) (store-halves conn a)
+          (store-spsa-state conn a) (store-spsa-history conn a)
+          (store-games conn b) (store-game conn a 1 2) (store-game conn a 7 1)
+          (store-moves conn a 0 1) (store-moves conn a 0 2) (store-moves conn a 1 2)
+          (map (lambda (w) (store-find-games conn a 1 '(0) '() w 10)) '("all" "won" "lost" "drawn" "faults"))
+          (store-find-games conn b 2 '(0) '(1) "all" 2)
+          (map (lambda (e) (map (lambda (k) (let ((v (assoc-ref k e))) (if (and (number? v) (inexact? v)) (round v) v))) '(engine moves depth ms nps)))
+            (store-engine-stats conn a '(0) '(1)))
+          (store-facts conn)
+          (begin (store-delete-run! conn b) (map (lambda (r) (assoc-ref 'id r)) (store-runs conn))))))
+
+    (define test-same
+      (make-test "MongoDB gives every answer the DuckDB file gives"
+        (lambda ()
+          (if (not reachable?)
+            (begin (display "  (no MongoDB here: not tried)\n") (assert-true #t))
+            (begin
+              (drop! "maui_both_test")
+              (let* ((d (store-open (duck-path))) (m (store-open "mongodb:maui_both_test"))
+                     (sd (story d)) (sm (story m)))
+                (store-close! d) (store-close! m)
+                (assert-equal (length sd) (length sm))
+                (let loop ((a sd) (b sm) (i 0)) (unless (null? a) (assert-equal (car a) (car b) (string-append "answer " (number->string i))) (loop (cdr a) (cdr b) (+ i 1))))
+                (assert-true (pair? (list-ref sd 24)) "engine figures were compared")
+                (drop! "maui_both_test")))))))
+
+    (define test-import
+      (make-test "a DuckDB file copied into MongoDB reads the same, run numbers kept"
+        (lambda ()
+          (if (not reachable?)
+            (assert-true #t)
+            (begin
+              (drop! "maui_import_test")
+              (let* ((d (store-open (duck-path))))
+                (story d)
+                (let ((n (store-import-to-mongo! d "maui_import_test")) (m (store-open "mongodb:maui_import_test")))
+                  (assert-equal 1 n)
+                  (let ((id (assoc-ref 'id (car (store-runs d)))))
+                    (for-each (lambda (f) (assert-equal (f d id) (f m id)))
+                      (list store-results store-halves store-spsa-history store-games store-spsa-state
+                        (lambda (c i) (store-moves c i 0 1)) (lambda (c i) (store-run c i))))
+                    (assert-equal (store-people d) (store-people m))
+                    (assert-equal (+ id 1) (store-new-run! m "spsa" "next" '() '())) "numbering carries on")
+                  (store-close! m))
+                (store-close! d)
+                (drop! "maui_import_test")))))))
+
+    (print-tap (run (make-group "store-both" (list test-same test-import))))))

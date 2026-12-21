@@ -1,5 +1,5 @@
 ;;; tests/data/mongo.test.eta -- Making the MongoDB database ready, against a
-;;; MongoDB on this machine (mongodb://localhost:27017/, or MAUI_TEST_MONGO_URI)
+;;; MongoDB on this machine (mongodb://127.0.0.1:27017/, or MAUI_TEST_MONGO_URI)
 ;;; in a database of its own, which it removes. Without one, it passes and
 ;;; says it was not tried.
 
@@ -7,7 +7,7 @@
   (import std.test std.core std.collections std.os db.mongodb data.mongo)
   (begin
 
-    (define uri (or (os:getenv "MAUI_TEST_MONGO_URI") "mongodb://localhost:27017/"))
+    (define uri (or (os:getenv "MAUI_TEST_MONGO_URI") "mongodb://127.0.0.1:27017/"))
     (define db "maui_setup_tests")
 
     (define reachable?
@@ -27,7 +27,7 @@
                 (let ((first (mongo-setup! uri db)) (second (mongo-setup! uri db)))
                   (assert-equal '(("sprt" . #f) ("spsa" . #t) ("tournament" . #t) ("users" . #t) ("configuration" . #t)) first)
                   (assert-equal (map (lambda (c) (cons (car c) #f)) first) second)
-                  (assert-equal '("configuration" "spsa" "sprt" "tournament" "users") (sort-strings (mongo:list-collections client db))))
+                  (assert-equal '("configuration" "sprt" "spsa" "tournament" "users") (sort-strings (mongo:list-collections client db))))
                 (mongo:command client db '(("dropDatabase" . 1)))))))))
 
     (define test-no-uri

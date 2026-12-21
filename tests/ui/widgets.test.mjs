@@ -9,7 +9,7 @@ import { afterEach, beforeEach, test } from 'node:test';
 // As much of a page as the two use.
 class Element {
   constructor(tag) {
-    Object.assign(this, { tag, children: [], parent: null, own: '', attributes: {}, listeners: {}, clientWidth: 800, scrollTop: 0, scrollHeight: 0 });
+    Object.assign(this, { tag, value: '', children: [], parent: null, own: '', attributes: {}, listeners: {}, clientWidth: 800, scrollTop: 0, scrollHeight: 0 });
     this.style = { setProperty: (k, v) => { this.style[k] = v; } };
     this.classes = new Set();
     this.classList = { toggle: (c, on) => (on ? this.classes.add(c) : this.classes.delete(c)) };
@@ -23,6 +23,8 @@ class Element {
   replaceWith(e) { e.parent = this.parent; this.parent.children = this.parent.children.map((c) => (c === this ? e : c)); }
   replaceChildren() { this.children = []; }
   setAttribute(k, v) { this.attributes[k] = v; if (k === 'class') this.className = v; }
+  removeAttribute(k) { delete this.attributes[k]; delete this[k]; }
+  focus() { this.focused = true; }
   addEventListener(type, f) { (this.listeners[type] ??= []).push(f); }
   removeEventListener(type, f) { this.listeners[type] = (this.listeners[type] ?? []).filter((g) => g !== f); }
   fire(type, ev = {}) { for (const f of this.listeners[type] ?? []) f({ target: this, preventDefault() { this.stopped = true; }, ...ev }); }
@@ -41,6 +43,8 @@ globalThis.ResizeObserver = class { observe() {} disconnect() {} };
 const { default: mountBoard } = await import('../../src/maui/board/board.js');
 const { default: mountControls } = await import('../../src/maui/controls/controls.js');
 const { default: mountEvals } = await import('../../src/maui/evals/evals.js');
+const { default: mountGo } = await import('../../src/maui/go/go.js');
+const { default: mountSignIn } = await import('../../src/maui/signin/signin.js');
 
 let sent;
 let shown;
@@ -179,4 +183,39 @@ test('a click on the chart asks for the nearest place there is', () => {
 test('a chart of no moves yet', () => {
   const el = show(mountEvals, { lines: [['A, white', []], ['B, black', []]], places: ['Start'], start: 0.5 });
   assert.equal(keys(el).length, 2);
+});
+
+test('the sign-in button goes only to http(s) addresses and paths on the site', () => {
+  const el = new Element('div');
+  const go = mountGo(el, { label: 'Sign in with GitHub', href: 'https://maui.example.org/' });
+  const a = el.children[0];
+  assert.equal(a.textContent, 'Sign in with GitHub');
+  assert.equal(a.href, 'https://maui.example.org/');
+  go.update({ label: 'x', href: '/oauth2/start' });
+  assert.equal(a.href, '/oauth2/start');
+  for (const bad of ['javascript:alert(1)', '//evil.example', 'data:text/html,x', undefined]) {
+    go.update({ label: 'x', href: bad });
+    assert.equal(a.href, undefined, String(bad));
+  }
+});
+
+test('the admin sign-in sends name and password together, once both are given, and forgets the password', () => {
+  const el = new Element('div');
+  const sent = [];
+  mountSignIn(el, { button: 'Sign in', 'on-enter': 'h' }, (h, v) => sent.push([h, v]));
+  const form = el.children[0];
+  const [nameField, passwordField, button] = form.children;
+  const name = nameField.children[1];
+  const password = passwordField.children[1];
+  assert.deepEqual([nameField.children[0].textContent, passwordField.children[0].textContent, button.textContent], ['Name', 'Password', 'Sign in']);
+  assert.equal(password.type, 'password');
+  password.value = 'secret secret';
+  form.fire('submit');
+  assert.equal(sent.length, 0, 'no name yet');
+  assert.equal(name.focused, true, 'the name is asked for');
+  name.value = ' admin ';
+  form.fire('submit');
+  assert.deepEqual(sent, [['h', { name: 'admin', password: 'secret secret' }]]);
+  assert.equal(password.value, '');
+  assert.equal(name.value, ' admin ');
 });

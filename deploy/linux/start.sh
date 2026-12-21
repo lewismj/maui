@@ -15,7 +15,10 @@ else
 fi
 
 serve=(eta run --quiet -- serve --port "$MAUI_PORT" --user-header "$MAUI_USER_HEADER"
-       --admins "$ADMINS" --max-pages "$MAUI_MAX_PAGES" --db "$DB")
+       --admins "$ADMINS" --max-pages "$MAUI_MAX_PAGES")
+# Where runs are kept: MAUI_STORE if set, else the Database page's choice.
+[ -n "${MAUI_STORE:-}" ] && serve+=(--db "$MAUI_STORE")
+[ -n "${MAUI_SIGN_IN_URL:-}" ] && serve+=(--sign-in-url "$MAUI_SIGN_IN_URL")
 if [ "${1:-}" = "--foreground" ]; then
   echo $$ >"$PID_FILE"
   exec "${serve[@]}"

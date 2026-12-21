@@ -1,0 +1,442 @@
+;;; data/mongo_store.eta -- Maui's store in MongoDB: the same operations as
+;;; data/store.eta's DuckDB file, with the same answers, so the rest of Maui
+;;; does not know which it has.
+;;;
+;;; Documents, in the database's collections (data/mongo.eta makes them):
+;;;   sprt, spsa, tournament   a run: {run, type "run", started, kind, status,
+;;;                            title, config, files, owner, private}; and a
+;;;                            pair: {run, pair, type "pair", finished, spsa,
+;;;                            games}; finished is the pair's place in the
+;;;                            order pairs finished, -1 while it has one game. A pair is one document, written whole
+;;;                            (or its first game, then the second added), so
+;;;                            it is never half saved and never saved twice.
+;;;   users                    people who asked to use the hosted site
+;;;   configuration            settings {name, value}; the run counter; audit
+;;;                            entries {kind "audit", happened, ...}
+;;;
+;;; A game is {game, winner, reason, fen, opening, first, moves, plies, stats}.
+;;; Its moves are one text, as "uci,cp,mate,depth,ms,nodes ..."; `first` says
+;;; whether the run's first engine made its first move; `stats` sums them for
+;;; each side, so engine figures need not read every move.
+;;;
+;;; Plain data (config, files, settings, spsa) is kept as its written text,
+;;; as in the DuckDB file. MongoDB without a replica set has no transactions,
+;;; and none are needed: each write is one document.
+
+(module data.mongo_store
+  (import std.core std.collections std.os std.regex std.time db.mongodb data.mongo actor.game)
+  (export mongo-store-open mongo-store? mongo-store-close! mongo-operations mongo-store-name mongo-uri mongo-where mongo-import!)
+  (begin
+
+    ;; #(mongo-store client database (id . collection) cache)
+    (defun mongo-store? (x) (and (vector? x) (= 4 (vector-length x)) (eq? 'mongo-store (vector-ref x 0))))
+    (defun client (conn) (vector-ref conn 1))
+    (defun mongo-store-name (conn) (vector-ref conn 2))
+    (defun coll (conn name) (mongo:collection (client conn) (vector-ref conn 2) name))
+
+    ;; The connection string: MAUI_MONGO_URI, or MongoDB on this machine. Not
+    ;; "localhost": on Windows that tries IPv6 first, which MongoDB does not
+    ;; listen on, and each connection waits seconds for it.
+    (defun mongo-uri ()
+      (let ((u (os:getenv "MAUI_MONGO_URI"))) (if (and u (not (string=? u ""))) u "mongodb://127.0.0.1:27017/")))
+
+    ;; The connection string without its user name and password, to show.
+    (defun mongo-where () (regex:replace "//[^@/]*@" (mongo-uri) "//"))
+
+    (define schema-version 3)
+
+    ;; Open database `name`, making its collections ready: one connection.
+    (defun mongo-store-open (name)
+      (let ((c (mongo:connect (mongo-uri) '((app-name . "maui") (server-selection-timeout-ms . 5000)))))
+        (let ((made (catch (mongo-setup-with! c name))))
+          ;; A caught error is a list too, but headed by a symbol.
+          (unless (and (pair? made) (pair? (car made))) (catch (mongo:close! c)) (raise made))
+          (let* ((conn (vector 'mongo-store c name '()))
+                 (v (setting conn "schema" #f)))
+            (cond ((not v) (set-setting! conn "schema" schema-version))
+              ((> v schema-version) (mongo:close! c) (error (string-append "MongoDB database " name " was made by a newer Maui"))))
+            made
+            conn))))
+
+    (defun mongo-store-close! (conn) (catch (mongo:close! (client conn))))
+
+    ;; --- documents -----------------------------------------------------
+
+    (defun ref (d k . default) (if (hash-map? d) (hash-map-ref d k (if (pair? default) (car default) #f)) (if (pair? default) (car default) #f)))
+    (defun doc kvs (let loop ((xs kvs) (out '())) (if (null? xs) (reverse out) (loop (cdr (cdr xs)) (cons (cons (car xs) (cadr xs)) out)))))
+    (defun as-list (v) (cond ((vector? v) (vector->list v)) ((list? v) v) (else '())))
+    (defun datum->text (x) (let ((p (open-output-string))) (write x p) (get-output-string p)))
+    (defun text->datum (t) (if (string? t) (string->datum t) #f))
+    (defun now-text () (number->string (time:now-ms)))
+
+    (define kind-colls '(("sprt" . "sprt") ("spsa" . "spsa") ("match" . "tournament")))
+    (define run-colls '("sprt" "spsa" "tournament"))
+    (defun kind-coll (kind) (or (assoc-ref kind kind-colls) (error (string-append "no such kind of run: " kind))))
+
+    ;; The collection run `id` is in, or #f.
+    (defun run-coll (conn id)
+      (or (assoc-ref id (vector-ref conn 3))
+        (let loop ((cs run-colls))
+          (cond ((null? cs) #f)
+            ((mongo:find-one (coll conn (car cs)) (doc "run" id "type" "run"))
+             (vector-set! conn 3 (cons (cons id (car cs)) (vector-ref conn 3)))
+             (car cs))
+            (else (loop (cdr cs)))))))
+
+    (defun runs-of (conn id) (let ((c (run-coll conn id))) (and c (coll conn c))))
+    (defun pairs-in (conn id . sort)
+      (let ((c (runs-of conn id)))
+        (if c (mongo:find c (doc "run" id "type" "pair") (if (pair? sort) (list (cons 'sort (car sort))) '())) '())))
+
+    ;; --- settings ------------------------------------------------------
+
+    (defun setting (conn name default)
+      (let ((d (mongo:find-one (coll conn "configuration") (doc "name" name))))
+        (if d (text->datum (ref d "value")) default)))
+
+    (defun set-setting! (conn name value)
+      (mongo:update-one! (coll conn "configuration") (doc "name" name) (doc "$set" (doc "value" (datum->text value))) '((upsert . #t)))
+      #t)
+
+    (define default-limits '((threads . 2) (memory . 1024)))
+    (defun limits (conn) (setting conn "database" default-limits))
+    ;; Threads and memory are DuckDB's: kept, so a later DuckDB file has them.
+    (defun limit! (conn key n)
+      (let ((all (map (lambda (l) (if (eq? key (car l)) (cons key n) l)) (limits conn))))
+        (set-setting! conn "database" all)
+        all))
+
+    ;; --- people and the audit log --------------------------------------
+
+    (define person-keys '("person" "status" "reason" "asked" "decided_by" "decided"))
+    (defun person-row (d) (map (lambda (k) (cons (string->symbol k) (ref d k ""))) person-keys))
+
+    (defun people (conn) (map person-row (mongo:find (coll conn "users") '() '((sort . (("asked" . -1)))))))
+    (defun person (conn who) (let ((d (mongo:find-one (coll conn "users") (doc "person" who)))) (and d (person-row d))))
+
+    (defun ask-access! (conn who reason)
+      (if (person conn who)
+        #f
+        (begin
+          (mongo:insert-one! (coll conn "users") (doc "person" who "status" "asked" "reason" reason "asked" (now-text) "decided_by" "" "decided" ""))
+          #t)))
+
+    (defun set-person! (conn who status by)
+      (unless (member status '("approved" "refused" "disabled")) (error (string-append "no such status: " status)))
+      (if (person conn who)
+        (mongo:update-one! (coll conn "users") (doc "person" who) (doc "$set" (doc "status" status "decided_by" by "decided" (now-text))))
+        (mongo:insert-one! (coll conn "users") (doc "person" who "status" status "reason" "" "asked" (now-text) "decided_by" by "decided" (now-text))))
+      (person conn who))
+
+    (defun audit! (conn who what detail)
+      (mongo:insert-one! (coll conn "configuration") (doc "kind" "audit" "happened" (now-text) "person" who "what" what "detail" detail))
+      #t)
+
+    (defun audit (conn n)
+      (map (lambda (d) (map (lambda (k) (cons (string->symbol k) (ref d k ""))) '("happened" "person" "what" "detail")))
+        (mongo:find (coll conn "configuration") (doc "kind" "audit") (list '(sort . (("happened" . -1))) (cons 'limit n)))))
+
+    ;; --- runs ----------------------------------------------------------
+
+    ;; The next run's number, one more than any there has been.
+    (defun next-id! (conn)
+      (let ((r (mongo:command (client conn) (mongo-store-name conn)
+                 (doc "findAndModify" "configuration" "query" (doc "name" "run-counter")
+                   "update" (doc "$inc" (doc "count" 1)) "upsert" #t "new" #t))))
+        (ref (ref r "value") "count")))
+
+    (defun new-run! (conn kind title config files . more)
+      (let ((id (next-id! conn)) (owner (if (pair? more) (car more) "")) (private (and (pair? more) (pair? (cdr more)) (cadr more) #t)))
+        (mongo:insert-one! (coll conn (kind-coll kind))
+          (doc "run" id "type" "run" "started" (time:format-iso8601-local (time:now-ms)) "kind" kind "status" "running"
+            "title" title "config" (datum->text config) "files" (datum->text files) "owner" owner "private" (if private #t #f)))
+        (vector-set! conn 3 (cons (cons id (kind-coll kind)) (vector-ref conn 3)))
+        id))
+
+    (defun set-run! (conn id field value)
+      (let ((c (runs-of conn id)))
+        (when c (mongo:update-one! c (doc "run" id "type" "run") (doc "$set" (doc field value))))))
+
+    (defun set-private! (conn id private) (set-run! conn id "private" (if private #t #f)))
+    (defun finish-run! (conn id status) (set-run! conn id "status" status))
+
+    (defun delete-run! (conn id)
+      (let ((c (runs-of conn id)))
+        (when c
+          (mongo:delete-many! c (doc "run" id "type" "pair"))
+          (mongo:delete-many! c (doc "run" id)))
+        (vector-set! conn 3 (filter (lambda (x) (not (equal? id (car x)))) (vector-ref conn 3)))))
+
+    (defun every-run (conn filter-doc)
+      (apply append (map (lambda (c) (mongo:find (coll conn c) (append (doc "type" "run") filter-doc))) run-colls)))
+
+    (defun sorted-by (key rows) (sort-by (lambda (a b) (< (key a) (key b))) rows))
+    (defun sort-by (less? xs)
+      (foldl (lambda (sorted x) (let ins ((s sorted)) (cond ((null? s) (list x)) ((less? x (car s)) (cons x s)) (else (cons (car s) (ins (cdr s)))))))
+        '() xs))
+
+    (defun playing (conn)
+      (map (lambda (d) (ref d "run")) (sorted-by (lambda (d) (ref d "run")) (every-run conn (doc "status" "running")))))
+
+    (define run-keys '("started" "kind" "status" "title"))
+
+    (defun run (conn id)
+      (let* ((c (runs-of conn id)) (d (and c (mongo:find-one c (doc "run" id "type" "run")))))
+        (and d
+          (append (list (cons 'id id))
+            (map (lambda (k) (cons (string->symbol k) (ref d k))) run-keys)
+            (list (cons 'config (text->datum (ref d "config"))) (cons 'files (text->datum (ref d "files")))
+              (cons 'owner (ref d "owner" "")) (cons 'private (ref d "private" #f)))))))
+
+    (defun last-run (conn unfinished?)
+      (let ((ids (map (lambda (d) (ref d "run"))
+                   (filter (lambda (d) (or (not unfinished?) (member (ref d "status") '("running" "stopped")))) (every-run conn '())))))
+        (if (null? ids) #f (largest ids))))
+
+    ;; Games saved for each run of a collection, as ((run . n) ...).
+    (defun game-counts (conn c)
+      (map (lambda (d) (cons (ref d "_id") (ref d "n")))
+        (mongo:aggregate (coll conn c)
+          (list (doc "$match" (doc "type" "pair"))
+            (doc "$group" (doc "_id" "$run" "n" (doc "$sum" (doc "$size" "$games"))))))))
+
+    (defun runs (conn)
+      (let ((counts (apply append (map (lambda (c) (game-counts conn c)) run-colls))))
+        (map
+          (lambda (d)
+            (let ((id (ref d "run")))
+              (append (list (cons 'id id))
+                (map (lambda (k) (cons (string->symbol k) (ref d k))) run-keys)
+                (list (cons 'owner (ref d "owner" "")) (cons 'private (ref d "private" #f)) (cons 'games (or (assoc-ref id counts) 0))))))
+          (sorted-by (lambda (d) (ref d "run")) (every-run conn '())))))
+
+    ;; --- pairs and games -----------------------------------------------
+
+    (defun shown (x) (if (number? x) (number->string (exact x)) ""))
+    (defun move-text (m)
+      (let ((score (cadr m)))
+        (string-append (car m)
+          "," (if (and score (eq? (car score) 'cp)) (shown (cadr score)) "")
+          "," (if (and score (eq? (car score) 'mate)) (shown (cadr score)) "")
+          "," (shown (caddr m)) "," (shown (list-ref m 3)) "," (shown (list-ref m 4)))))
+
+    (defun first-engine-starts? (n opening)
+      (let* ((white-in-fen? (if (regex:search "^\\S+ w " (car opening)) #t #f))
+             (white-starts? (eq? white-in-fen? (= 0 (modulo (length (cdr opening)) 2)))))
+        (eq? white-starts? (= n 1))))
+
+    (defun num (x) (if (number? x) x 0))
+
+    ;; Sums for one side's moves: n depth-sum depth-n ms-sum ms-n nodes-sum
+    ;; ms-with-nodes.
+    (defun side-stats (moves)
+      (foldl (lambda (acc m)
+               (let ((depth (caddr m)) (ms (list-ref m 3)) (nodes (list-ref m 4)))
+                 (list (+ 1 (list-ref acc 0))
+                   (+ (list-ref acc 1) (num depth)) (+ (list-ref acc 2) (if (number? depth) 1 0))
+                   (+ (list-ref acc 3) (num ms)) (+ (list-ref acc 4) (if (number? ms) 1 0))
+                   (+ (list-ref acc 5) (num nodes)) (+ (list-ref acc 6) (if (number? nodes) (num ms) 0)))))
+        '(0 0 0 0 0 0 0) moves))
+
+    (defun every-other (xs) (if (null? xs) '() (cons (car xs) (every-other (if (null? (cdr xs)) '() (cdr (cdr xs)))))))
+
+    (defun game-doc (n game)
+      (let* ((moves (game-moves game)) (opening (game-opening game)) (first (first-engine-starts? n opening))
+             (mine (every-other moves)) (theirs (every-other (if (null? moves) '() (cdr moves)))))
+        (doc "game" n "winner" (symbol->string (game-winner game)) "reason" (symbol->string (game-reason game))
+          "fen" (car opening) "opening" (join-with (cdr opening) " ") "first" first
+          "moves" (join-with (map move-text moves) " ") "plies" (length moves)
+          ;; [first engine's sums, second's]
+          "stats" (if first (list (side-stats mine) (side-stats theirs)) (list (side-stats theirs) (side-stats mine))))))
+
+    (defun pair-doc (conn id pair) (let ((c (runs-of conn id))) (and c (mongo:find-one c (doc "run" id "type" "pair" "pair" pair)))))
+    (defun finished-count (conn id) (mongo:count (runs-of conn id) (doc "run" id "type" "pair" "finished" (doc "$gte" 0))))
+    (defun has-game? (d n) (and d (any? (lambda (g) (equal? n (ref g "game"))) (as-list (ref d "games")))))
+
+    (defun add-pair! (conn id pair games spsa)
+      (let ((d (pair-doc conn id pair)))
+        (and (not (and d (finished? d)))
+          (begin
+            (mongo:replace-one! (runs-of conn id) (doc "run" id "type" "pair" "pair" pair)
+              (doc "run" id "type" "pair" "pair" pair "finished" (finished-count conn id) "spsa" (datum->text spsa)
+                "games" (list (game-doc 1 (car games)) (game-doc 2 (cadr games))))
+              '((upsert . #t)))
+            #t))))
+
+    (defun add-game! (conn id pair n game)
+      (let ((d (pair-doc conn id pair)) (c (runs-of conn id)))
+        (and (not (has-game? d n))
+          (begin
+            (if d
+              (mongo:update-one! c (doc "run" id "type" "pair" "pair" pair)
+                (append (doc "$push" (doc "games" (game-doc n game)))
+                  (if (= n 2) (doc "$set" (doc "finished" (finished-count conn id) "spsa" (datum->text #f))) '())))
+              (mongo:insert-one! c
+                (doc "run" id "type" "pair" "pair" pair "finished" (if (= n 2) (finished-count conn id) -1) "spsa" (datum->text #f)
+                  "games" (list (game-doc n game)))))
+            #t))))
+
+    (defun words (text) (if (or (not (string? text)) (string=? text "")) '() (vector->list (regex:split " " text))))
+    (defun row->game (g)
+      (list (string->symbol (ref g "winner")) (string->symbol (ref g "reason")) '() (cons (ref g "fen") (words (ref g "opening")))))
+    (defun games-of (d) (sorted-by (lambda (g) (ref g "game")) (as-list (ref d "games"))))
+    (defun finished? (d) (let ((f (ref d "finished"))) (and (number? f) (>= f 0))))
+
+    (defun results (conn id)
+      (map (lambda (d) (let ((gs (games-of d))) (list (ref d "pair") (row->game (car gs)) (row->game (cadr gs)))))
+        (sorted-by (lambda (d) (ref d "finished")) (filter finished? (pairs-in conn id)))))
+
+    (defun halves (conn id)
+      (apply append
+        (map (lambda (d) (map (lambda (g) (cons (ref d "pair") (row->game g))) (games-of d)))
+          (sorted-by (lambda (d) (ref d "pair")) (filter (lambda (d) (not (finished? d))) (pairs-in conn id))))))
+
+    (defun spsa-state (conn id)
+      (let ((done (sorted-by (lambda (d) (- (ref d "finished"))) (filter finished? (pairs-in conn id)))))
+        (and (pair? done) (text->datum (ref (car done) "spsa")))))
+
+    (defun spsa-history (conn id)
+      (map (lambda (d) (cons (+ 1 (ref d "finished")) (car (text->datum (ref d "spsa")))))
+        (sorted-by (lambda (d) (ref d "finished")) (filter finished? (pairs-in conn id)))))
+
+    ;; ((pair . game-document) ...) of a run, by pair and game.
+    (defun all-games (conn id)
+      (apply append
+        (map (lambda (d) (map (lambda (g) (cons (ref d "pair") g)) (games-of d)))
+          (sorted-by (lambda (d) (ref d "pair")) (pairs-in conn id)))))
+
+    (defun games (conn id) (map (lambda (pg) (list (car pg) (ref (cdr pg) "game") (row->game (cdr pg)))) (all-games conn id)))
+
+    (defun game (conn id pair n)
+      (let ((d (pair-doc conn id pair)))
+        (and (has-game? d n) (row->game (car (filter (lambda (g) (equal? n (ref g "game"))) (as-list (ref d "games"))))))))
+
+    (defun number-or-false (t) (and (string? t) (not (string=? t "")) (string->number t)))
+
+    (defun moves (conn id pair n)
+      (let* ((d (pair-doc conn id pair)) (g (and (has-game? d n) (car (filter (lambda (g) (equal? n (ref g "game"))) (as-list (ref d "games")))))))
+        (if (not g)
+          '()
+          (map (lambda (m)
+                 (let ((f (vector->list (regex:split "," m))))
+                   (list (car f)
+                     (cond ((number-or-false (cadr f)) (list 'cp (number-or-false (cadr f))))
+                       ((number-or-false (caddr f)) (list 'mate (number-or-false (caddr f))))
+                       (else #f))
+                     (number-or-false (list-ref f 3)) (number-or-false (list-ref f 4)) (number-or-false (list-ref f 5)))))
+            (words (ref g "moves"))))))
+
+    (defun find-games (conn id turns firsts seconds which limit)
+      (let* ((rows
+               (filter-map
+                 (lambda (pg)
+                   (let* ((pair (car pg)) (g (cdr pg)) (n (ref g "game")) (kind (modulo pair turns))
+                          (white (cond ((member kind (cons -1 firsts)) (= n 1)) ((member kind (cons -1 seconds)) (= n 2)) (else 'none)))
+                          (winner (ref g "winner")) (reason (ref g "reason")))
+                     (and (not (eq? white 'none))
+                       (case (string->symbol which)
+                         ((won) (string=? winner (if white "white" "black")))
+                         ((lost) (string=? winner (if white "black" "white")))
+                         ((drawn) (string=? winner "draw"))
+                         ((faults) (member reason '("illegal-move" "disconnected" "time-forfeit")))
+                         (else #t))
+                       (list pair n (string->symbol winner) (string->symbol reason) white (ref g "plies" 0)))))
+                 (reverse (all-games conn id)))))
+        (list (length rows) (take (min limit (length rows)) rows))))
+
+    ;; max takes two or more.
+    (defun largest (xs) (foldl (lambda (m x) (if (> x m) x m)) (car xs) (cdr xs)))
+    (defun add-lists (a b) (if (or (null? a) (null? b)) '() (cons (+ (car a) (car b)) (add-lists (cdr a) (cdr b)))))
+    (defun filter-map (f xs) (filter (lambda (x) x) (map f xs)))
+
+    ;; As DuckDB's, from the sums each game keeps.
+    (defun engine-stats (conn id firsts seconds)
+      (let* ((sums '())
+             (add! (lambda (engine s)
+                     (let ((was (or (assoc-ref engine sums) '(0 0 0 0 0 0 0))))
+                       (set! sums (cons (cons engine (add-lists was (as-list s))) (filter (lambda (x) (not (equal? engine (car x)))) sums)))))))
+        (for-each
+          (lambda (pg)
+            (let ((k (modulo (car pg) (length firsts))) (stats (as-list (ref (cdr pg) "stats"))))
+              (when (pair? stats)
+                (add! (list-ref firsts k) (car stats))
+                (add! (list-ref seconds k) (cadr stats)))))
+          (all-games conn id))
+        (map
+          (lambda (e)
+            (let ((s (cdr e)))
+              (list (cons 'engine (car e)) (cons 'moves (list-ref s 0))
+                (cons 'depth (and (> (list-ref s 2) 0) (/ (* 1.0 (list-ref s 1)) (list-ref s 2))))
+                (cons 'ms (and (> (list-ref s 4) 0) (/ (* 1.0 (list-ref s 3)) (list-ref s 4))))
+                (cons 'nps (and (> (list-ref s 6) 0) (/ (* 1000.0 (list-ref s 5)) (list-ref s 6)))))))
+          (sorted-by car (filter (lambda (e) (> (list-ref (cdr e) 0) 0)) sums)))))
+
+    (defun facts (conn)
+      (let ((runs (length (every-run conn '())))
+            (sums (apply append
+                    (map (lambda (c)
+                           (mongo:aggregate (coll conn c)
+                             (list (doc "$match" (doc "type" "pair")) (doc "$unwind" "$games")
+                               (doc "$group" (doc "_id" 1 "games" (doc "$sum" 1) "moves" (doc "$sum" "$games.plies"))))))
+                      run-colls))))
+        (list (cons 'runs runs)
+          (cons 'games (apply + (map (lambda (d) (ref d "games" 0)) sums)))
+          (cons 'moves (apply + (map (lambda (d) (ref d "moves" 0)) sums))))))
+
+    (define mongo-operations
+      (list (cons 'new-run new-run!) (cons 'delete-run delete-run!) (cons 'finish-run finish-run!)
+        (cons 'run run) (cons 'runs runs) (cons 'last-run last-run) (cons 'set-private set-private!)
+        (cons 'playing playing) (cons 'add-pair add-pair!) (cons 'add-game add-game!)
+        (cons 'results results) (cons 'halves halves) (cons 'spsa-state spsa-state)
+        (cons 'spsa-history spsa-history) (cons 'setting setting) (cons 'set-setting set-setting!)
+        (cons 'limits limits) (cons 'limit limit!) (cons 'facts facts) (cons 'games games)
+        (cons 'game game) (cons 'moves moves) (cons 'engine-stats engine-stats)
+        (cons 'find-games find-games) (cons 'people people) (cons 'person person)
+        (cons 'ask-access ask-access!) (cons 'set-person set-person!) (cons 'audit! audit!) (cons 'audit audit)))
+
+    ;; --- from a DuckDB file --------------------------------------------
+
+    ;; Copy everything `read` (a function (op . args) on the DuckDB store)
+    ;; has into the empty MongoDB store `conn`, keeping run numbers. Returns
+    ;; the number of runs copied.
+    (defun mongo-import! (conn read)
+      (unless (null? (every-run conn '())) (error (string-append "MongoDB database " (mongo-store-name conn) " has runs already")))
+      (for-each (lambda (name) (let ((v (read 'setting name #f))) (when v (set-setting! conn name v)))) '("compute" "downloads" "database"))
+      (for-each (lambda (p) (mongo:insert-one! (coll conn "users") (map (lambda (k) (cons k (or (assoc-ref (string->symbol k) p) ""))) person-keys)))
+        (read 'people))
+      (for-each (lambda (a) (mongo:insert-one! (coll conn "configuration")
+                              (append (doc "kind" "audit") (map (lambda (k) (cons k (or (assoc-ref (string->symbol k) a) ""))) '("happened" "person" "what" "detail")))))
+        (read 'audit 1000000))
+      (let ((runs (read 'runs)))
+        (for-each
+          (lambda (r)
+            (let* ((id (assoc-ref 'id r)) (full (read 'run id)) (c (kind-coll (assoc-ref 'kind r))))
+              (mongo:insert-one! (coll conn c)
+                (doc "run" id "type" "run" "started" (assoc-ref 'started full) "kind" (assoc-ref 'kind full) "status" (assoc-ref 'status full)
+                  "title" (assoc-ref 'title full) "config" (datum->text (assoc-ref 'config full)) "files" (datum->text (assoc-ref 'files full))
+                  "owner" (or (assoc-ref 'owner full) "") "private" (if (assoc-ref 'private full) #t #f)))
+              (vector-set! conn 3 (cons (cons id c) (vector-ref conn 3)))
+              (let ((n 0))
+                (for-each
+                  (lambda (p)
+                    (let ((with-moves (lambda (k g) (list (car g) (cadr g) (read 'moves id (car p) k) (cadddr-of g)))))
+                      (mongo:insert-one! (coll conn c)
+                        (doc "run" id "type" "pair" "pair" (car p) "finished" n
+                          "spsa" (datum->text (spsa-of conn read id n))
+                          "games" (list (game-doc 1 (with-moves 1 (cadr p))) (game-doc 2 (with-moves 2 (caddr p))))))
+                      (set! n (+ n 1))))
+                  (read 'results id)))
+              (for-each
+                (lambda (h)
+                  (add-game! conn id (car h) 1 (list (car (cdr h)) (cadr (cdr h)) (read 'moves id (car h) 1) (cadddr-of (cdr h)))))
+                (read 'halves id))))
+          runs)
+        (let ((top (if (null? runs) 0 (largest (map (lambda (r) (assoc-ref 'id r)) runs)))))
+          (mongo:update-one! (coll conn "configuration") (doc "name" "run-counter") (doc "$set" (doc "count" top)) '((upsert . #t))))
+        (length runs)))
+
+    (defun cadddr-of (g) (list-ref g 3))
+
+    ;; The spsa text of the n-th finished pair, as DuckDB has it.
+    (defun spsa-of (conn read id n) (list-ref-or (read 'spsa-rows id) n #f))
+    (defun list-ref-or (xs n d) (if (< n (length xs)) (list-ref xs n) d))))

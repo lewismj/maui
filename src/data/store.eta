@@ -1,4 +1,7 @@
-;;; data/store.eta -- Runs, games and moves in one DuckDB file.
+;;; data/store.eta -- Runs, games and moves in one DuckDB file, or in
+;;; MongoDB (data/mongo_store.eta): `store-open` takes a file's path, or
+;;; "mongodb" or "mongodb:NAME" for database NAME (default maui) at
+;;; MAUI_MONGO_URI. Either answers every operation the same way.
 ;;;
 ;;; A pair is written in one transaction when it finishes, with a row in pairs;
 ;;; in a match each game is, and the second brings that row. So a crash loses
@@ -13,13 +16,14 @@
 ;;; beside itself, then brought up to date in one transaction.
 
 (module data.store
-  (import std.core std.collections std.actor std.regex std.time db.duckdb actor.game)
+  (import std.core std.collections std.actor std.regex std.time common.core.text db.duckdb actor.game data.mongo_store)
   (export store-open store-close! store-recover! store-remote store-remote? store-apply store-do store-backup!
     store-new-run! store-delete-run! store-finish-run! store-run store-runs store-last-run store-set-private! store-playing
     store-add-pair! store-add-game! store-results store-halves store-spsa-state store-spsa-history
     store-setting store-set-setting! store-limits store-limit! store-facts store-ours?
     store-games store-game store-moves store-engine-stats store-find-games store-version
-    store-people store-person store-ask-access! store-set-person! store-audit! store-audit)
+    store-people store-person store-ask-access! store-set-person! store-audit! store-audit
+    store-mongo? store-mongo-name store-kind store-describe store-import-to-mongo!)
   (begin
 
     ;; Version 0, as Maui 0.1 made it.
@@ -45,7 +49,28 @@
 
     (define store-version (length migrations))
 
+    ;; "mongodb" or "mongodb:NAME": the MongoDB database's name; else #f.
+    (defun store-mongo-name (path)
+      (cond ((not (string? path)) #f)
+        ((string=? path "mongodb") "maui")
+        ((and (> (string-length path) 8) (string=? "mongodb:" (substring path 0 8)) (not (regex:search "^mongodb://" path)))
+         (substring path 8 (string-length path)))
+        (else #f)))
+    (defun store-mongo? (path) (if (store-mongo-name path) #t #f))
+    (defun store-kind (conn) (if (mongo-store? conn) 'mongodb 'duckdb))
+    ;; Where a store is, for people: a file's path, or MongoDB's database.
+    (defun store-describe (path)
+      (let ((m (store-mongo-name path)))
+        (cond (m (string-append "MongoDB, database " m)) ((equal? path "duckdb") "the DuckDB file Maui started with") (else path))))
+
     (defun store-open (path)
+      (if (store-mongo? path)
+        (let ((r (catch (mongo-store-open (store-mongo-name path)))))
+          (if (mongo-store? r) r (error (string-append "could not open MongoDB database " (store-mongo-name path) ": " (error-text r)))))
+        (duckdb-open path)))
+
+
+    (defun duckdb-open (path)
       (let ((conn (catch (duckdb:open path))))
         (unless (number? conn)
           (error (string-append "could not open " path " (is another Maui using it?): " (caddr conn))))
@@ -123,7 +148,7 @@
 
     ;; Do `op` with the real connection: what the service does when asked.
     (defun store-apply (conn op args)
-      (let ((f (assoc-ref op operations)))
+      (let ((f (assoc-ref op (if (mongo-store? conn) mongo-operations operations))))
         (unless f (error (string-append "no such operation: " (symbol->string op))))
         (apply f conn args)))
 
@@ -180,11 +205,20 @@
     (defun %store-facts (conn)
       (one conn "select (select count(*) from runs) as runs, (select count(*) from games) as games, (select count(*) from moves) as moves" '()))
 
-    (defun store-close! (conn) (unless (store-remote? conn) (duckdb:close! conn)))
+    (defun store-close! (conn)
+      (cond ((store-remote? conn) #f) ((mongo-store? conn) (mongo-store-close! conn)) (else (duckdb:close! conn))))
 
     ;; Undo what a user of the connection that ended in the middle of a
     ;; transaction left unfinished.
-    (defun store-recover! (conn) (catch (duckdb:exec conn "rollback")) conn)
+    (defun store-recover! (conn) (unless (mongo-store? conn) (catch (duckdb:exec conn "rollback"))) conn)
+
+    ;; Copy everything in the DuckDB store `conn` into MongoDB database
+    ;; `name`, which must have no runs. Returns the number of runs copied.
+    (defun store-import-to-mongo! (conn name)
+      (let ((m (store-open (string-append "mongodb:" name))))
+        (let ((r (catch (mongo-import! m (lambda (op . args) (store-apply conn op args))))))
+          (mongo-store-close! m)
+          (if (number? r) r (raise r)))))
 
     (defun cell (row name) (assoc-ref name row))
     (defun one (conn sql params) (let ((rows (duckdb:query conn sql params))) (if (null? rows) #f (car rows))))
@@ -414,6 +448,12 @@
       (map (lambda (r) (cons (+ 1 (cell r 'finished)) (car (string->datum (cell r 'spsa)))))
         (duckdb:query conn "select finished, spsa from pairs where run = ? order by finished" (list run))))
 
+    ;; What each finished pair saved, in the order they finished (for copying
+    ;; a run to MongoDB).
+    (defun %store-spsa-rows (conn run)
+      (map (lambda (r) (string->datum (cell r 'spsa)))
+        (duckdb:query conn "select spsa from pairs where run = ? order by finished" (list run))))
+
     ;; --- reading games -------------------------------------------------
 
     ;; Every game of a run as (pair number game), without its moves.
@@ -493,4 +533,5 @@
         (cons 'limits %store-limits) (cons 'limit %store-limit!) (cons 'facts %store-facts) (cons 'games %store-games)
         (cons 'game %store-game) (cons 'moves %store-moves) (cons 'engine-stats %store-engine-stats)
         (cons 'find-games %store-find-games) (cons 'people %store-people) (cons 'person %store-person)
-        (cons 'ask-access %store-ask-access!) (cons 'set-person %store-set-person!) (cons 'audit! %store-audit!) (cons 'audit %store-audit)))))
+        (cons 'ask-access %store-ask-access!) (cons 'set-person %store-set-person!) (cons 'audit! %store-audit!) (cons 'audit %store-audit)
+        (cons 'spsa-rows %store-spsa-rows)))))

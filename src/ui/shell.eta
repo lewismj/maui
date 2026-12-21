@@ -2,7 +2,7 @@
 ;;; matches, Compute and Database. Opening one shows its page, with a way back home.
 
 (module ui.shell
-  (import std.core std.collections std.ui actor.run actor.service ui.session ui.setup ui.games ui.results ui.picker ui.saver ui.compute ui.database ui.everyone ui.people)
+  (import std.core std.collections std.ui common.core.text actor.run actor.service ui.session ui.setup ui.games ui.results ui.picker ui.saver ui.compute ui.database ui.everyone ui.people ui.books)
   (export run-maui serve-maui maui-view open-page! shown-sections)
   (begin
 
@@ -27,9 +27,15 @@
         (list "database" "Database"
           "Where runs are kept, how much memory and how many threads that may use, and where downloads go."
           "database")
-        (list "people" "People"
-          "Who may use this site: answer requests, let people in, turn them off, and what admins did."
-          "shield-check")))
+        (list "people" "Users"
+          "Who may use this site: answer requests, let people in, turn them off, set their limits, and see what admins did."
+          "user")
+        (list "books" "Books"
+          "Opening books runs may use: add them, see how many openings each has, and remove them."
+          "file-text")
+        (list "sign-in" "Sign in"
+          "Sign in to test your own engines, or as an admin to run the site."
+          "log-in")))
 
     ;; The pages this page's person may see. Hosted, Compute and Database
     ;; show to people who play runs, and ask for the admin password.
@@ -39,10 +45,10 @@
           (lambda (sec)
             (let ((kind (car sec)))
               (case role
-                ((local) (not (string=? kind "people")))
-                ((watcher) (string=? kind "everyone"))
-                ((user) (not (string=? kind "people")))
-                ((admin) #t)
+                ((local) (not (member kind '("people" "sign-in"))))
+                ((watcher) (member kind '("everyone" "sign-in")))
+                ((user) (not (member kind '("people" "sign-in"))))
+                ((admin) (not (string=? kind "sign-in")))
                 (else #f))))
           sections)))
 
@@ -61,27 +67,51 @@
           (ui:set! s 'page page)
           (when (string=? page "database") (read-facts! s))
           (when (string=? page "people") (refresh-people! s))
+          (when (string=? page "books") (load-books! s))
           (when (string=? page "everyone") (refresh-everyone! s)))))
 
     (define card-width 340)
+    (define card-gap 12)
+    (define home-width (+ (* 3 card-width) (* 2 card-gap)))
 
-    (defun card (s sec)
-      (ui:card 'title (cadr sec) 'icon (list-ref sec 3) 'width card-width
+    (defun card (s sec . width)
+      (ui:card 'title (cadr sec) 'icon (list-ref sec 3) 'width (if (pair? width) (car width) card-width)
         'on-click (lambda (ev) (open-page! s (car sec)))
         (ui:text (caddr sec) 'muted #t)))
 
+    ;; The home screen's cards in three groups: runs; watching (and signing
+    ;; in); and, under a divider, the settings admins look after.
+    (define run-cards '("sprt" "spsa" "match"))
+    (define watch-cards '("everyone" "sign-in"))
+    (define admin-cards '("compute" "database" "people" "books"))
+
+    (defun cards-in (s kinds) (filter (lambda (sec) (member (car sec) kinds)) (shown-sections s)))
+
+    (defun card-rows (s kinds per width)
+      (map (lambda (row) (ui:row 'flex 0 (map (lambda (sec) (card s sec width)) row))) (rows-of (cards-in s kinds) per)))
+
+    (defun home-cards (s)
+      (let ((admin (cards-in s admin-cards)) (narrow (/ (- home-width (* 3 card-gap)) 4)))
+        (list
+          (card-rows s run-cards 3 card-width)
+          (card-rows s watch-cards 3 card-width)
+          (if (null? admin)
+            #f
+            (list
+              (ui:divider)
+              (ui:text (if (hosted? s) "Admin" "Settings") 'muted #t)
+              (card-rows s admin-cards 4 narrow))))))
+
     (defun home-view (s)
       (ui:column 'align "center"
-        (ui:column 'width (+ card-width 12 card-width 12 card-width)
+        (ui:column 'width home-width
           (ui:heading "Maui")
           (ui:text "Test and tune chess engines" 'muted #t)
           (let ((who (ui:get s 'who)))
             (cond ((not who) #f)
               ((string=? who "") (ui:text "Watching, not signed in" 'muted #t))
               (else (ui:text (string-append "Signed in as " who) 'muted #t))))
-          (let ((shown (shown-sections s)))
-            (map (lambda (row) (ui:row 'flex 0 (map (lambda (sec) (card s sec)) row))) (rows-of shown 3)))
-          (if (eq? 'watcher (access-role s)) (ui:text "Sign in at the site's front page to test your own engines." 'muted #t) #f)
+          (home-cards s)
           (if (or (ui:get s 'failure) (ui:get s 'problem)) (ui:text (or (ui:get s 'failure) (ui:get s 'problem)) 'tone "critical") #f))))
 
     (defun page-view (s kind)
@@ -93,6 +123,8 @@
           ((and (hosted? s) (admin-page? kind) (not (admin-unlocked? s))) (ui:text "Admin rights have locked again: go back and open this page again." 'muted #t))
           ((string=? kind "compute") (compute-view s))
           ((string=? kind "people") (people-view s))
+          ((string=? kind "books") (books-view s))
+          ((string=? kind "sign-in") (sign-in-view s))
           ((string=? kind "everyone") (everyone-view s))
           ((string=? kind "database") (database-view s))
           (else
@@ -143,12 +175,14 @@
     ;; request header in which a proxy in front gives the signed-in person; ""
     ;; for none.
     ;; `admins` is the admins file (actor/access.eta); `pages` the most pages
-    ;; open at once, of which watchers may have a share.
-    (defun serve-maui (db port user-header admins pages)
-      (start-service! db (list (cons 'hosted #t) (cons 'admins admins) (cons 'max-pages pages)))
+    ;; open at once, of which watchers may have a share. `sign-in-url` is
+    ;; where watchers go to sign in with GitHub (#f: not given).
+    (defun serve-maui (db port user-header admins pages sign-in-url)
+      (start-service! db (list (cons 'hosted #t) (cons 'admins admins) (cons 'max-pages pages) (cons 'home (folder-of admins))))
       (ui:serve maui-view
         (lambda (who)
           (let ((s (session-state db)))
+            (ui:set! s 'sign-in-url sign-in-url)
             (ui:set! s 'who (or (hash-map-ref who "user" #f) ""))
             (start-session! s)
             s))

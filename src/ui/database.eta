@@ -1,8 +1,9 @@
-;;; ui/database.eta -- The Database page: where runs are kept, how much of the
-;;; machine DuckDB may use, and the folder that downloads go to.
+;;; ui/database.eta -- The Database page: where runs are kept, a DuckDB file
+;;; or MongoDB; how much of the machine DuckDB may use; and the folder that
+;;; downloads go to.
 
 (module ui.database
-  (import std.core std.collections std.ui common.core.text actor.worker maui.ui ui.picker ui.session)
+  (import std.core std.collections std.regex std.ui common.core.text actor.worker data.store data.mongo_store maui.ui ui.picker ui.session)
   (export database-view)
   (begin
 
@@ -12,21 +13,64 @@
       (cond ((>= bytes 1e9) (string-append (fixed (/ bytes 1e9) 2) " GB")) ((>= bytes 1e6) (string-append (fixed (/ bytes 1e6) 1) " MB"))
         (else (string-append (number->string (exact (ceiling (/ bytes 1e3)))) " KB"))))
 
+    (defun mongo-now? (s) (store-mongo? (ui:get s 'db)))
+
+    ;; Where runs are kept now, and how much is there.
     (defun file-panel (s)
-      (let ((facts (ui:get s 'facts)))
-        (ui:panel 'title "Database"
-          (ui:text (ui:get s 'db))
+      (let ((facts (ui:get s 'facts)) (mongo (mongo-now? s)))
+        (ui:panel 'title "Where runs are kept" 'icon "database"
+          (ui:text (if mongo (string-append (store-describe (ui:get s 'db)) ", at " (mongo-where)) (string-append "DuckDB file " (ui:get s 'db))))
           (ui:kv
             (if facts
-              (append (list (cons "Size" (size-text (of facts 'size))))
+              (append (if mongo '() (list (cons "Size" (size-text (of facts 'size)))))
                 (map (lambda (k) (cons (car k) (number->string (of facts (cdr k))))) '(("Runs" . runs) ("Games" . games) ("Moves" . moves))))
-              '()))
-          (if (hosted? s)
-            (ui:text "The hosted site keeps the database it was started with." 'muted #t)
+              '())))))
+
+    ;; Shown while a switch is under way, in place of the choice.
+    (defun switching-panel (s w)
+      (ui:panel 'title "Change where runs are kept"
+        (ui:progress (string-append "Switching to " (store-describe (car w)))
+          'detail (if (cadr w) "Copying this file's runs into it, then connecting. This can take a while for many runs." "Connecting."))
+        (ui:text "Runs cannot start until it is done." 'muted #t)))
+
+    ;; Choose DuckDB or MongoDB. The choice is kept, also after a restart.
+    (defun choice-panel (s)
+      (let* ((mongo (mongo-now? s)) (want (ui:get s 'store-want (if mongo "mongodb" "duckdb")))
+             (name (ui:get s 'mongo-name (or (store-mongo-name (ui:get s 'db)) "maui"))))
+        (ui:panel 'title "Change where runs are kept"
+          (ui:select "Keep runs in"
+            '(("duckdb" . "DuckDB: one file on this machine") ("mongodb" . "MongoDB: a database server"))
+            'value want 'on-change (lambda (v) (ui:set! s 'store-want v)))
+          (if (string=? want "duckdb")
+            (cond
+              ((hosted? s)
+               (if mongo
+                 (list (ui:text "The DuckDB file the site started with." 'muted #t)
+                   (ui:button "Use DuckDB" 'variant "primary" 'on-click (lambda (ev) (switch-database! s "duckdb"))))
+                 (ui:text "In use." 'muted #t)))
+              (else
+                (list
+                  (ui:button (if mongo "Use a DuckDB file..." "Open another file...")
+                    'on-click (lambda (ev) (open-picker! s "Open a database" 'database (if mongo "" (ui:get s 'db)) (lambda (path) (switch-database! s path)))))
+                  (ui:text "Maui opens the file you choose from now on." 'muted #t))))
             (list
-              (ui:button "Open another..."
-                'on-click (lambda (ev) (open-picker! s "Open a database" 'database (ui:get s 'db) (lambda (path) (switch-database! s path)))))
-              (ui:text "Another one stays open until Maui closes. To start with it, use: eta run -- --db <file>" 'muted #t))))))
+              (ui:text (string-append "Server: " (mongo-where) ". It is set where Maui starts (MAUI_MONGO_URI), with its user name and password, never here.") 'muted #t)
+              (ui:input "Database" 'value name 'on-change (lambda (v) (ui:set! s 'mongo-name v)))
+              (if (and mongo (equal? name (store-mongo-name (ui:get s 'db))))
+                (ui:text "In use." 'muted #t)
+                (list
+                  (if mongo #f
+                    (ui:toggle "Copy this file's runs, people and settings into it" 'value (ui:get s 'mongo-copy #t)
+                      'on-change (lambda (v) (ui:set! s 'mongo-copy v))))
+                  (ui:button "Use MongoDB" 'variant "primary"
+                    ;; The name as it is now, not as it was drawn.
+                    'on-click (lambda (ev)
+                                (let ((now (ui:get s 'mongo-name (or (store-mongo-name (ui:get s 'db)) "maui"))))
+                                  (if (regex:search "^[A-Za-z0-9_-]{1,60}$" now)
+                                    (switch-database! s (string-append "mongodb:" now) (and (not mongo) (ui:get s 'mongo-copy #t)))
+                                    (ui:set! s 'problem "A database name is letters, digits, _ and -, at most 60.")))))
+                  (ui:text "Copying needs a database with no runs yet; the file is left as it is." 'muted #t)))))
+          (ui:text "No run may be playing while this changes." 'muted #t))))
 
     (defun engine-panel (s)
       (let ((set (lambda (key) (lambda (v) (database-set! s key v)))))
@@ -50,8 +94,8 @@
       (if (ui:get s 'picker)
         (picker-view s)
         (ui:row
-          (ui:column (file-panel s)
+          (ui:column (file-panel s) (let ((w (switching? s))) (if w (switching-panel s w) (choice-panel s)))
             (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
             (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'muted #t) #f))
-          (ui:column (engine-panel s))
+          (if (mongo-now? s) #f (ui:column (engine-panel s)))
           (if (hosted? s) #f (ui:column (downloads-panel s))))))))

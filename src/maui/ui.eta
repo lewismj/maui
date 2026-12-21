@@ -3,7 +3,7 @@
 
 (module maui.ui
   (import std.core std.collections std.fs std.ui)
-  (export maui:board maui:controls maui:evals maui:list maui:dial maui:password)
+  (export maui:board maui:controls maui:evals maui:list maui:dial maui:password maui:go maui:sign-in)
   (begin
 
     ;; Each element's folder holds its script and what that loads, and nothing
@@ -17,6 +17,23 @@
     (ui:register-widget! 'maui/list (script "list" "list.js"))
     (ui:register-widget! 'maui/dial (script "dial" "dial.js"))
     (ui:register-widget! 'maui/password (script "password" "password.js"))
+    (ui:register-widget! 'maui/go (script "go" "go.js"))
+    (ui:register-widget! 'maui/sign-in (script "signin" "signin.js"))
+
+    ;; An admin's name and password, and a button under them. 'on-enter is
+    ;; called with both, as (name password). Props: 'button, 'busy #t.
+    (defun maui:sign-in args
+      (let ((enter (cadr (member 'on-enter args))))
+        (apply ui:node 'maui/sign-in
+          (append (without 'on-enter args)
+            (list 'on-enter
+              (lambda (ev)
+                (let ((name (ui:event-ref ev "name" #f)) (password (ui:event-ref ev "password" #f)))
+                  (when (and (string? name) (string? password)) (enter name password)))))))))
+
+    ;; A button that leaves Maui for another address ('href): http(s) or a
+    ;; path on this site, nothing else.
+    (defun maui:go (label . args) (apply ui:node 'maui/go 'label label args))
 
     ;; A password field and its button. The text is not shown, and is sent
     ;; only when entered, to 'on-enter: it is never a prop. Props: 'button

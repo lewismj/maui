@@ -1,11 +1,11 @@
 ;;; ui/people.eta -- The hosted site's screens about who may use it: asking
-;;; for access, the People page where admins answer, and the admin password
+;;; for access, signing in, the Users page where admins answer, and the admin password
 ;;; dialog. What they allow is checked again by the service
 ;;; (actor/service.eta); these only show it.
 
 (module ui.people
   (import std.core std.collections std.time std.ui common.core.text maui.ui ui.session)
-  (export people-view access-view admin-dialog busy-view)
+  (export people-view access-view admin-dialog busy-view sign-in-view)
   (begin
 
     (defun of (alist key) (assoc-ref key alist))
@@ -38,7 +38,31 @@
               ((disabled) (ui:panel 'title "Turned off" (ui:text "Your access has been turned off. Your runs are kept." 'muted #t)))
               (else #f))
             (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
-            (ui:text "Anyone may watch runs that are not private, at the site's /watch page." 'muted #t)))))
+            (ui:text "Anyone may watch runs that are not private, without signing in." 'muted #t)))))
+
+    ;; --- signing in ---------------------------------------------------------
+    ;;
+    ;; People sign in with GitHub, through the proxy in front of Maui
+    ;; (deploy/), which names them; 'sign-in-url (serve --sign-in-url) is
+    ;; where that starts. Admins may instead give their admin name and
+    ;; password here.
+
+    ;; The GitHub panel only when GitHub sign-in is set up (on your own
+    ;; machine it is not); the admin panel always.
+    (defun sign-in-view (s)
+      (let ((url (ui:get s 'sign-in-url #f)))
+        (ui:column 'align "center"
+          (ui:column 'width 420
+            (if url
+              (ui:panel 'title "Sign in with GitHub" 'icon "log-in"
+                (ui:text "To test your own engines. The first time, you ask for access, and an admin lets you in." 'muted #t)
+                (maui:go "Sign in with GitHub" 'href url))
+              #f)
+            (ui:panel 'title "Admin" 'icon "key"
+              (ui:text "Sign in with your admin name and password." 'muted #t)
+              (maui:sign-in 'button "Sign in" 'busy (ui:get s 'admin-checking #f)
+                'on-enter (lambda (name password) (sign-in-admin! s name password)))
+              (if (ui:get s 'admin-problem) (ui:text (ui:get s 'admin-problem) 'tone "critical") #f))))))
 
     (defun busy-view (s)
       (ui:column 'align "center"
@@ -59,7 +83,7 @@
             (ui:text "Only admins can open this." 'muted #t))
           (ui:button "Cancel" 'on-click (lambda (ev) (close-admin! s))))))
 
-    ;; --- the People page -------------------------------------------------
+    ;; --- the Users page --------------------------------------------------
 
     (defun status-title (status)
       (cond ((equal? status "asked") "Asking") ((equal? status "approved") "Approved") ((equal? status "refused") "Refused")
@@ -68,7 +92,7 @@
     (defun people-list (s rows)
       (maui:list '(("Person" "left") ("State" "left") ("Asked" "left") ("Why" "wide") ("By" "left"))
         (map (lambda (p) (list (of p 'person) (status-title (of p 'status)) (when-text (of p 'asked)) (of p 'reason) (of p 'decided_by))) rows)
-        'title "People"
+        'title "Users"
         'selected (let ((i (index-of (ui:get s 'person-open #f) (map (lambda (p) (of p 'person)) rows) 0))) i)
         'on-select (lambda (i) (ui:set! s 'person-open (of (list-ref rows i) 'person)))
         'max-height 520 'flex 0))

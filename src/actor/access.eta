@@ -5,17 +5,22 @@
 ;;; access, and admins approve them (data/store.eta keeps who).
 ;;;
 ;;; Admins are named up front, in a file on the server that only its owner
-;;; can change: one line each, the person's name as the proxy gives it, and
-;;; a slow hash of their admin password. Opening Compute, Database or People
-;;; asks for that password, so a stolen GitHub sign-in is not enough. Nobody
-;;; can make themselves, or anyone else, an admin from the site.
+;;; can change: one line each, a name, and a slow hash of their admin
+;;; password. An admin signs in on the Sign in page with that name and
+;;; password; one whose GitHub name is the same may also sign in with GitHub,
+;;; and then opening Compute, Database or Users asks for the password, so a
+;;; stolen GitHub sign-in is not enough. Nobody can make themselves, or
+;;; anyone else, an admin from the site.
+;;;
+;;; The first start with no admins makes one, `admin`, with a password of
+;;; its own, written once beside the admins file (admin-first!).
 ;;;
 ;;; A line of the file: name iterations salt hash, separated by spaces; lines
 ;;; starting with # are notes.
 
 (module actor.access
   (import std.core std.collections std.io std.regex std.fs chess.password)
-  (export admins-read admin-named? admin-check admin-set! admin-iterations)
+  (export admins-read admin-named? admin-check admin-set! admin-first! admin-iterations)
   (begin
 
     ;; OWASP's figure for PBKDF2-HMAC-SHA256 (2023).
@@ -67,4 +72,18 @@
           (append (if (null? others) (list "# Maui's admins: name iterations salt hash. Change with: eta run -- admin --name NAME") others)
             (list line)))
         (close-port port)
-        #t))))
+        #t))
+
+    ;; With no admins in the file at `path`, name `admin`, with a password
+    ;; made here, and write that password to initial-admin-password beside
+    ;; the file. Returns that file's path, or #f when there were admins.
+    (defun admin-first! (path)
+      (if (pair? (admins-read path))
+        #f
+        (let ((password (password:salt 12))
+              (file (fs:path-normalize (fs:path-join path ".." "initial-admin-password"))))
+          (admin-set! path "admin" password)
+          (let ((port (open-output-file file)))
+            (write-string (string-append "admin " password "\n") port)
+            (close-port port))
+          file)))))

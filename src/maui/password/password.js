@@ -9,14 +9,13 @@ let seq = 0;
 export default function mount(el, first, emit) {
   let p = first;
   const id = `maui-password-${++seq}`;
+  // Its box above, the button under it, styled as Eta's own text inputs.
   const root = document.createElement('form');
   root.style.display = 'flex';
-  root.style.gap = '8px';
-  root.style.alignItems = 'end';
+  root.style.flexDirection = 'column';
+  root.style.gap = '12px';
   const side = document.createElement('div');
-  side.style.display = 'flex';
-  side.style.flexDirection = 'column';
-  side.style.flex = '1';
+  side.className = 'field text-input';
   const label = document.createElement('label');
   label.className = 'field-label';
   label.htmlFor = id;
@@ -24,11 +23,12 @@ export default function mount(el, first, emit) {
   box.id = id;
   box.type = 'password';
   box.autocomplete = 'current-password';
-  box.className = 'maui-password-box';
+  box.style.width = '100%';
+  box.style.boxSizing = 'border-box';
   side.append(label, box);
   const button = document.createElement('button');
   button.type = 'submit';
-  button.className = 'button';
+  button.className = 'button primary';
   root.append(side, button);
   el.append(root);
 

@@ -1,0 +1,33 @@
+;;; ui/books.eta -- The Books page: the opening books runs may use. Admins
+;;; add them from their own computer, up to 1 MB each (the most a browser
+;;; may send), and remove them; a bigger book is copied into the books
+;;; folder on the server, and shows here the same way.
+
+(module ui.books
+  (import std.core std.collections std.ui common.core.text maui.ui ui.session)
+  (export books-view)
+  (begin
+
+    (defun size-text (bytes)
+      (cond ((< bytes 1024) (string-append (number->string bytes) " B"))
+        ((< bytes (* 1024 1024)) (string-append (number->string (exact (round (/ bytes 1024)))) " KB"))
+        (else (string-append (fixed (/ bytes 1048576.0) 1) " MB"))))
+
+    (defun books-view (s)
+      (let ((books (book-rows s)))
+        (ui:column 'width 760
+          (ui:panel 'title "Add a book" 'icon "file-text"
+            (ui:text "An EPD file, one position a line, or a PGN file of openings, up to 1 MB. Runs then choose it by name. A bigger book is copied into the books folder on the server, beside Maui's database." 'muted #t)
+            (ui:file-button "Choose a book..." 'accept ".epd,.pgn"
+              'on-load (lambda (name text) (upload-book! s name text))))
+          (if (null? books)
+            (ui:panel 'title "Books" (ui:text "No books yet." 'muted #t))
+            (maui:list '(("Book" "wide") ("Openings" "right") ("Size" "right"))
+              (map (lambda (b) (list (car b) (number->string (caddr b)) (size-text (cadr b)))) books)
+              'title "Books"
+              'flex 0
+              'max-height 520
+              'delete-label "Remove this book"
+              'on-delete (lambda (i) (remove-book! s (car (list-ref books i))))))
+          (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
+          (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'muted #t) #f))))))

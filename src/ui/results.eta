@@ -280,19 +280,23 @@
 
     ;; --- saved runs ----------------------------------------------------
 
+    ;; An admin sees everyone's, with whose each is, and which are playing.
     (defun runs-table (s kind)
-      (let ((runs (runs-of s kind)) (view (view-of s kind)))
+      (let ((runs (runs-of s kind)) (view (view-of s kind)) (all (sees-all? s)))
         (if (null? runs)
           #f
-          (maui:list '(("Run" "left") ("Started" "left") ("Games" "right") ("Status" "left") ("Engines" "wide"))
+          (maui:list (append '(("Run" "left")) (if all '(("Owner" "left")) '()) '(("Started" "left") ("Games" "right") ("Status" "left") ("Engines" "wide")))
             (map
               (lambda (r)
-                (let ((now (and (job-view s) (= (of r 'id) (view-ref (job-view s) 'id)))))
-                  (list (number->string (of r 'id)) (stamp-text (of r 'started))
-                    (number->string (if now (of (view-ref (job-view s) 'summary) 'games) (of r 'games)))
-                    (if now "Playing" (status-text (of r 'status))) (of r 'title))))
+                (let ((now (and (job-view s) (= (of r 'id) (view-ref (job-view s) 'id)))) (p (and all (playing-row s (of r 'id)))))
+                  (append (list (number->string (of r 'id)))
+                    (if all (list (let ((o (or (of r 'owner) ""))) (if (string=? o "") "(this machine)" o))) '())
+                    (list (stamp-text (of r 'started))
+                      (number->string (if now (of (view-ref (job-view s) 'summary) 'games) (of r 'games)))
+                      (cond (now "Playing") (p (if (of p 'stopping) "Stopping" "Playing")) (else (status-text (of r 'status))))
+                      (of r 'title)))))
               runs)
-            'title "Saved runs"
+            'title (if all "Everyone's runs" "Saved runs")
             'selected (and view (index-of (view-ref view 'id) (map (lambda (r) (of r 'id)) runs) 0))
             'flex 0
             'max-height 400

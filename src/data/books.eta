@@ -1,0 +1,98 @@
+;;; data/books.eta -- Opening books on the server: EPD or PGN files in one
+;;; folder (the books folder, beside the database unless given). Admins add
+;;; and remove them on the Books page; runs choose one by name, so nobody
+;;; names a path on the server. A book too big to send from a browser is
+;;; copied into the folder by hand, and listed the same way.
+
+(module data.books
+  (import std.core std.collections std.io std.fs std.regex chess.rules)
+  (export books-list book-add! book-remove! book-path book-in? book-name-ok?)
+  (begin
+
+    (defun book-name-ok? (name)
+      (and (string? name) (regex:search "^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,79}\\.(epd|pgn|EPD|PGN)$" name) #t))
+
+    ;; fs:directory? raises for a path that is not there.
+    (defun folder? (path) (and (fs:file-exists? path) (fs:directory? path)))
+
+    (defun ensure-dir! (dir) (unless (folder? dir) (fs:make-directory dir)))
+
+    (defun book-path (dir name)
+      (unless (book-name-ok? name) (error (string-append "not a book's name: " (if (string? name) name "?"))))
+      (let ((path (fs:path-normalize (fs:path-join dir name))))
+        (unless (fs:file-exists? path) (error (string-append "there is no book " name)))
+        path))
+
+    ;; Whether `path` is a book in `dir`.
+    (defun book-in? (dir path)
+      (and (string? path)
+        (let ((name (last-part path)))
+          (and (book-name-ok? name)
+            (string=? (fs:path-normalize path) (fs:path-normalize (fs:path-join dir name)))
+            (fs:file-exists? path)))))
+
+    (defun last-part (path)
+      (let ((parts (vector->list (regex:split "[/\\\\]" path)))) (if (null? parts) "" (car (reverse parts)))))
+
+    (defun pgn? (name) (regex:search "\\.(pgn|PGN)$" name))
+
+    ;; Positions in a book: an EPD's lines, a PGN's games.
+    (defun positions (path pgn)
+      (let ((port (open-input-file path)))
+        (let loop ((n 0))
+          (let ((line (read-line port)))
+            (if (not line)
+              (begin (close-port port) n)
+              (loop (+ n (if (if pgn (regex:search "^\\[Event " line) (regex:search "[^ \t\r]" line)) 1 0))))))))
+
+    ;; Counts already made: ((path size modified . positions) ...), so a big
+    ;; book is read again only when it changes.
+    (define counted (vector '()))
+
+    (defun counted-positions (path name)
+      (let* ((size (fs:file-size path)) (modified (fs:file-modification-time path))
+             (known (filter (lambda (c) (and (equal? path (car c)) (equal? size (cadr c)) (equal? modified (caddr c)))) (vector-ref counted 0))))
+        (if (pair? known)
+          (cdr (cdr (cdr (car known))))
+          (let ((n (positions path (pgn? name))))
+            (vector-set! counted 0 (cons (cons path (cons size (cons modified n))) (filter (lambda (c) (not (equal? path (car c)))) (vector-ref counted 0))))
+            n))))
+
+    ;; ((name size positions) ...), by name.
+    (defun books-list (dir)
+      (if (not (folder? dir))
+        '()
+        (sort-by-name
+          (map (lambda (name) (let ((path (fs:path-join dir name))) (list name (fs:file-size path) (counted-positions path name))))
+            (filter (lambda (name) (and (book-name-ok? name) (not (folder? (fs:path-join dir name)))))
+              (fs:list-directory dir))))))
+
+    (defun sort-by-name (xs)
+      (foldl (lambda (sorted x)
+               (let ins ((s sorted))
+                 (cond ((null? s) (list x)) ((string<? (car x) (car (car s))) (cons x s)) (else (cons (car s) (ins (cdr s)))))))
+        '() xs))
+
+    (defun write-text! (path text)
+      (let ((port (open-output-file path))) (write-string text port) (close-port port)))
+
+    ;; Add book `name` with `text`, once it reads as a book; returns its
+    ;; number of positions. An existing book of that name is not replaced:
+    ;; runs that used it compare their files to the book's.
+    (defun book-add! (dir name text)
+      (unless (book-name-ok? name)
+        (error "a book's name is letters, digits, spaces and . _ ( ) + -, ending .epd or .pgn"))
+      (unless (string? text) (error "a book is text"))
+      (ensure-dir! dir)
+      (let ((path (fs:path-join dir name)) (trial (fs:path-join dir (string-append ".upload-" name))))
+        (when (fs:file-exists? path) (error (string-append "there is a book " name " already: remove it first")))
+        (write-text! trial text)
+        (let ((ok (catch (and (pair? (chess:read-openings trial 0 0 1)) (positions trial (pgn? name))))))
+          (fs:delete-file trial)
+          (unless (and (number? ok) (> ok 0)) (error (string-append name " has no openings Maui can read")))
+          (write-text! path text)
+          ok)))
+
+    (defun book-remove! (dir name)
+      (fs:delete-file (book-path dir name))
+      #t)))

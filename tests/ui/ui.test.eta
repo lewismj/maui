@@ -435,15 +435,15 @@
             (assert-true (renders? s))
             (for-each (lambda (p) (when (file-exists? p) (fs:delete-file p))) (list other text))
             (let ((p (open-output-file text))) (write-string "This is not a database, but some text that is long enough to look at." p) (close-port p))
-            (switch-database! s text)
+            (switch-database! s text) (switch-now! s)
             (assert-true (ui:get s 'problem))
             (assert-equal first (ui:get s 'db))
             (store-close! (store-open other))
-            (switch-database! s other)
+            (switch-database! s other) (switch-now! s)
             (assert-false (ui:get s 'problem))
             (assert-equal other (ui:get s 'db))
             (assert-equal 2 (database-ref s 'threads))
-            (switch-database! s first)
+            (switch-database! s first) (switch-now! s)
             (assert-equal 1 (database-ref s 'threads))))))
 
     ;; Another match, with the first one opened while it plays.

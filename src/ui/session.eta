@@ -16,8 +16,9 @@
     view-of view-ref games-a-minute runs-of many-engines?
     find-games! open-replay! close-replay! replay-of replay-ref replay-go! replay-auto! replay-neighbour!
     test-values!
-    hosted? access-role admin-unlocked? named-admin? admin-page? open-admin! close-admin! admin-sign-in! admin-sign-out! ask-access!
+    hosted? access-role admin-unlocked? named-admin? admin-page? open-admin! close-admin! admin-sign-in! admin-sign-out! ask-access! sign-in-admin! switching? switch-now!
     refresh-people! set-person! person-limit-set! people-rows audit-rows set-private!
+    load-books! upload-book! remove-book! book-rows sees-all? run-owner playing-row
     compute-ref compute-set! owner-of refresh-everyone! open-everyone! everyone-rows everyone-id slots-of board-key run-kind-of
     database-ref database-set! switch-database! set-downloads! read-facts!
     add-machine! remove-machine! check-machines! machine-text games-away)
@@ -290,7 +291,7 @@
     (defun admin-unlocked? (s) (or (not (hosted? s)) (and (named-admin? s) (of (ui:get s 'access) 'admin) #t)))
 
     ;; Pages that need admin rights when hosted.
-    (defun admin-page? (page) (member page '("compute" "database" "people")))
+    (defun admin-page? (page) (member page '("compute" "database" "people" "books")))
 
     (defun open-admin! (s page) (ui:set! s 'admin-for page) (ui:set! s 'admin-problem #f))
     (defun close-admin! (s) (ui:set! s 'admin-for #f) (ui:set! s 'admin-problem #f))
@@ -313,6 +314,7 @@
     ;; Read what an admin page shows, now that it may be.
     (defun admin-page-opened! (s page)
       (cond ((string=? page "people") (refresh-people! s))
+        ((string=? page "books") (load-books! s))
         ((string=? page "compute") (load-compute! s))
         ((string=? page "database") (guarded! s (lambda () (ui:set! s 'database (with-store s store-limits)))) (read-facts! s))
         (else #f)))
@@ -322,6 +324,21 @@
         (lambda ()
           (with-store s (lambda (conn) (store-ask-access! conn (ui:get s 'who) reason)))
           (ui:set! s 'access (service-call 'access)))))
+
+    ;; A watcher's page signs in as an admin, with their name and password,
+    ;; and goes home, where Compute, Database and Users are open to them.
+    (defun sign-in-admin! (s name password)
+      (ui:set! s 'admin-problem #f)
+      (let ((r (catch (cons 'ok (service-call 'admin-sign-in name password)))))
+        (if (and (pair? r) (eq? (car r) 'ok))
+          (guarded! s
+            (lambda ()
+              (ui:set! s 'who name)
+              (ui:set! s 'access (cdr r))
+              (ui:set! s 'page "home")
+              (send (whereis (store-remote)) (list 'follow (self) (cons 'owner name)))
+              (load-own! s)))
+          (ui:set! s 'admin-problem (error-text r)))))
 
     ;; Look again at what this page may do; load what it may now see.
     (defun access-changed! (s)
@@ -408,24 +425,53 @@
             (ui:set! s 'facts
               (cons (cons 'size (+ (size-of path) (size-of (string-append path ".wal")))) (with-store s store-facts)))))))
 
-    ;; Use the database at `path` from now on.
-    (defun switch-database! (s path)
+    ;; Keep runs at `path` from now on: a DuckDB file, "duckdb" for the
+    ;; data folder's (hosted), or "mongodb:NAME". `copy`: first copy this
+    ;; file's runs into that MongoDB database.
+    ;; It is done at the next tick, so the page first shows that it is
+    ;; under way (copying and connecting take seconds).
+    (defun switch-database! (s path . copy)
+      (ui:set! s 'problem #f)
+      (ui:set! s 'notice #f)
+      (ui:set! s 'switching (list path (and (pair? copy) (car copy)) (time:monotonic-ms))))
+
+    (defun switch-now! (s)
+      (let ((w (ui:get s 'switching #f)))
+        (when w
+          (let ((r (catch (switch-database-now! s (car w) (cadr w)))))
+            (ui:set! s 'switching #f)
+            (log-switch (car w) (cadr w) (caddr w) r)))))
+
+    ;; How long a switch took, on the server's log.
+    (defun log-switch (path copy started r)
+      (let ((port (current-error-port)))
+        (display (string-append "maui: switching to " path (if copy " (copying)" "") " took "
+                   (number->string (- (time:monotonic-ms) started)) " ms" (if (and (pair? r) (symbol? (car r))) ", and failed" "") "\n") port)))
+
+    (defun switch-database-now! (s path copy)
       (guarded! s
         (lambda ()
-          (when (ui:get s 'job) (error "stop the run being played first: it is saved in this database"))
+          (when (ui:get s 'job) (error "stop the run being played first: it is saved where it started"))
           (unless (equal? path (ui:get s 'db))
-            (unless (store-ours? path) (error (string-append path " is another program's database")))
-            (service-call 'switch path)
-            (for-each (lambda (key) (ui:set! s key #f)) '(view-sprt view-spsa view-match replay facts))
-            (ui:set! s 'runs '())
-            (clear-boards! s)
-            (ui:set! s 'db path)
-            (start-session! s)
-            (read-facts! s)
-            (tell! s 'notice (string-append "Opened " path))))))
+            (unless (or (store-mongo? path) (equal? path "duckdb") (store-ours? path)) (error (string-append path " is another program's database")))
+            (let ((now (service-call 'switch path copy)))
+              (store-changed! s now)
+              (tell! s 'notice (string-append "Runs are kept in " (store-describe now) " from now on")))))))
+
+    ;; The service keeps runs somewhere else now: show what is there.
+    ;; What is being switched to, while a switch is under way: (path copy?).
+    (defun switching? (s) (let ((w (ui:get s 'switching #f))) (and w (list (car w) (cadr w)))))
+
+    (defun store-changed! (s path)
+      (for-each (lambda (key) (ui:set! s key #f)) '(view-sprt view-spsa view-match replay facts))
+      (ui:set! s 'runs '())
+      (clear-boards! s)
+      (ui:set! s 'db path)
+      (catch (load-own! s))
+      (catch (read-facts! s)))
 
     ;; The key shared with workers is kept beside the database.
-    (defun key-path (s) (fs:path-join (folder-of (ui:get s 'db)) "maui.key"))
+    (defun key-path (s) (fs:path-join (if (store-mongo? (ui:get s 'db)) (current-directory) (folder-of (ui:get s 'db))) "maui.key"))
 
     (defun state-of (s address) (hash-map-ref (ui:get s 'machine-states) address '(0 . "Not checked")))
     (defun machine-text (s address) (cdr (state-of s address)))
@@ -469,9 +515,55 @@
 
     ;; --- saved runs ----------------------------------------------------
 
-    ;; This page's person's runs of a kind, newest first.
+    ;; Hosted, an admin's pages show everyone's runs, to stop or resume them.
+    (defun sees-all? (s) (and (hosted? s) (named-admin? s)))
+
+    ;; This page's person's runs of a kind, newest first; an admin's, all.
     (defun runs-of (s kind)
-      (reverse (filter (lambda (r) (and (string=? kind (of r 'kind)) (equal? (owner-of s) (or (of r 'owner) "")))) (ui:get s 'runs))))
+      (reverse (filter (lambda (r) (and (string=? kind (of r 'kind)) (or (sees-all? s) (equal? (owner-of s) (or (of r 'owner) ""))))) (ui:get s 'runs))))
+
+    (defun run-owner (s id)
+      (let ((r (filter (lambda (r) (equal? id (of r 'id))) (ui:get s 'runs)))) (and (pair? r) (or (of (car r) 'owner) ""))))
+
+    ;; The run `id` as it is being played, from the service, or #f.
+    (defun playing-row (s id)
+      (let ((p (filter (lambda (j) (equal? id (of j 'id))) (ui:get s 'playing '())))) (and (pair? p) (car p))))
+
+    (defun refresh-playing! (s)
+      (ui:set! s 'playing-at (time:monotonic-ms))
+      (let ((r (catch (cons 'ok (service-call 'playing)))))
+        (ui:set! s 'playing (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) '()))))
+
+    ;; Follow one run of another's that this page plays or stops: until it
+    ;; ends, its events come here as they do to its owner's pages.
+    (defun follow-run! (s id)
+      (let ((pid (whereis (store-remote))))
+        (when pid (send pid (list 'follow (self) (cons 'run id))))
+        (ui:set! s 'run-follow id)))
+
+    (defun unfollow-run! (s)
+      (let ((id (ui:get s 'run-follow #f)) (pid (whereis (store-remote))))
+        (when (and id pid (not (equal? id (ui:get s 'everyone-follows)))) (send pid (list 'unfollow (self) (cons 'run id))))
+        (ui:set! s 'run-follow #f)))
+
+    ;; --- opening books ---------------------------------------------------
+
+    (defun load-books! (s)
+      (let ((r (catch (cons 'ok (service-call 'books)))))
+        (ui:set! s 'books (if (and (pair? r) (eq? (car r) 'ok)) (cdr r) '()))))
+
+    ;; ((name size positions) ...)
+    (defun book-rows (s) (ui:get s 'books '()))
+
+    (defun upload-book! (s name text)
+      (guarded! s
+        (lambda ()
+          (let ((n (service-call 'book-add name text)))
+            (load-books! s)
+            (tell! s 'notice (string-append "Added " name ", with " (number->string n) " openings"))))))
+
+    (defun remove-book! (s name)
+      (guarded! s (lambda () (service-call 'book-remove name) (load-books! s) (tell! s 'notice (string-append "Removed " name)))))
 
     ;; --- everyone's runs -----------------------------------------------
 
@@ -533,7 +625,7 @@
     (defun follow-everyone! (s id)
       (let ((was (ui:get s 'everyone-follows)) (pid (whereis (store-remote))))
         (unless (equal? was id)
-          (when (and was pid) (send pid (list 'unfollow (self) (cons 'run was)))))
+          (when (and was pid (not (equal? was (ui:get s 'run-follow #f)))) (send pid (list 'unfollow (self) (cons 'run was)))))
         (when (and id pid) (send pid (list 'follow (self) (cons 'run id))))
         (unless (equal? was id)
           (ui:set! s 'everyone-slots '())
@@ -612,6 +704,8 @@
             (find! s conn (view-key kind))))))
 
     ;; Show a saved run on its page, beside the one being played if any.
+    ;; An admin opening another's run that is being played takes it up, as
+    ;; its owner's pages do, so they see its games and can stop it.
     (defun open-run! (s id)
       (if (and (job-view s) (= id (view-ref (job-view s) 'id)))
         (back-to-run! s)
@@ -619,7 +713,11 @@
           (lambda ()
             (load! s id)
             (unless (ui:get s 'job) (clear-boards! s))
-            (close-replay! s)))))
+            (close-replay! s)
+            (let ((j (and (sees-all? s) (not (ui:get s 'job)) (playing-row s id))))
+              (when j
+                (follow-run! s id)
+                (take-up! s j)))))))
 
     (defun clear-boards! (s) (ui:set! s 'slots '()) (ui:set! s 'board #f))
 
@@ -757,7 +855,9 @@
               (string-append "Filled in from SPSA run " (number->string (view-ref view 'id))
                 ": the tuned values against those it started from."))))))
 
-    (defun refresh-runs! (s) (ui:set! s 'runs (with-store s store-runs)))
+    (defun refresh-runs! (s)
+      (ui:set! s 'runs (with-store s store-runs))
+      (when (sees-all? s) (refresh-playing! s)))
 
     ;; Delete a run with its games, and take it off the page.
     (defun delete-run! (s id)
@@ -785,6 +885,8 @@
       (unless (service-running?) (start-service! (ui:get s 'db) '()))
       (let ((pid (whereis (store-remote))))
         (ui:set! s 'service-ref (monitor pid))
+        ;; Runs may be kept elsewhere than when Maui started.
+        (ui:set! s 'db (service-call 'where))
         ;; Hosted, the page says who it is for before anything else.
         (when (hosted? s)
           (let ((a (service-call 'page (ui:get s 'who))))
@@ -822,6 +924,7 @@
         (ui:set! s 'database (with-store s store-limits))
         (ui:set! s 'downloads (with-store s (lambda (conn) (store-setting conn "downloads" (default-downloads)))))
         (unless (hosted? s) (check-machines! s))
+        (when (hosted? s) (load-books! s))
         (keep-within! s))
       (refresh-runs! s)
       (for-each
@@ -884,6 +987,7 @@
               (service-call 'start
                 (list (cons 'kind kind) (cons 'id id) (cons 'config config) (cons 'key-path (key-path s))
                   (cons 'machines (compute-ref s 'machines)) (cons 'owner (owner-of s)) (cons 'private (and (hosted? s) (ui:get s 'private-new)))))))
+        (when (and id (not (equal? (run-owner s id) (owner-of s)))) (follow-run! s id))
         (clear-boards! s)
         (ui:set! s 'slots-kind kind)
         (close-replay! s)
@@ -899,8 +1003,10 @@
     (defun stop-run! (s)
       (let ((job (ui:get s 'job)))
         (when (and job (not (hash-map-ref job 'stopping)))
-          (catch (service-call 'stop (hash-map-ref job 'ticket)))
-          (ui:set! s 'job (hash-map-assoc job 'stopping #t)))))
+          (let ((r (catch (cons 'ok (service-call 'stop (hash-map-ref job 'ticket))))))
+            (if (and (pair? r) (eq? (car r) 'ok))
+              (ui:set! s 'job (hash-map-assoc job 'stopping #t))
+              (tell! s 'problem (error-text r)))))))
 
     (defun games-a-minute (view)
       (let ((minutes (/ (- (time:monotonic-ms) (view-ref view 'started)) 60000.0))
@@ -909,6 +1015,7 @@
 
     (defun finish-job! (s)
       (let ((job (ui:get s 'job)) (kind (job-kind s)) (view (job-view s)) (aside (ui:get s 'aside)))
+        (unfollow-run! s)
         (ui:set! s 'job #f)
         (ui:set! s 'view-job #f)
         (ui:set! s 'aside #f)
@@ -974,6 +1081,7 @@
           ((replay) (apply show-replay! s (cdr m)))
           ((run-event) (run-event! s (cadr m) (caddr m) (list-ref m 3)))
           ((access-changed) (access-changed! s))
+          ((store-changed) (store-changed! s (cadr m)))
           ((DOWN) (when (equal? (cadr m) (ui:get s 'service-ref)) (service-lost! s)))
           (else #f))))
 
@@ -1038,6 +1146,7 @@
         (ui:end-page "Maui is busy. Try again in a few minutes."))
       (when (> (time:monotonic-ms) (ui:get s 'message-ends)) (clear-messages! s))
       (replay-tick! s)
+      (switch-now! s)
       ;; Between runs the file is left alone, for the command line.
       (when (and (job-view s) (string=? "database" (ui:get s 'page)) (> (- (time:monotonic-ms) (ui:get s 'facts-at)) facts-ms)) (read-facts! s))
       (let loop ((n 0))
@@ -1048,6 +1157,9 @@
       (find-newest! s)
       (when (and (string=? "everyone" (ui:get s 'page)) (> (- (time:monotonic-ms) (ui:get s 'everyone-at)) everyone-ms))
         (refresh-everyone! s))
+      ;; An admin's run pages keep up with everyone's runs.
+      (when (and (sees-all? s) (member (ui:get s 'page) kinds) (> (- (time:monotonic-ms) (ui:get s 'playing-at 0)) everyone-ms))
+        (catch (refresh-runs! s)))
       (when (and (not (ui:get s 'service-ref)) (service-running?)) (catch (join-service! s))))
 
     ;; The last page has closed: stop the run and wait until it is saved.

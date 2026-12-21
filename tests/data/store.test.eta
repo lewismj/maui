@@ -2,7 +2,7 @@
 
 (module maui.data.tests
   (import std.test std.core std.collections std.fs std.os std.process chess.rules
-    domain.adjudicate domain.spsa actor.engine actor.game actor.jobs actor.run data.store data.pgn db.duckdb)
+    domain.adjudicate domain.spsa actor.engine actor.game actor.jobs actor.run data.store data.pgn db.duckdb db.mongodb data.mongo_store)
   (begin
 
     (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
@@ -26,7 +26,16 @@
     (define launcher (make-launcher "stored"))
     (defun spec options (make-spec "fake" launcher options))
 
+    ;; A new, empty store: a DuckDB file, or with MAUI_TEST_STORE=mongodb a
+    ;; MongoDB database of its own (at MAUI_MONGO_URI or localhost).
     (defun fresh-db ()
+      (if (equal? (os:getenv "MAUI_TEST_STORE") "mongodb")
+        (begin
+          (mongo:with-client (mongo-uri) (lambda (c) (mongo:command c "maui_store_test" '(("dropDatabase" . 1)))))
+          "mongodb:maui_store_test")
+        (fresh-file)))
+
+    (defun fresh-file ()
       (let ((p (in-dir "test.duckdb")))
         (when (file-exists? p) (fs:delete-file p))
         p))
@@ -174,7 +183,7 @@
     (define test-versions
       (make-test "a file from Maui 0.1 is copied, then brought up to date"
         (lambda ()
-          (let* ((path (fresh-db)) (backup (string-append path ".v0.backup")) (old (duckdb:open path)))
+          (let* ((path (fresh-file)) (backup (string-append path ".v0.backup")) (old (duckdb:open path)))
             (when (file-exists? backup) (fs:delete-file backup))
             ;; As Maui 0.1 left it: no owners, no version.
             (duckdb:exec old "create table runs (id integer primary key, started varchar, kind varchar, status varchar, title varchar, config varchar, files varchar)")

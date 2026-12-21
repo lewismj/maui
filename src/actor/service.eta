@@ -18,7 +18,14 @@
 ;;;   ('playing from ref)                runs being played, as alists of ticket,
 ;;;                                    id, kind, owner, stopping
 ;;;   ('stop-all from ref)               stop every run; replies when all ended
-;;;   ('switch from ref path)            use another file; none may be playing
+;;;   ('where from ref)                  where runs are kept now
+;;;   ('switch from ref path copy)       use another store: a DuckDB file's
+;;;                                    path, "duckdb" for the data folder's, or
+;;;                                    "mongodb:NAME"; copy: first copy this
+;;;                                    file's runs into that MongoDB database.
+;;;                                    None may be playing. Remembered in
+;;;                                    maui.store in the data folder, and each
+;;;                                    page is told ('store-changed path)
 ;;;   ('close from ref)                  close the file if nothing is playing
 ;;;   ('page from ref person)            a hosted page, for `person` as the
 ;;;                                    sign-in proxy gives it ("" for a
@@ -27,8 +34,13 @@
 ;;;                                    their share of the pages already
 ;;;   ('access from ref)                 what the asking page may do: an alist
 ;;;                                    of person, role and admin (see below)
+;;;   ('admin-sign-in from ref name password)   a watcher's page signs in
+;;;                                      as that admin, rights unlocked
 ;;;   ('admin-login from ref password)   unlock admin rights for this page
 ;;;   ('admin-logout from ref)
+;;;   ('books from ref)                  the opening books: ((name size positions) ...)
+;;;   ('book-add from ref name text)     add a book (admins); its positions
+;;;   ('book-remove from ref name)       remove a book (admins)
 ;;; Told:
 ;;;   ('follow from key)                 send `from` what happens to the runs of
 ;;;                                    an owner, key ('owner . name), or to one
@@ -57,8 +69,8 @@
 ;;;             after each use: Compute, Database, People, and every run
 
 (module actor.service
-  (import std.core std.collections std.actor std.actor.supervisor std.fs std.time common.core.text
-    domain.slots actor.access actor.job actor.match actor.worker data.store)
+  (import std.core std.collections std.actor std.actor.supervisor std.fs std.regex std.time common.core.text
+    domain.slots actor.access actor.job actor.match actor.worker data.store data.books)
   (export start-service! service-running? service-call service-stop! service-end!)
   (begin
 
@@ -91,12 +103,21 @@
       (unless (service-running?)
         (register supervisor-name
           (supervisor-start 'strategy 'one-for-one 'max-restarts 5 'max-seconds 60
-            'children (list (child-spec 'maui-service (lambda () (service-main db opts)) 'doc "Maui's database, runs and places"))))
+            'children (list (child-spec 'maui-service (lambda () (service-main db (with-home db opts))) 'doc "Maui's database, runs and places"))))
         (let wait ((n 0))
           (unless (or (service-running?) (> n 200)) (time:sleep-ms 10) (wait (+ n 1)))))
       (service-running?))
 
     (define supervisor-name 'maui-service-supervisor)
+
+    ;; Maui's data folder is fixed when the service starts: 'home, else the
+    ;; first DuckDB file's folder. Switching stores does not move it.
+    ;; 'duckdb: the DuckDB file "duckdb" means, the one it started with, else
+    ;; maui.duckdb in the data folder.
+    (defun with-home (db opts)
+      (let* ((opts (if (assoc-ref 'home opts) opts (cons (cons 'home (if (store-mongo? db) (current-directory) (folder-of db))) opts))))
+        (if (assoc-ref 'duckdb opts) opts
+          (cons (cons 'duckdb (if (store-mongo? db) (fs:path-join (assoc-ref 'home opts) "maui.duckdb") db)) opts))))
 
     ;; End the service and its supervisor at once, as if the process had
     ;; stopped: its runs end where they are. For tests, and for leaving.
@@ -192,7 +213,7 @@
     ;; command line can use it in between.
     (define idle-ms 250)
     (defun maybe-close! (st)
-      (when (and (vector-ref st 1) (not (st-hosted? st)) (null? (jobs st))
+      (when (and (vector-ref st 1) (not (st-hosted? st)) (null? (jobs st)) (not (store-mongo? (st-db st)))
               (> (- (time:monotonic-ms) (vector-ref st 7)) idle-ms))
         (close! st)))
 
@@ -522,6 +543,66 @@
 
     ;; A run to start for the page: its owner is the page's person, whatever
     ;; the spec says.
+    ;; Where opening books are kept: 'books, or a books folder beside the
+    ;; database.
+    (defun books-dir (st)
+      (or (assoc-ref 'books (vector-ref st 2)) (fs:path-join (st-home st) "books")))
+
+    ;; Maui's data folder: 'home, or the DuckDB file's folder.
+    (defun st-home (st)
+      (assoc-ref 'home (vector-ref st 2)))
+
+    (defun write-store-choice! (st path)
+      (let ((port (open-output-file (fs:path-join (st-home st) "maui.store"))))
+        (write-string (string-append path "\n") port)
+        (close-port port)))
+
+    ;; Run (f), writing how long it took on the server's log.
+    (defun timed (what f)
+      (let* ((t0 (time:monotonic-ms)) (v (f)))
+        (display (string-append "maui: switch: " what " " (number->string (- (time:monotonic-ms) t0)) " ms\n") (current-error-port))
+        v))
+
+    ;; Use the store at `path` from now on (see 'switch).
+    (defun switch! (st pid path copy)
+      (let* ((own (assoc-ref 'duckdb (vector-ref st 2))) (path (if (equal? path "duckdb") own path)))
+        (when (page-of st pid)
+          (admin! st pid)
+          (unless (or (store-mongo? path) (equal? (fs:path-normalize path) (fs:path-normalize own)))
+            (error "the hosted site keeps the DuckDB file it started with, or uses MongoDB")))
+        (when (and (store-mongo? path) (not (regex:search "^[A-Za-z0-9_-]{1,60}$" (store-mongo-name path))))
+          (error "a MongoDB database name is letters, digits, _ and -, at most 60"))
+        (when (pair? (jobs st)) (error "stop the runs being played first: they are saved where they started"))
+        (when copy
+          (when (or (not (store-mongo? path)) (store-mongo? (st-db st))) (error "runs are copied from a DuckDB file into MongoDB"))
+          (timed "copy" (lambda () (store-import-to-mongo! (conn! st) (store-mongo-name path)))))
+        (let ((was (st-db st)))
+          (timed "close" (lambda () (close! st)))
+          (vector-set! st 0 path)
+          (let ((r (catch (timed "open" (lambda () (conn! st))))))
+            (when (not (vector-ref st 1))
+              (vector-set! st 0 was)
+              (catch (conn! st))
+              (raise r))))
+        (catch (write-store-choice! st path))
+        (when (page-of st pid) (audit! st (person-of (access st pid)) "changed where runs are kept" (store-describe path)))
+        (for-each (lambda (p) (unless (equal? pid (vector-ref p 0)) (send (vector-ref p 0) (list 'store-changed path)))) (pages st))
+        path))
+
+    ;; A page's run plays a book from the books folder, named by its file's
+    ;; name, or none; Maui's own actors give a path.
+    (defun with-book (st pid spec)
+      (let ((config (assoc-ref 'config spec)))
+        (if (or (internal? (access st pid)) (not (list? config)) (not (assoc-ref 'book config)))
+          spec
+          (let* ((book (assoc-ref 'book config))
+                 (path (if (book-in? (books-dir st) book) book (book-path (books-dir st) book))))
+            (map (lambda (x)
+                   (if (eq? (car x) 'config)
+                     (cons 'config (map (lambda (y) (if (eq? (car y) 'book) (cons 'book path) y)) config))
+                     x))
+              spec)))))
+
     (defun start-spec (st pid spec)
       (let ((a (user! st pid)))
         (if (internal? a)
@@ -530,9 +611,11 @@
             (when id (owned! st pid id))
             (when (>= (length (filter (lambda (j) (equal? person (job-owner j))) (jobs st))) (most-runs st))
               (error (string-append "you have " (number->string (most-runs st)) " runs playing or waiting already")))
+            ;; The key for other machines is the service's own.
             (cons (cons 'owner (if id (assoc-ref 'owner (run-row st id)) person))
+              (cons (cons 'key-path (fs:path-join (st-home st) "maui.key"))
               (cons (cons 'private (if id (assoc-ref 'private (run-row st id)) (and (assoc-ref 'private spec) #t)))
-                (filter (lambda (x) (not (member (car x) '(owner private)))) spec)))))))
+                (filter (lambda (x) (not (member (car x) '(owner private key-path)))) spec))))))))
 
     (defun may-stop! (st pid ticket)
       (let ((a (user! st pid)) (j (job-by st (lambda (j) (equal? ticket (job-ticket j))))))
@@ -579,14 +662,37 @@
             (let ((service (self)) (path (admins-path st)))
               (spawn
                 (lambda ()
-                  (send service (list 'admin-checked from ref person (if (catch (admin-check path person password)) #t #f))))))))))
+                  (send service (list 'admin-checked from ref person (if (catch (admin-check path person password)) #t #f) #f)))))))))
 
-    (defun admin-checked! (st from ref person ok)
+    ;; A watcher's page signs in as the admin `name`, with their password:
+    ;; then it is theirs, with admin rights unlocked. As admin-login!, wrong
+    ;; passwords lock the name for a while.
+    (defun admin-sign-in! (st from ref name password)
+      (let ((p (page-of st from)))
+        (cond
+          ((not p) (reply! from ref #f "only a page can sign in"))
+          ((not (equal? "" (vector-ref p 2))) (reply! from ref #f "this page is signed in already"))
+          ((not (and (string? name) (string? password) (admin-named? (admins-path st) name)))
+           (audit! st "" "admin sign-in, not an admin's name" (if (string? name) (substring name 0 (min 40 (string-length name))) ""))
+           (reply! from ref #f "that is not an admin's name and password"))
+          ((> (cdr (failures st name)) (time:monotonic-ms))
+           (reply! from ref #f
+             (string-append "too many wrong passwords: try again in "
+               (number->string (exact (ceiling (/ (- (cdr (failures st name)) (time:monotonic-ms)) 60000)))) " minutes")))
+          (else
+            (let ((service (self)) (path (admins-path st)))
+              (spawn
+                (lambda ()
+                  (send service (list 'admin-checked from ref name (if (catch (admin-check path name password)) #t #f) #t)))))))))
+
+    ;; `sign-in`: the page was a watcher's, and becomes `person`'s.
+    (defun admin-checked! (st from ref person ok sign-in)
       (let ((p (page-of st from)))
         (cond
           ((not p) #f)
           (ok
            (set-failures! st person (cons 0 0))
+           (when sign-in (vector-set! p 2 person))
            (vector-set! p 3 (+ (time:monotonic-ms) admin-ms))
            (audit! st person "admin sign-in" "")
            (reply! from ref #t (access st from)))
@@ -613,7 +719,7 @@
     (defun resume! (st)
       (let* ((c (conn! st))
              (compute (store-setting c "compute" '()))
-             (key-path (fs:path-join (folder-of (st-db st)) "maui.key")))
+             (key-path (fs:path-join (st-home st) "maui.key")))
         (for-each
           (lambda (id)
             (let ((run (store-run c id)))
@@ -631,7 +737,7 @@
           ((job-event) (job-event! st (cadr m) (caddr m)))
           ((slots-register slots-ready slots-release slots-lost slots-gained) (slots! st m))
           ((start)
-           (let ((r (attempt (lambda () (start! st (start-spec st (cadr m) (list-ref m 3)))))))
+           (let ((r (attempt (lambda () (start! st (start-spec st (cadr m) (with-book st (cadr m) (list-ref m 3))))))))
              (reply! (cadr m) (caddr m) (car r) (cdr r))))
           ((stop)
            (let ((r (attempt (lambda () (may-stop! st (cadr m) (list-ref m 3)) (stop! st (list-ref m 3))))))
@@ -644,20 +750,33 @@
              (if (car r) (stop-all! st (cadr m) (caddr m)) (reply! (cadr m) (caddr m) #f (cdr r)))))
           ((page) (page! st (cadr m) (caddr m) (list-ref m 3)))
           ((access) (reply! (cadr m) (caddr m) #t (access st (cadr m))))
+          ((where) (reply! (cadr m) (caddr m) #t (st-db st)))
+          ((admin-sign-in) (admin-sign-in! st (cadr m) (caddr m) (list-ref m 3) (list-ref m 4)))
           ((admin-login) (admin-login! st (cadr m) (caddr m) (list-ref m 3)))
           ((admin-checked) (apply admin-checked! st (cdr m)))
           ((admin-logout)
            (let ((p (page-of st (cadr m)))) (when p (vector-set! p 3 0)))
            (reply! (cadr m) (caddr m) #t (access st (cadr m))))
-          ((switch)
+          ((books)
+           (let ((r (attempt (lambda () (user! st (cadr m)) (books-list (books-dir st))))))
+             (reply! (cadr m) (caddr m) (car r) (cdr r))))
+          ((book-add)
            (let ((r (attempt
                       (lambda ()
-                        (when (page-of st (cadr m)) (error "the file cannot be changed on the hosted site"))
-                        (when (pair? (jobs st)) (error "stop the run being played first: it is saved in this database"))
-                        (close! st)
-                        (vector-set! st 0 (list-ref m 3))
-                        (conn! st)
-                        #t))))
+                        (admin! st (cadr m))
+                        (let ((n (book-add! (books-dir st) (list-ref m 3) (list-ref m 4))))
+                          (audit! st (person-of (access st (cadr m))) "added a book" (list-ref m 3))
+                          n)))))
+             (reply! (cadr m) (caddr m) (car r) (cdr r))))
+          ((book-remove)
+           (let ((r (attempt
+                      (lambda ()
+                        (admin! st (cadr m))
+                        (book-remove! (books-dir st) (list-ref m 3))
+                        (audit! st (person-of (access st (cadr m))) "removed a book" (list-ref m 3))))))
+             (reply! (cadr m) (caddr m) (car r) (cdr r))))
+          ((switch)
+           (let ((r (attempt (lambda () (switch! st (cadr m) (list-ref m 3) (and (> (length m) 4) (list-ref m 4)))))))
              (reply! (cadr m) (caddr m) (car r) (cdr r))))
           ((close) (when (and (null? (jobs st)) (not (page-of st (cadr m)))) (close! st)) (reply! (cadr m) (caddr m) #t #t))
           ((follow) (when (may-follow? st (cadr m) (caddr m)) (follow! st (cadr m) (caddr m))))

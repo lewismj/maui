@@ -52,9 +52,10 @@
         (key (--key) string "maui.key" ((help . "file with the pass phrase shared with workers")))
         (engines (--engines) string #f ((help . "worker: the folder of engines it may run")))
         (listen (--listen) string "127.0.0.1:9100" ((help . "worker: where to wait for Maui")))
-        (db (--db) string "maui.duckdb" ((help . "the file runs are saved in")))
+        (db (--db) string "" ((help . "where runs are kept: a DuckDB file, or mongodb[:NAME] (at MAUI_MONGO_URI); default: the Database page's choice, else maui.duckdb")))
         (port (--port) int 0 ((help . "serve: the port on 127.0.0.1; 0 for one remembered for the app")))
         (user-header (--user-header) string "" ((help . "serve: the header in which a proxy names the signed-in person")))
+        (sign-in-url (--sign-in-url) string "" ((help . "serve: where watchers go to sign in, e.g. https://maui.example.org/")))
         (admins (--admins) string "maui.admins" ((help . "serve, admin: the file naming the admins, with their password hashes")))
         (pages (--max-pages) int 200 ((help . "serve: the most pages open at once; watchers may have 60% of them")))
         (name (--name) string #f ((help . "admin: the person, as the sign-in proxy names them")))
@@ -331,12 +332,53 @@
         ((string=? job "runs") (list-runs conn))
         (else (export-games conn (chosen-run conn jobs #f) opts))))
 
+    ;; Where runs are kept: --db, else the choice the Database page last made
+    ;; (maui.store beside the admins file), else maui.duckdb there.
+    (defun db-of (opts)
+      (let* ((given (args:get opts 'db)) (home (folder-of (full-path (args:get opts 'admins))))
+             (kept (fs:path-join home "maui.store"))
+             (chosen (cond ((not (string=? given "")) given)
+                       ((file-exists? kept) (let* ((port (open-input-file kept)) (line (read-line port))) (close-port port) (and (string? line) (string-trim-end line))))
+                       (else #f))))
+        (cond ((or (not chosen) (string=? chosen "")) (fs:path-join home "maui.duckdb"))
+          ((store-mongo? chosen) chosen)
+          (else (full-path chosen)))))
+
+    (defun string-trim-end (s) (regex:replace "[ \t\r\n]+$" s ""))
+
+    ;; Where watchers go to sign in: an http(s) address or a path; #f for none.
+    (defun sign-in-url (opts)
+      (let ((url (args:get opts 'sign-in-url)))
+        (cond ((string=? url "") #f)
+          ((regex:search "^(https?://|/)" url) url)
+          (else (error (string-append "--sign-in-url must start with https://, http:// or /, not " url))))))
+
+    ;; The first start with no admins makes one, and says where its password is.
+    (defun first-admin! (admins)
+      (let ((file (admin-first! admins)))
+        (when file
+          (say "No admins yet: made admin 'admin'. Its password is in " file)
+          (say "Sign in with it, then name your own admins (deploy/*/create-admin) and delete that file."))))
+
+    ;; Every option given must be one of Maui's: std.args says only "unknown
+    ;; option", not which one.
+    (defun check-options! ()
+      (let ((known (apply append (map (lambda (s) (map (lambda (f) (if (symbol? f) (symbol->string f) f)) (cadr s))) specs))))
+        (let walk ((args (os:command-line-arguments)))
+          (when (and (pair? args) (not (string=? "--" (car args))))
+            (let* ((a (car args)) (eq (regex:search "=" a)) (flag (if eq (car (vector->list (regex:split "=" a))) a)))
+              (when (and (> (string-length flag) 1) (string=? "-" (substring flag 0 1)) (not (string->number flag))
+                         (not (member flag known)))
+                (error (string-append "unknown option " flag ": see eta run -- help")))
+              (walk (cdr args)))))))
+
     (defun main ()
+      (check-options!)
       (let* ((opts (args:parse-command-line specs))
              (jobs (args:get opts 'positional))
              (job (if (null? jobs) "" (car jobs))))
         (cond
-          ((null? jobs) (run-maui (full-path (args:get opts 'db))))
+          ((null? jobs) (run-maui (db-of opts)))
           ((or (args:get opts 'help #f) (string=? job "help")) (say (args:help specs (join-with jobs-known "|"))))
           ((not (any? (lambda (j) (string=? j job)) jobs-known))
            (error (string-append "unknown command " job ": use " (join-with jobs-known ", "))))
@@ -344,11 +386,12 @@
           ((string=? job "admin") (name-admin opts))
           ((string=? job "setup") (setup-mongo opts))
           ((string=? job "serve")
-           (serve-maui (full-path (args:get opts 'db)) (args:get opts 'port) (args:get opts 'user-header)
-             (full-path (args:get opts 'admins)) (args:get opts 'pages)))
+           (first-admin! (full-path (args:get opts 'admins)))
+           (serve-maui (db-of opts) (args:get opts 'port) (args:get opts 'user-header)
+             (full-path (args:get opts 'admins)) (args:get opts 'pages) (sign-in-url opts)))
           (else
             (let* ((config (cond ((string=? job "sprt") (sprt-config opts)) ((string=? job "spsa") (spsa-config opts)) ((string=? job "match") (match-config opts)) (else #f)))
-                   (conn (store-open (full-path (args:get opts 'db))))
+                   (conn (store-open (db-of opts)))
                    (r (catch (begin (run-job conn job jobs opts config) 'ok))))
               (store-close! conn)
               (unless (eq? r 'ok)

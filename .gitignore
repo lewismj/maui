@@ -32,5 +32,11 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# Don't have any LLM files:
+# Admins (password hashes) and the Database page's choice: this machine's
+maui.admins
+maui.store
+initial-admin-password
+maui.duckdb.v0.backup
+
+# Reject any LLM files:
 .claude
