@@ -20,7 +20,7 @@ permissions:
 
 env:
   # The Eta release to build and test with.
-  ETA_VERSION: 0.4.3
+  ETA_VERSION: 0.4.6
 
 defaults:
   run:
