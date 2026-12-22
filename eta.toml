@@ -7,7 +7,8 @@ description = "Maui: test and tune UCI chess engines with SPRT, SPSA and matches
 [compatibility]
 # 0.4.6 has ui:end-page (closing a busy page with Maui's own words), and
 # ui:dial and ui:file-picker, which replace Maui's own dial and picker.
-eta = ">=0.4.6, <0.5.0"
+# 0.4.7 has ui:grid, the run pages' tiles that move and resize.
+eta = ">=0.4.7, <0.5.0"
 
 [dependencies]
 maui-chess = { path = "native/chess" }

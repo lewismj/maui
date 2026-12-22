@@ -127,15 +127,20 @@
           ((string=? kind "sign-in") (sign-in-view s))
           ((string=? kind "everyone") (everyone-view s))
           ((string=? kind "database") (database-view s))
+          ;; The three columns of a run page are tiles the user can move
+          ;; and resize; each page keeps its own layout while Maui runs.
           (else
-            (ui:row
-              (setup-view s kind)
-              (ui:column
-                (cond ((ui:get s 'saver) (saver-view s))
-                  ((ui:get s 'picker) (picker-view s))
-                  ((replay-of s kind) (replay-view s kind))
-                  (else (list (games-view s kind) (games-table s kind) (runs-table s kind)))))
-              (results-view s kind))))))
+            (ui:grid 'row-height 80
+              'layout (hash-map-ref (ui:get s 'layouts (hash-map)) kind #f)
+              'on-layout (lambda (l) (ui:set! s 'layouts (hash-map-assoc (ui:get s 'layouts (hash-map)) kind l)))
+              (ui:tile 'key "setup" 'w 3 'h 10 'min-w 2 'min-h 4 'label "Settings" (setup-view s kind))
+              (ui:tile 'key "games" 'w 5 'h 10 'min-w 3 'min-h 4 'label "Games"
+                (ui:column
+                  (cond ((ui:get s 'saver) (saver-view s))
+                    ((ui:get s 'picker) (picker-view s))
+                    ((replay-of s kind) (replay-view s kind))
+                    (else (list (games-view s kind) (games-table s kind) (runs-table s kind))))))
+              (ui:tile 'key "results" 'w 4 'h 10 'min-w 2 'min-h 4 'label "Results" (results-view s kind)))))))
 
     ;; The run being played, when its own page is not on screen.
     (defun progress-box (s)

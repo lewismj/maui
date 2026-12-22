@@ -48,7 +48,7 @@ sudo apt install curl git libnsl2 libatomic1
 
 ## Pre-built release
 
-1. Install [Eta 0.4.6](https://github.com/lewismj/eta/releases) or a later 0.4
+1. Install [Eta 0.4.7](https://github.com/lewismj/eta/releases) or a later 0.4
    release, and git. You do not need the Eta SDK.
 2. Download `maui-<version>.zip` from
    [Maui's releases](https://github.com/lewismj/maui/releases) and unpack it. The
@@ -72,7 +72,7 @@ Now [play something](#play-something).
 
 You need:
 
-- **Eta 0.4.6** or a later 0.4 release, and the **Eta SDK** of the same version
+- **Eta 0.4.7** or a later 0.4 release, and the **Eta SDK** of the same version
 - **CMake 3.28** or later, **Ninja** and a **C++23 compiler**: Visual Studio 2026
   on Windows, Clang 19 on Linux
 - **Boost 1.88** or later; only its headers are used
@@ -81,7 +81,7 @@ You need:
 ### 1. Install Eta and its SDK
 
 From [Eta's releases](https://github.com/lewismj/eta/releases), download
-`eta-v0.4.6-win-x64.zip` and `eta-sdk-v0.4.6-win-x64.zip`. Unpack both into the
+`eta-v0.4.7-win-x64.zip` and `eta-sdk-v0.4.7-win-x64.zip`. Unpack both into the
 same folder: the SDK adds `include` and `lib` to it. Run `install.cmd` there,
 open a new terminal, and check:
 
