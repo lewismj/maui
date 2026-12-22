@@ -66,4 +66,4 @@
                 (ui:panel 'title "A run" (ui:text "Choose a run to see how it is going, its boards and its games." 'muted #t)))))
           (cond ((not v) #f)
             ((replay-of s "everyone") (replay-view s "everyone"))
-            (else (list (games-view s "everyone") (games-table s "everyone")))))))))
+            (else (list (run-header s "everyone") (games-view s "everyone") (games-table s "everyone")))))))))

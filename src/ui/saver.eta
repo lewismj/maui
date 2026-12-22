@@ -98,15 +98,17 @@
         (ui:panel 'title (saver-ref s 'title)
           (ui:row 'flex 0 'align "center"
             (ui:text (join-with (cons (ui:get s 'downloads) trail) " / "))
-            (if (null? trail) #f (ui:button "Up" 'on-click (lambda (ev) (saver-up! s)))))
+            (if (null? trail) #f (maui:key "up" "Up" "" (lambda () (saver-up! s)))))
           (ui:row 'flex 0 'align "end"
             (ui:column (ui:input "File name" 'value (saver-ref s 'name) 'on-change (lambda (v) (name! s v))))
-            (ui:button (if (saver-ref s 'sure) "Replace" "Save") 'variant "primary" 'on-click (lambda (ev) (saver-save! s)))
-            (ui:button "Cancel" 'on-click (lambda (ev) (close! s))))
+            (maui:controls "Save the file"
+              (list (if (saver-ref s 'sure) (list "check" "Replace" #f (lambda () (saver-save! s)) "stop") (list "check" "Save" #f (lambda () (saver-save! s)) "go"))
+                (list "clear" "Cancel" #f (lambda () (close! s))))
+              'flex 0))
           (if (saver-ref s 'problem) (ui:text (saver-ref s 'problem) 'tone "critical") #f)
           (ui:row 'flex 0 'align "end"
             (ui:column (ui:input "New folder" 'value (saver-ref s 'new-folder) 'on-change (lambda (v) (saver-set! s 'new-folder v))))
-            (ui:button "Make it" 'on-click (lambda (ev) (saver-new-folder! s))))
+            (maui:key "add" "Create" "" (lambda () (saver-new-folder! s))))
           (if (null? entries)
             (ui:text "Nothing in this folder yet." 'muted #t)
             (maui:list '(("" "icon") ("Name" "wide") ("Changed" "right"))

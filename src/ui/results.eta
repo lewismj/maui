@@ -33,11 +33,13 @@
         (progress s kind view)
         (if (= 0 (of (view-ref view 'summary) 'games))
           #f
-          (ui:row 'flex 0
-            (if (and (not (job-kind s)) (unfinished? (view-ref view 'status)))
-              (ui:button "Resume" 'variant "primary" 'on-click (lambda (ev) (resume-run! s kind)))
-              #f)
-            (ui:button "Save games as PGN" 'on-click (lambda (ev) (export-games! s kind)))))))
+          (maui:controls "This run"
+            (append
+              (if (and (not (job-kind s)) (unfinished? (view-ref view 'status)))
+                (list (list "play" "Resume" #f (lambda () (resume-run! s kind)) "go"))
+                '())
+              (list (list "download" "Save as PGN" #f (lambda () (export-games! s kind)))))
+            'flex 0))))
 
     ;; Games in this run that engines lost by misbehaving, as
     ;; ((name reason games) ...).
@@ -192,7 +194,7 @@
             #f
             (ui:panel 'title "Values to copy"
               (ui:input "In the same format" 'multiline #t 'rows (max 2 (min 12 (length params))) 'value (params->text params now))
-              (ui:button "Test these values" 'variant "primary" 'on-click (lambda (ev) (test-values! s)))
+              (maui:key "open" "Test these values" "go" (lambda () (test-values! s)))
               (ui:text "Sets up an SPRT of the tuned values against those the tuning began with." 'muted #t))))))
 
     ;; --- match ---------------------------------------------------------

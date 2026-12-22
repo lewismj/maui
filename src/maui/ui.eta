@@ -3,7 +3,7 @@
 
 (module maui.ui
   (import std.core std.collections std.fs std.ui)
-  (export maui:board maui:controls maui:evals maui:list maui:password maui:go maui:sign-in)
+  (export maui:board maui:controls maui:key maui:file-key maui:tiles maui:evals maui:list maui:password maui:go maui:sign-in)
   (begin
 
     ;; Each element's folder holds its script and what that loads, and nothing
@@ -57,13 +57,33 @@
     ;; when a key is pressed), 'on-click, and 'width, 'height or 'flex.
     (defun maui:board (squares . args) (apply ui:node 'maui/board 'squares squares (with-index args)))
 
-    ;; A row of buttons of one size, each an icon with its name under it.
-    ;; `label` says what they are for; `buttons` is a list of (icon name key
-    ;; act): an icon of controls.js, a key that does the same or #f, and what
-    ;; to call, with nothing, when it is pressed. Props: 'width, 'height or 'flex.
+    ;; A row of round buttons, each with its name under it. `label` says what
+    ;; they are for; `buttons` is a list of (icon name key act [tone]): an icon
+    ;; of controls.js, a key that does the same or #f, what to call, with
+    ;; nothing, when it is pressed, and its colour: "go" for what a page is
+    ;; for, "stop" for what ends or refuses something, else quiet.
+    ;; Props: 'width, 'height or 'flex.
     (defun maui:controls (label buttons . args)
-      (apply ui:node 'maui/controls 'label label 'buttons (map (lambda (b) (take 3 b)) buttons)
+      (apply ui:node 'maui/controls 'label label
+        'buttons (map (lambda (b) (append (take 3 b) (list (if (> (length b) 4) (list-ref b 4) "")))) buttons)
         'on-press (lambda (ev) ((list-ref (list-ref buttons (event-place ev)) 3))) args))
+
+    ;; One such button by itself. `tone` is "go", "stop" or "".
+    (defun maui:key (icon name tone act) (maui:controls name (list (list icon name #f act tone)) 'flex 0))
+
+    ;; One that takes a file from the browser's own computer, up to 1 MB, and
+    ;; calls (load name text). `accept` is as ".epd,.pgn".
+    (defun maui:file-key (icon name accept load)
+      (ui:node 'maui/controls 'label name 'buttons (list (list icon name #f "")) 'accept accept 'flex 0
+        'on-load (lambda (ev) (load (ui:event-ref ev "name" "") (ui:event-ref ev "text" "")))))
+
+    ;; A page of ui:tiles that the user can move and resize. Each page, named
+    ;; by `page`, keeps its own layout in the state `s` while Maui runs.
+    (defun maui:tiles (s page . tiles)
+      (ui:grid 'row-height 80
+        'layout (hash-map-ref (ui:get s 'layouts (hash-map)) page #f)
+        'on-layout (lambda (l) (ui:set! s 'layouts (hash-map-assoc (ui:get s 'layouts (hash-map)) page l)))
+        tiles))
 
     ;; The scores of a game, by move. `lines` has a line for each player, in
     ;; the order of their colours: see score-lines, domain/record.eta. Props:

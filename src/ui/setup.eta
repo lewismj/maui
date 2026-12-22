@@ -8,20 +8,22 @@
     (defun field (s kind key label . props)
       (apply ui:input label 'value (form-ref s kind key) 'on-change (lambda (v) (form-set! s kind key v)) props))
 
-    ;; A file's name, with a button to choose it.
+    ;; A file's name, or an ellipsis, with a button to choose it.
     (defun file-field (s kind key label what)
       (let ((path (form-ref s kind key)))
         (ui:column
           'flex 0
           (ui:row 'flex 0 'align "center"
-            (ui:column (ui:text label 'muted #t) (ui:text (if (string=? path "") "None chosen" (file-name path))))
+            (ui:column (ui:text label 'muted #t) (ui:text (if (string=? path "") "\x2026;" (file-name path))))
             (if (hosted? s)
               #f
-              (ui:button "Choose..."
-                'on-click (lambda (ev) (open-picker! s label what path (lambda (p) (form-set! s kind key p))))))
-            (if (and (eq? what 'book) (not (string=? path "")))
-              (ui:button "Clear" 'on-click (lambda (ev) (form-set! s kind key "")))
-              #f)))))
+              (maui:controls label
+                (append
+                  (if (and (eq? what 'book) (not (string=? path "")))
+                    (list (list "clear" "Clear" #f (lambda () (form-set! s kind key ""))))
+                    '())
+                  (list (list (if (eq? what 'engine) "cpu" "folder") "Select" #f (lambda () (open-picker! s label what path (lambda (p) (form-set! s kind key p)))))))
+                'flex 0))))))
 
     ;; Hosted, or with MongoDB, a book of the data source's, by name; with a
     ;; DuckDB file here, any file.
@@ -67,7 +69,9 @@
         (ui:toggle "End decided games early" 'value (form-ref s kind 'adjudicate)
           'on-change (lambda (v) (form-set! s kind 'adjudicate v)))
         (field s kind 'options "UCI options, for every engine" 'placeholder "Name=value, ...")
-        (ui:row 'flex 0
+        ;; With a key of its own: the warning above comes and goes, and Eta
+        ;; would otherwise make the next row from this one, without its hints.
+        (ui:row 'key "margin-and-seed" 'flex 0
           (ui:column (field s kind 'margin "Time margin (ms)"))
           (ui:column (field s kind 'seed "Opening order (seed)")))))
 
@@ -82,8 +86,9 @@
             (ui:column (field s "sprt" 'games "Most games"))))
         (conditions s "sprt")
         (list
-          (field s "sprt" 'new-options "Options for the new engine only" 'placeholder "Name=value, ...")
-          (field s "sprt" 'base-options "Options for the base engine only" 'placeholder "Name=value, ..."))))
+          (ui:row 'key "own-options" 'flex 0
+            (ui:column (field s "sprt" 'new-options "Only the new engine's" 'placeholder "Name=value, ..."))
+            (ui:column (field s "sprt" 'base-options "Only the base engine's" 'placeholder "Name=value, ..."))))))
 
     (defun spsa-form (s)
       (append
@@ -111,18 +116,18 @@
               'on-delete (lambda (i) (remove-entrant! s i))
               'on-select (lambda (i) (ui:set! s 'entrant (if (equal? i (entrant s)) #f i)))))
           (if (entrant s) (entrant-fields s) #f)
-          (ui:button "Add engines..."
-            'on-click (lambda (ev)
-                        (open-many-picker! s "Engines for the match" 'engine
-                          (if (null? all) "" (hash-map-ref (list-ref all (- (length all) 1)) 'path))
-                          (lambda (paths) (add-engines! s paths))))))))
+          (maui:key "add" "Add engines" ""
+            (lambda ()
+              (open-many-picker! s "Engines for the match" 'engine
+                (if (null? all) "" (hash-map-ref (list-ref all (- (length all) 1)) 'path))
+                (lambda (paths) (add-engines! s paths))))))))
 
     (defun entrant-fields (s)
       (list
         (ui:input "Name" 'value (entrant-ref s 'name) 'on-change (lambda (v) (entrant-set! s 'name v)))
         (ui:input "UCI options for this engine only" 'value (entrant-ref s 'options) 'placeholder "Name=value, ..."
           'on-change (lambda (v) (entrant-set! s 'options v)))
-        (if (> (entrant s) 0) (ui:button "Make it number 1" 'on-click (lambda (ev) (make-first! s (entrant s)))) #f)))
+        (if (> (entrant s) 0) (maui:key "up" "Make it number 1" "" (lambda () (make-first! s (entrant s)))) #f)))
 
     ;; How many games the form asks for, in words.
     (defun match-size (s)
@@ -153,7 +158,7 @@
         (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'muted #t) #f)))
 
     (defun stop-button (s)
-      (ui:button (if (stopping? s) "Stopping..." "Stop") 'on-click (lambda (ev) (stop-run! s))))
+      (maui:key "stop" (if (stopping? s) "Stopping" "Stop") "stop" (lambda () (stop-run! s))))
 
     (defun of (alist key) (assoc-ref key alist))
 
@@ -172,7 +177,8 @@
                 '())
               (cond
                 (base
-                  (list (cons "New engine's options" (options->text (spec-options first)))
+                  (list (cons "New engine" (file-name (spec-path first))) (cons "Base engine" (file-name (spec-path base)))
+                    (cons "New engine's options" (options->text (spec-options first)))
                     (cons "Base engine's options" (options->text (spec-options base)))))
                 ;; What every engine has, then what only some have.
                 (else
@@ -208,5 +214,5 @@
                       (ui:toggle "Private" 'value (ui:get s 'private-new) 'on-change (lambda (v) (ui:set! s 'private-new v)))
                       (ui:text (if (ui:get s 'private-new) "Only you will see this run." "Anyone on the internet can watch this run and its games.") 'muted #t))
                     #f)
-                  (ui:button "Start" 'variant "primary" 'on-click (lambda (ev) (start-run! s kind))))))))
+                  (maui:key "play" "Start" "go" (lambda () (start-run! s kind))))))))
         (messages s)))))

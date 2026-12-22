@@ -13,16 +13,16 @@
     (defun add-panel (s)
       (let ((any-size (and (books-in-db? s) (not (hosted? s)))))
         (ui:panel 'title "Upload a book" 'icon "file-text"
+          (ui:text (string-append "Data source: " (if (books-in-db? s) "" "DuckDB, ") (store-describe (ui:get s 'db))))
           (ui:text
             (string-append "An EPD or PGN file" (if any-size "" " up to 1 MB") ". It is stored in "
-              (if (books-in-db? s) (store-describe (ui:get s 'db)) "the books folder")
-              ", and runs choose it by name."
+              (if (books-in-db? s) "the database" "Maui's books folder")
+              (if (or (books-in-db? s) (hosted? s)) ", and runs choose it by name." ".")
               (if any-size "" " Copy a bigger one into the books folder in Maui's data folder."))
             'muted #t)
           (if any-size
             (list (upload-button s #f) (upload-status s))
-            (ui:file-button "Upload file..." 'accept ".epd,.pgn"
-              'on-load (lambda (name text) (upload-book! s name text)))))))
+            (maui:file-key "upload" "Upload" ".epd,.pgn" (lambda (name text) (upload-book! s name text)))))))
 
     (defun books-view (s) (if (ui:get s 'picker) (picker-view s) (books-page s)))
 

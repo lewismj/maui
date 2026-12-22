@@ -67,6 +67,14 @@
       (let ((e (element s type)))
         ((hash-map-ref (cdr e) (hash-map-ref (hash-map-ref (car e) name) "$h")) (apply hash-map data))))
 
+    ;; Every text on the page, in one string.
+    (defun page-text (s)
+      (let walk ((n (car (ui:render (maui-view s)))))
+        (apply string-append (let ((x (hash-map-ref (hash-map-ref n "p") "text" #f))) (if (string? x) (string-append x "\n") "")) (map walk (hash-map-ref n "c")))))
+    (defun choose! (s label value)
+      (let ((e (element s "select" label)))
+        ((hash-map-ref (cdr e) (hash-map-ref (hash-map-ref (car e) "on-change") "$h")) (hash-map "value" value))))
+
     ;; Tick as ui:run does until `done?` or 30 s.
     (defun tick-until (s done?)
       (let ((end (+ (time:monotonic-ms) 30000)))
@@ -80,6 +88,10 @@
         (lambda ()
           (let ((s (fresh)))
             (assert-true (renders? s))
+            (ui:set! s 'page "sprt")
+            (assert-true (regex:search "New\n\x2026;\nBase\n\x2026;\n" (page-text s)) "New and Base show before anything is chosen")
+            (fill! s "sprt" 'new launcher)
+            (assert-true (regex:search "New\nshown[^\n]*\nBase\n\x2026;\n" (page-text s)) "and follow the form")
             (fill! s "sprt" 'new launcher 'base launcher 'base-options "Behave=crash" 'tc "20+1" 'games "16" 'at-once 2)
             (start-run! s "sprt")
             (assert-false (or (ui:get s 'problem) (ui:get s 'failure)))
@@ -446,7 +458,24 @@
             (assert-equal other (ui:get s 'db))
             (assert-equal 2 (database-ref s 'threads))
             (switch-database! s first) (switch-now! s)
-            (assert-equal 1 (database-ref s 'threads))))))
+            (assert-equal 1 (database-ref s 'threads))
+            ;; Looking at MongoDB changes nothing yet, and says so.
+            (ui:set! s 'page "database")
+            (choose! s "Data source" "mongodb")
+            (assert-false (switching? s))
+            (assert-true (regex:search "Still using DuckDB" (page-text s)))
+            (open-page! s "books")
+            (assert-true (regex:search "Data source: DuckDB" (page-text s)))
+            (open-page! s "database")
+            (assert-equal "duckdb" (hash-map-ref (car (element s "select" "Data source")) "value"))
+            ;; Tiles moved on these pages stay where they were put.
+            (for-each
+              (lambda (x)
+                (ui:set! s 'page (car x))
+                (send-event! s "grid" "on-layout" "layout" (list (list (cdr x) 6 7)))
+                (assert-equal (list (cdr x) 6 7) (car (hash-map-ref (ui:get s 'layouts) (car x)))))
+              '(("compute" . "actors") ("database" . "downloads")))
+            (assert-true (renders? s))))))
 
     ;; With MongoDB as the data source on your own machine, a book is added
     ;; from its file and chosen by name, and its run is carried on even when
@@ -509,8 +538,16 @@
               (remove-book! s "endings.pgn")
               (assert-equal '() (book-rows s))
               (assert-true (renders? s))
-              (switch-database! s first) (switch-now! s)
+              ;; Choosing DuckDB is enough to go back to it, and Books follows.
+              (open-page! s "books")
+              (assert-true (regex:search "Data source: MongoDB" (page-text s)))
+              (open-page! s "database")
+              (choose! s "Data source" "duckdb")
+              (assert-true (switching? s))
+              (switch-now! s)
               (assert-equal first (ui:get s 'db))
+              (open-page! s "books")
+              (assert-false (regex:search "Mongo" (page-text s)))
               (drop!))))))
 
     ;; Another match, with the first one opened while it plays.

@@ -137,7 +137,7 @@ browser. Build again after you change or update the source.
 
 You need at least one UCI engine, and ideally an opening book (EPD or PGN):
 without one, every game starts from the same position. For a quick first look,
-open **Match**, press **Add engines...** and click two engines, choose the book,
+open **Match**, press **Add engines** and click two engines, choose the book,
 set *Games for each pairing* to 20, and press **Start**. Click a board to
 enlarge it.
 

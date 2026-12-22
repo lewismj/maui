@@ -4,7 +4,7 @@
 
 (module ui.games
   (import std.core std.collections std.ui common.core.text domain.record actor.engine actor.run maui.ui ui.session)
-  (export games-view games-table replay-view)
+  (export run-header games-view games-table replay-view)
   (begin
 
     (defun of (slot key) (assoc-ref key (hash-map-ref slot 'data)))
@@ -83,11 +83,12 @@
           (ui:panel (large-board kind (view-of s kind) slot))
           (eval-chart (view-of s kind) slot))))
 
-    ;; Which engines and book the boards below are playing with.
-    (defun header (s kind)
+    ;; Which engines and book the boards below are playing with. An SPRT's
+    ;; page has it always: before there is a run, as the form has it.
+    (defun run-header (s kind)
       (let ((view (view-of s kind)))
         (if (not view)
-          #f
+          (if (string=? kind "sprt") (form-header s) #f)
           (let* ((config (view-ref view 'config))
                  (engine (lambda (key) (file-name (spec-path (assoc-ref key config)))))
                  (book (assoc-ref 'book config))
@@ -103,6 +104,12 @@
                         (list (part "Number 1" (car names)) (part "Against" (join-with (cdr names) ", ")))
                         (part "Engines" (join-with names ", "))))))
                 (part "Opening book" (if book (file-name book) "None"))))))))
+
+    (defun form-header (s)
+      (let ((part (lambda (label key)
+                    (let ((path (form-ref s "sprt" key)))
+                      (ui:column 'flex 1 (ui:text label 'muted #t) (ui:text (if (string=? path "") "\x2026;" (file-name path))))))))
+        (ui:panel (ui:row 'flex 0 (part "New" 'new) (part "Base" 'base) (part "Opening book" 'book)))))
 
     (defun waiting (s kind)
       (ui:panel 'title "Games"
@@ -121,15 +128,15 @@
       (ui:panel
         (ui:row 'flex 0 'align "center"
           (ui:text (string-append "A saved run. " (if (job-view s) (string-append "Run " (number->string (view-ref (job-view s) 'id))) "Another") " is still being played.") 'muted #t)
-          (ui:button "Back to it" 'variant "primary" 'on-click (lambda (ev) (back-to-run! s))))))
+          (maui:key "back" "Back to it" "go" (lambda () (back-to-run! s))))))
 
     (defun games-view (s kind)
       (let ((slots (slots-of s kind)) (at (ui:get s (board-key kind))))
-        (cond ((and (playing? s kind) (not (live? s kind))) (list (way-back s) (header s kind)))
-          ((and (null? slots) (string=? kind "everyone")) (if (everyone-playing? s) (list (header s kind) (waiting s kind)) (header s kind)))
+        (cond ((and (playing? s kind) (not (live? s kind))) (way-back s))
+          ((and (null? slots) (string=? kind "everyone")) (if (everyone-playing? s) (waiting s kind) #f))
           ((null? slots) (if (and (not (playing? s kind)) (has-games? s kind)) #f (waiting s kind)))
           ((and at (< at (length slots))) (enlarged s kind slots))
-          (else (list (header s kind) (grid s kind slots))))))
+          (else (grid s kind slots)))))
 
     ;; --- saved games ---------------------------------------------------
 

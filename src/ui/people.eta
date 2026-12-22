@@ -32,7 +32,7 @@
                (ui:panel 'title "Ask for access"
                  (ui:text "Maui runs on a few shared machines, so an admin lets people in. Say who you are and what you would like to test." 'muted #t)
                  (ui:input "Why" 'multiline #t 'rows 4 'value (ui:get s 'access-reason "") 'on-change (lambda (v) (ui:set! s 'access-reason v)))
-                 (ui:button "Ask" 'variant "primary" 'on-click (lambda (ev) (ask-access! s (ui:get s 'access-reason ""))))))
+                 (maui:key "open" "Ask" "go" (lambda () (ask-access! s (ui:get s 'access-reason ""))))))
               ((asked) (ui:panel 'title "Waiting" (ui:text "You have asked for access. An admin will look at it; this page changes when they do." 'muted #t)))
               ((refused) (ui:panel 'title "Not this time" (ui:text "An admin has said no to your request." 'muted #t)))
               ((disabled) (ui:panel 'title "Turned off" (ui:text "Your access has been turned off. Your runs are kept." 'muted #t)))
@@ -81,7 +81,7 @@
               (maui:password "Admin password" 'button "Unlock" 'on-enter (lambda (v) (admin-sign-in! s v)))
               (if (ui:get s 'admin-problem) (ui:text (ui:get s 'admin-problem) 'tone "critical") #f))
             (ui:text "Only admins can open this." 'muted #t))
-          (ui:button "Cancel" 'on-click (lambda (ev) (close-admin! s))))))
+          (maui:key "clear" "Cancel" "" (lambda () (close-admin! s))))))
 
     ;; --- the Users page --------------------------------------------------
 
@@ -104,13 +104,15 @@
         (ui:panel 'title (if (pair? found) name "A person")
           (if (null? found)
             (ui:text "Choose someone to approve, refuse or turn off." 'muted #t)
-            (let ((status (of (car found) 'status)) (act (lambda (label status) (ui:button label 'on-click (lambda (ev) (set-person! s name status))))))
+            (let ((status (of (car found) 'status)) (act (lambda (icon label tone status) (list (list icon label #f (lambda () (set-person! s name status)) tone)))))
               (list
                 (ui:text (string-append "State: " (status-title status)))
-                (ui:row 'flex 0
-                  (if (equal? status "approved") #f (act "Approve" "approved"))
-                  (if (equal? status "asked") (act "Refuse" "refused") #f)
-                  (if (equal? status "approved") (act "Turn off" "disabled") #f))
+                (maui:controls name
+                  (append
+                    (if (equal? status "approved") '() (act "check" "Approve" "go" "approved"))
+                    (if (equal? status "asked") (act "clear" "Refuse" "stop" "refused") '())
+                    (if (equal? status "approved") (act "stop" "Turn off" "stop" "disabled") '()))
+                  'flex 0)
                 (ui:text "Turning someone off ends their pages and stops their runs at once; their runs are kept." 'muted #t)))))))
 
     (defun add-panel (s)
@@ -118,7 +120,7 @@
         (ui:text "Someone who has not asked yet, by their GitHub name." 'muted #t)
         (ui:row 'flex 0 'align "end"
           (ui:column (ui:input "Person" 'value (ui:get s 'person-new "") 'on-change (lambda (v) (ui:set! s 'person-new v))))
-          (ui:button "Approve" 'on-click (lambda (ev) (set-person! s (ui:get s 'person-new "") "approved"))))))
+          (maui:key "check" "Approve" "" (lambda () (set-person! s (ui:get s 'person-new "") "approved"))))))
 
     (defun audit-list (s)
       (let ((rows (audit-rows s)))
@@ -140,6 +142,6 @@
             (add-panel s)
             (ui:panel 'title "Admin"
               (ui:text "Admins are named in the admins file on the server, not here." 'muted #t)
-              (ui:button "Lock admin rights" 'on-click (lambda (ev) (admin-sign-out! s))))
+              (maui:key "lock" "Lock admin rights" "" (lambda () (admin-sign-out! s))))
             (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
             (if (ui:get s 'notice) (ui:text (ui:get s 'notice)) #f)))))))

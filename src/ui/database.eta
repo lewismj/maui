@@ -34,24 +34,30 @@
         (ui:text "Runs cannot start until it is done." 'muted #t)))
 
     ;; Choose DuckDB or MongoDB. The choice is kept, also after a restart.
+    ;; On your own machine choosing DuckDB goes to its file at once; MongoDB
+    ;; needs a name first, so it has a button, as both have on the hosted site,
+    ;; where everyone's data source changes.
     (defun choice-panel (s)
-      (let* ((mongo (mongo-now? s)) (want (ui:get s 'store-want (if mongo "mongodb" "duckdb")))
+      (let* ((mongo (mongo-now? s)) (want (or (ui:get s 'store-want #f) (if mongo "mongodb" "duckdb")))
              (name (ui:get s 'mongo-name (or (store-mongo-name (ui:get s 'db)) "maui"))))
         (ui:panel 'title "Change data source"
           (ui:select "Data source"
             '(("duckdb" . "DuckDB: one file on this machine") ("mongodb" . "MongoDB: a database server"))
-            'value want 'on-change (lambda (v) (ui:set! s 'store-want v)))
+            'value want
+            'on-change (lambda (v)
+                         (ui:set! s 'store-want v)
+                         (when (and (string=? v "duckdb") (mongo-now? s) (not (hosted? s))) (switch-database! s "duckdb"))))
           (if (string=? want "duckdb")
             (cond
               ((hosted? s)
                (if mongo
                  (list (ui:text "The DuckDB file the site started with." 'muted #t)
-                   (ui:button "Use DuckDB" 'variant "primary" 'on-click (lambda (ev) (switch-database! s "duckdb"))))
+                   (maui:key "check" "Use DuckDB" "go" (lambda () (switch-database! s "duckdb"))))
                  (ui:text "In use." 'muted #t)))
               (else
                 (list
-                  (ui:button (if mongo "Use a DuckDB file..." "Open another file...")
-                    'on-click (lambda (ev) (open-picker! s "Open a database" 'database (if mongo "" (ui:get s 'db)) (lambda (path) (switch-database! s path)))))
+                  (maui:key "folder" "Open another file" ""
+                    (lambda () (open-picker! s "Open a database" 'database (if mongo "" (ui:get s 'db)) (lambda (path) (switch-database! s path)))))
                   (ui:text "Maui opens the file you choose from now on." 'muted #t))))
             (list
               (ui:text (string-append "Server: " (mongo-where) ". It is set where Maui starts (MAUI_MONGO_URI), with its user name and password, never here.") 'muted #t)
@@ -59,16 +65,17 @@
               (if (and mongo (equal? name (store-mongo-name (ui:get s 'db))))
                 (ui:text "In use." 'muted #t)
                 (list
+                  (ui:text (string-append "Still using " (if mongo "" "DuckDB, ") (store-describe (ui:get s 'db)) ", until you press Use MongoDB.") 'tone "warning")
                   (if mongo #f
                     (ui:toggle "Copy this file's runs, people and settings into it" 'value (ui:get s 'mongo-copy #t)
                       'on-change (lambda (v) (ui:set! s 'mongo-copy v))))
-                  (ui:button "Use MongoDB" 'variant "primary"
+                  (maui:key "check" "Use MongoDB" "go"
                     ;; The name as it is now, not as it was drawn.
-                    'on-click (lambda (ev)
-                                (let ((now (ui:get s 'mongo-name (or (store-mongo-name (ui:get s 'db)) "maui"))))
-                                  (if (regex:search "^[A-Za-z0-9_-]{1,60}$" now)
-                                    (switch-database! s (string-append "mongodb:" now) (and (not mongo) (ui:get s 'mongo-copy #t)))
-                                    (ui:set! s 'problem "A database name is letters, digits, _ and -, at most 60.")))))
+                    (lambda ()
+                      (let ((now (ui:get s 'mongo-name (or (store-mongo-name (ui:get s 'db)) "maui"))))
+                        (if (regex:search "^[A-Za-z0-9_-]{1,60}$" now)
+                          (switch-database! s (string-append "mongodb:" now) (and (not mongo) (ui:get s 'mongo-copy #t)))
+                          (ui:set! s 'problem "A database name is letters, digits, _ and -, at most 60.")))))
                   (ui:text "Copying needs a database with no runs yet; the file is left as it is." 'muted #t)))))
           (ui:text "No run may be playing while this changes." 'muted #t))))
 
@@ -86,16 +93,21 @@
     (defun downloads-panel (s)
       (ui:panel 'title "Downloads"
         (ui:text (ui:get s 'downloads))
-        (ui:button "Choose..."
-          'on-click (lambda (ev) (open-picker! s "Download folder" 'folder (ui:get s 'downloads) (lambda (path) (set-downloads! s path)))))
+        (maui:key "folder" "Select" ""
+          (lambda () (open-picker! s "Download folder" 'folder (ui:get s 'downloads) (lambda (path) (set-downloads! s path)))))
         (ui:text "Games saved as PGN go here. When you save you can go into the folders in it, but not out of it." 'muted #t)))
 
     (defun database-view (s)
       (if (ui:get s 'picker)
         (picker-view s)
-        (ui:row
-          (ui:column (file-panel s) (let ((w (switching? s))) (if w (switching-panel s w) (choice-panel s)))
-            (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
-            (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'muted #t) #f))
-          (if (mongo-now? s) #f (ui:column (engine-panel s)))
-          (if (hosted? s) #f (ui:column (downloads-panel s))))))))
+        (list
+          (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
+          (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'muted #t) #f)
+          ;; A grid fills its first gap that is wide enough. With MongoDB there
+          ;; is no DuckDB tile, so the first two fill the row, for Downloads to
+          ;; go under Data source; and each kind keeps a layout of its own.
+          (maui:tiles s (if (mongo-now? s) "database-mongo" "database")
+            (ui:tile 'key "source" 'w (if (mongo-now? s) 5 4) 'h 3 'min-w 2 'min-h 2 (file-panel s))
+            (ui:tile 'key "change" 'w (if (mongo-now? s) 7 4) 'h 6 'min-w 3 'min-h 3 (let ((w (switching? s))) (if w (switching-panel s w) (choice-panel s))))
+            (if (mongo-now? s) #f (ui:tile 'key "duckdb" 'w 4 'h 4 'min-w 2 'min-h 3 (engine-panel s)))
+            (if (hosted? s) #f (ui:tile 'key "downloads" 'w (if (mongo-now? s) 5 4) 'h 3 'min-w 2 'min-h 2 (downloads-panel s)))))))))

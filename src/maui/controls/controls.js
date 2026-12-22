@@ -1,16 +1,41 @@
 // controls.js -- The 'maui/controls element (see src/maui/ui.eta): a row of
-// buttons of one size, each an icon with its name under it.
+// round, slightly hollow buttons, each with its name under it, as on a Braun
+// radio. Pointing at one tints its rim. Most are quiet; only what a page is
+// for ("go") and what ends something ("stop") are coloured, in the muted
+// tones of Eta's theme.
 //
 // Props:
 //   label      what the row is for, for screen readers
-//   buttons    [icon, name, key] for each, from the left: an icon from ICONS,
-//              and a key that does the same, if any, shown when pointed at
+//   buttons    [icon, name, key, tone] for each, from the left: an icon from
+//              ICONS; a key that does the same, if any, shown when pointed
+//              at; and "go", "stop" or "" for its colour
 //   on-press   called with { index }, which button it was
+//   accept     if given, pressing opens the browser's file picker instead, for
+//              files as ".epd,.pgn"
+//   on-load    called with { name, text }, the file picked there
 const CSS = `
-.mc { display: flex; flex-wrap: wrap; gap: 6px; }
-.mc .button { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; width: 86px; height: 44px; padding: 0; }
-.mc .button span { font-size: 10px; line-height: 1; font-weight: 500; white-space: nowrap; color: var(--text-secondary); pointer-events: none; }
-.mc svg { width: 16px; height: 16px; fill: currentColor; pointer-events: none; }
+.mc { display: flex; flex-wrap: wrap; gap: 4px; --go: #8fa071; --stop: #c9707a; --cap-ink: #1d2128; }
+:root[data-theme=light] .mc { --go: #7f8f5f; --stop: #bd5f66; --cap-ink: #ffffff; }
+.mc-key { display: inline-flex; flex-direction: column; align-items: center; gap: 5px; min-width: 54px; padding: 2px 4px; border: 0;
+  background: none; font: inherit; cursor: pointer; outline: none; --rim: var(--accent); }
+.mc-cap { display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; box-sizing: border-box; border-radius: 50%;
+  border: 1px solid var(--border-strong); background-color: var(--surface-raised); color: var(--text-secondary); pointer-events: none;
+  background-image: linear-gradient(160deg, rgba(0, 0, 0, .16), rgba(255, 255, 255, .10));
+  box-shadow: 0 2px 4px rgba(0, 0, 0, .28);
+  transition: border-color var(--t-fast) var(--ease-out), box-shadow var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out), transform var(--t-fast) var(--ease-out); }
+.mc-key.go { --rim: color-mix(in oklab, var(--go), var(--text-primary) 55%); }
+.mc-key.stop { --rim: color-mix(in oklab, var(--stop), var(--text-primary) 55%); }
+.mc-key.go .mc-cap { background-color: var(--go); border-color: var(--go); color: var(--cap-ink); }
+.mc-key.stop .mc-cap { background-color: var(--stop); border-color: var(--stop); color: var(--cap-ink); }
+.mc-name { font-size: var(--fs-xs); line-height: 1.1; white-space: nowrap; color: var(--text-secondary); pointer-events: none; transition: color var(--t-fast) var(--ease-out); }
+.mc-key:hover .mc-cap { border-color: var(--rim); }
+.mc-key:hover .mc-name { color: var(--text-primary); }
+.mc-key:active .mc-cap { transform: translateY(1px); box-shadow: 0 0 1px rgba(0, 0, 0, .3); }
+.mc-key:focus-visible .mc-cap { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mc svg { width: 14px; height: 14px; fill: currentColor; }
+.mc-problem { flex-basis: 100%; font-size: var(--fs-xs); color: var(--critical); }
+.mc-problem:empty { display: none; }
+@media (prefers-reduced-motion: reduce) { .mc-cap, .mc-name { transition: none; } }
 `;
 
 // Each is drawn in a square of 16.
@@ -24,8 +49,22 @@ const ICONS = {
   pause: 'M4 3h3v10H4zM9 3h3v10H9z',
   end: 'M12 3h2v10h-2zM2 3v10l9-5z',
   back: 'M10.5 2.5 12 4 8 8l4 4-1.5 1.5L5 8z',
+  cpu: 'M4 4h8v8H4zM5.5 5.5v5h5v-5zM7 7h2v2H7zM6 1.5h1.2V4H6zM8.8 1.5H10V4H8.8zM6 12h1.2v2.5H6zM8.8 12H10v2.5H8.8zM1.5 6H4v1.2H1.5zM1.5 8.8H4V10H1.5zM12 6h2.5v1.2H12zM12 8.8h2.5V10H12z',
+  folder: 'M1.5 3h5L8 5h6.5v8h-13z',
+  clear: 'M4.5 3 8 6.5 11.5 3 13 4.5 9.5 8l3.5 3.5-1.5 1.5L8 9.5 4.5 13 3 11.5 6.5 8 3 4.5z',
+  upload: 'M7 11V6H4l4-4 4 4H9v5zM2 12.5h12V14H2z',
+  add: 'M7 2.5h2V7h4.5v2H9v4.5H7V9H2.5V7H7z',
+  check: 'M6.5 12.5 2 8l1.5-1.5 3 3 6-6L14 5z',
+  stop: 'M4 4h8v8H4z',
+  up: 'M8 2.5 13.5 8 12 9.5l-3-3v7H7v-7l-3 3L2.5 8z',
+  open: 'M8 2.5 13.5 8 8 13.5 6.5 12l3-3h-7V7h7l-3-3z',
+  retry: 'M8 3a5 5 0 1 0 5 5h-2a3 3 0 1 1-3-3v2.5L12 4 8 .5z',
+  lock: 'M5 7V5a3 3 0 0 1 6 0v2h1.5v6.5h-9V7zm1.5 0h3V5a1.5 1.5 0 0 0-3 0z',
   forward: 'M5.5 2.5 4 4l4 4-4 4 1.5 1.5L11 8z',
 };
+
+// The most a browser may send Eta, as for Eta's own file button.
+const FILE_MAX = 1024 * 1024;
 
 const SVG = 'http://www.w3.org/2000/svg';
 
@@ -41,18 +80,51 @@ export default function mount(el, props, emit) {
   root.setAttribute('role', 'group');
   el.append(root);
 
+  // The browser's file picker, made when a row first asks for one.
+  let input = null;
+  let problem = null;
+  const pick = () => {
+    if (!input) {
+      input = document.createElement('input');
+      input.type = 'file';
+      input.hidden = true;
+      problem = document.createElement('span');
+      problem.className = 'mc-problem';
+      problem.setAttribute('role', 'alert');
+      input.addEventListener('change', async () => {
+        const file = input.files?.[0];
+        input.value = '';
+        if (!file) return;
+        problem.textContent = file.size > FILE_MAX ? `${file.name} is larger than 1 MB` : '';
+        if (file.size > FILE_MAX) return;
+        try {
+          emit(props['on-load'], { name: file.name, text: await file.text() });
+        } catch {
+          problem.textContent = `${file.name} could not be read`;
+        }
+      });
+      root.append(input, problem);
+    }
+    input.accept = props.accept;
+    input.click();
+  };
+
   const make = (index) => {
     const button = document.createElement('button');
-    button.className = 'button';
+    button.className = 'mc-key';
     button.setAttribute('type', 'button');
     const svg = document.createElementNS(SVG, 'svg');
     svg.setAttribute('viewBox', '0 0 16 16');
     svg.setAttribute('aria-hidden', 'true');
     const path = document.createElementNS(SVG, 'path');
     svg.append(path);
+    const cap = document.createElement('span');
+    cap.className = 'mc-cap';
+    cap.append(svg);
     const name = document.createElement('span');
-    button.append(svg, name);
-    button.addEventListener('click', () => emit(props['on-press'], { index }));
+    name.className = 'mc-name';
+    button.append(cap, name);
+    button.addEventListener('click', () => (props.accept ? pick() : emit(props['on-press'], { index })));
     root.append(button);
     return { button, path, name };
   };
@@ -64,8 +136,9 @@ export default function mount(el, props, emit) {
     root.setAttribute('aria-label', props.label ?? '');
     const buttons = props.buttons ?? [];
     while (views.length > buttons.length) views.pop().button.remove();
-    buttons.forEach(([icon, name, key], i) => {
+    buttons.forEach(([icon, name, key, tone], i) => {
       const view = (views[i] ??= make(i));
+      view.button.className = `mc-key ${tone ?? ''}`;
       view.path.setAttribute('d', ICONS[icon] ?? '');
       view.name.textContent = name;
       view.button.setAttribute('title', key ? `${name} (${key})` : name);

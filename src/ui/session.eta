@@ -446,6 +446,8 @@
         (when w
           (let ((r (catch (switch-database-now! s (car w) (cadr w)))))
             (ui:set! s 'switching #f)
+            ;; Switched or not, the page shows the one in use.
+            (ui:set! s 'store-want #f)
             (log-switch (car w) (cadr w) (caddr w) r)))))
 
     ;; How long a switch took, on the server's log.
@@ -476,6 +478,8 @@
       (ui:set! s 'db path)
       ;; The books are another data source's now.
       (for-each (lambda (kind) (form-set! s kind 'book "")) kinds)
+      (ui:set! s 'books '())
+      (unless (uploading? s) (ui:set! s 'upload #f))
       (catch (load-own! s))
       (catch (read-facts! s)))
 

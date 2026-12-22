@@ -121,29 +121,54 @@ test('new moves are added to the list, and another game replaces it', () => {
 test('buttons are drawn as given, and say which was pressed', () => {
   const row = (second) => ({ label: 'Games', 'on-press': 'go', buttons: [['start', 'Start', 'Home'], second, ['end', 'End', false]] });
   const el = show(mountControls, row(['play', 'Play', false]));
-  const buttons = el.all('button');
+  const buttons = el.all('mc-key');
   const read = (attribute) => buttons.map((b) => b.attributes[attribute]);
   assert.deepEqual(buttons.map((b) => b.textContent), ['Start', 'Play', 'End']);
   assert.deepEqual(read('title'), ['Start (Home)', 'Play', 'End']);
   for (const b of buttons) b.fire('click');
   assert.deepEqual(sent, [0, 1, 2].map((index) => ['go', { index }]));
-  const icons = () => buttons.map((b) => b.children[0].children[0].attributes.d);
+  const icons = () => buttons.map((b) => b.children[0].children[0].children[0].attributes.d);
   const before = icons();
   shown.update(row(['pause', 'Pause', false]));
   assert.deepEqual(buttons.map((b) => b.textContent), ['Start', 'Pause', 'End']);
   assert.deepEqual(icons().map((d, i) => d === before[i]), [true, false, true]);
-  assert.deepEqual(el.all('button'), buttons, 'the same ones, so the focus stays');
+  assert.deepEqual(el.all('mc-key'), buttons, 'the same ones, so the focus stays');
   shown.update({ ...row(), buttons: [['all', 'All games', false]] });
-  assert.deepEqual(el.all('button').map((b) => b.textContent), ['All games']);
+  assert.deepEqual(el.all('mc-key').map((b) => b.textContent), ['All games']);
+  shown.update({ ...row(), buttons: [['play', 'Start', false, 'go']] });
+  assert.ok(el.all('go')[0] === buttons[0]);
+  shown.update({ ...row(), buttons: [['play', 'Start', false, '']] });
+  assert.equal(el.all('go').length, 0);
+});
+
+test('a file button sends the file picked, unless it is too big', async () => {
+  const el = show(mountControls, { label: 'Upload', accept: '.epd', 'on-load': 'load', buttons: [['upload', 'Upload', false, '']] });
+  let opened = 0;
+  Element.prototype.click = () => { opened += 1; };
+  el.all('mc-key')[0].fire('click');
+  assert.equal(opened, 1);
+  assert.deepEqual(sent, []);
+  const input = el.children[0].children.find((c) => c.tag === 'input');
+  const pick = async (file) => { input.files = [file]; input.fire('change'); await new Promise((r) => setTimeout(r)); };
+  await pick({ name: 'big.epd', size: 2 ** 20 + 1, text: async () => 'x' });
+  assert.deepEqual(sent, []);
+  assert.match(el.all('mc-problem')[0].textContent, /big\.epd is larger than 1 MB/);
+  await pick({ name: 'a.epd', size: 3, text: async () => 'abc' });
+  assert.deepEqual(sent, [['load', { name: 'a.epd', text: 'abc' }]]);
+  assert.equal(el.all('mc-problem')[0].textContent, '');
 });
 
 test('every icon the pages ask for is drawn', async () => {
-  const { readFileSync } = await import('node:fs');
-  const page = readFileSync(new URL('../../src/ui/games.eta', import.meta.url), 'utf8');
-  const icons = [...page.matchAll(/\((?:list )?"([a-z]+)" "[A-Z]/g)].map((m) => m[1]);
-  assert.ok(icons.length >= 10, icons.join());
+  const { readFileSync, readdirSync } = await import('node:fs');
+  const ui = new URL('../../src/ui/', import.meta.url);
+  const icons = readdirSync(ui).filter((f) => f !== 'shell.eta').flatMap((f) => {
+    const page = readFileSync(new URL(f, ui), 'utf8');
+    return [...page.matchAll(/(?:\(list|maui:key|maui:file-key|act) "([a-z]+)" (?:"[A-Z]|\(if)|'\("([a-z]+)" "[A-Z][a-z]+" #f\)/g)].map((m) => m[1] ?? m[2]);
+  });
+  assert.ok(icons.length >= 30, icons.join());
+  icons.push('cpu', 'folder'); // picked by what is selected (setup.eta)
   const el = show(mountControls, { buttons: icons.map((i) => [i, i, false]) });
-  for (const b of el.all('button')) assert.ok(b.children[0].children[0].attributes.d, b.textContent);
+  for (const b of el.all('mc-key')) assert.ok(b.children[0].children[0].children[0].attributes.d, b.textContent);
 });
 
 const chart = {

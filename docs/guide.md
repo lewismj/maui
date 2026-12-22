@@ -36,7 +36,7 @@ The screenshots use builds of [tiki](https://github.com/lewismj/tiki).
 
 ### 1. Choose the engines
 
-Open **SPRT** and press **Choose...** beside *New engine*. Folders come first,
+Open **SPRT** and press **Select** beside *New engine*. Folders come first,
 and the date on the right helps to find the latest build. Double-click a file,
 or press Enter on it, to choose it; then do the same for *Base engine*, the
 version to beat. [Choosing files](#choosing-files) has the keys and the
@@ -61,7 +61,7 @@ drives.
 | **Opening order** | Another number gives another order; 0 keeps the book's own |
 
 The run in these screenshots uses bounds of 0 and 40 and very fast games, so
-that it finishes in under two minutes. A real test of a small change needs
+that it finishes in about a minute. A real test of a small change needs
 bounds closer together, and thousands of games.
 
 ### 3. Start
@@ -104,7 +104,7 @@ moves it up or down, and the test ends when it reaches a limit:
 - **H1 accepted**: the results fit the *Gain* bound better. Keep the change.
 - **H0 accepted**: the results fit the *No gain* bound better.
 
-Here H0 was accepted after 252 games: the new build is not 40 normalised Elo
+Here H0 was accepted after 116 games: the new build is not 40 normalised Elo
 stronger at this time control. So few games say little more than that.
 
 | Figure | Meaning |
@@ -159,7 +159,7 @@ come back, and the form is filled in with its settings. Then you can:
 
 - **Resume** a run that was stopped. Maui refuses if an engine or the book has
   changed since, because old and new games would not compare.
-- **Save games as PGN**, to look at them all in another program. They go in the
+- **Save as PGN**, to look at them all in another program. They go in the
   download folder too.
 - **Delete** a run and its games with the trash can. It asks once more first.
 
@@ -173,7 +173,7 @@ changes one way against the engine with the changes the other way, and steps
 towards the side that won. Over many iterations, the values drift towards better
 ones.
 
-![A finished SPSA](img/spsa.png)
+![An SPSA being played](img/spsa.png)
 
 Choose the engine and write one line for each parameter:
 
@@ -209,7 +209,7 @@ keeps going one way is learning something; one that wanders around its start is
 not. At the end,
 **Values to copy** has the tuned values in the same format.
 
-Treat them as a suggestion. A run as short as this one is mostly noise: use more
+Treat them as a suggestion. A run as short as the one pictured is mostly noise: use more
 iterations, then **confirm the result with an SPRT**. **Test these values** sets
 one up: the same engine on both sides, with the tuned values as *New* and the
 values you started from as *Base*, under the same conditions. Check the bounds
@@ -222,8 +222,8 @@ compare several builds at once, or to see where an engine stands among others.
 To decide whether one change is an improvement, use an SPRT: it needs fewer
 games.
 
-Open **Match** and press **Add engines...**. Double-click every engine you
-want, in as many folders as you like: each is marked with a tick, and
+Open **Match** and press **Add engines**. Double-click every engine you
+want, in as many folders as you like: each is marked with a coloured bar, and
 double-clicking it again takes the mark off. Then press **Choose** at the
 bottom, which says how many are marked. Add the same file twice to compare two
 settings of it.
@@ -268,8 +268,14 @@ is in use now. It warns when engines would have to share cores: they then play
 slower, and may lose on time. Only one engine of a game thinks at a time, so a
 game needs the threads of one engine but the hash of two.
 
-**Running now** is live. While a run plays, **Actors** lists what each one is
-doing. Every pair of games has an actor of its own.
+**Compute usage** is live: how many threads are thinking on this machine, the
+games playing, and the engines and hash the run has here. Maui works these out
+from the run's games and options; it does not measure the processor. While a run
+plays, **Actors** lists what each one is doing. Every pair of games has an actor
+of its own.
+
+The tiles on this page and on **Data source** move and resize like those of a
+run's page: drag one by its title, or by its bottom right corner.
 
 ## Data source: runs, books and downloads
 
@@ -280,11 +286,12 @@ Open **Data source** from the home page.
 - **Data source** is what Maui works from now, and how much is in it: a DuckDB
   file, or a MongoDB database.
 - **Change data source** moves to another DuckDB file, or to MongoDB, when nothing
-  is playing. Maui remembers the choice. The MongoDB server is set where Maui
+  is playing. Choosing DuckDB goes back to Maui's own file at once; MongoDB is
+  used once you press **Use MongoDB**. Maui remembers the choice. The MongoDB server is set where Maui
   starts, in `MAUI_MONGO_URI`.
-- Opening books come from the data source too. With a DuckDB file, **Choose...**
+- Opening books come from the data source too. With a DuckDB file, **Select**
   on a run's form takes any file. With MongoDB, the form lists the books in the
-  database, and **Upload file...** puts another one there.
+  database, and **Upload** puts another one there.
 - **DuckDB** shows with a DuckDB file only. **Threads** and **Most memory** are how much
   of the machine it may use. They start low, at 2 and 1024 MB, to leave the rest
   to the engines. A change is saved, and used at once.
