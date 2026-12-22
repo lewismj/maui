@@ -3,17 +3,12 @@
 ;;; path.
 
 (module ui.picker
-  (import std.core std.collections std.fs std.os std.regex std.time std.ui common.core.text maui.ui)
-  (export open-picker! open-many-picker! picker-view home folder? folder-entries)
+  (import std.core std.collections std.fs std.os std.time std.ui common.core.text)
+  (export open-picker! picker-note! open-many-picker! picker-view home folder? folder-entries)
   (begin
 
     (define windows (if (os:getenv "SystemRoot") #t #f))
     (defun home () (let ((h (os:getenv (if windows "USERPROFILE" "HOME")))) (if (string? h) h (current-directory))))
-
-    ;; What each kind of file ends with; #f shows every file. A folder is chosen
-    ;; by going into it, so then no files show: none has an empty name.
-    (defun pattern (what)
-      (case what ((folder) "^$") ((database) "\\.([dD][uU][cC][kK][dD][bB]|[dD][bB])$") ((engine) (if windows "\\.([eE][xX][eE]|[cC][mM][dD]|[bB][aA][tT])$" #f)) ((book) "\\.([eE][pP][dD]|[pP][gG][nN])$") (else #f)))
 
     (define most-entries 1000)
 
@@ -22,11 +17,8 @@
     (defun changed (path)
       (let ((ms (catch (fs:file-modification-time path)))) (if (number? ms) (stamp-text (time:format-iso8601-local ms)) "")))
 
-    ;; ((name folder? changed) ...), folders first.
-    (defun entries (folder what)
-      (let ((wanted (pattern what))) (folder-entries folder (lambda (name) (or (not wanted) (regex:search wanted name))))))
-
-    ;; The same, with those files whose names (fits? name) accepts.
+    ;; ((name folder? changed) ...) in `folder`, folders first, then the files
+    ;; whose names (fits? name) accepts. Used by the saver.
     (defun folder-entries (folder fits?)
       (let* ((names (take most-entries (sort string<? (fs:list-directory folder))))
              (all (map (lambda (n) (list n (folder? (fs:path-join folder n)))) names)))
@@ -34,90 +26,42 @@
           (append (filter cadr all)
             (filter (lambda (e) (and (not (cadr e)) (fits? (car e)))) all)))))
 
-    (defun go! (s folder)
-      (let* ((folder (fs:path-normalize folder))
-             (what (hash-map-ref (ui:get s 'picker) 'what))
-             (found (catch (cons 'ok (entries folder what)))))
-        (if (and (pair? found) (eq? (car found) 'ok))
-          (begin
-            (ui:set! s 'picker-folder folder)
-            (ui:update! s 'picker
-              (lambda (p) (hash-map-assoc (hash-map-assoc (hash-map-assoc p 'folder folder) 'entries (cdr found)) 'problem #f))))
-          (ui:update! s 'picker
-            (lambda (p) (hash-map-assoc p 'problem (string-append "Cannot open " folder ": " (error-text found))))))))
+    ;; What each kind of file ends with, for ui:file-picker; '() offers every file.
+    (defun endings (what)
+      (case what
+        ((database) '(".duckdb" ".db"))
+        ((engine) (if windows '(".exe" ".cmd" ".bat") '()))
+        ((book) '(".epd" ".pgn"))
+        (else '())))
 
     ;; Show the picker. `what` is 'engine, 'book, 'database or 'folder, `now` the present choice
     ;; or "", and (choose path) is called with the new one.
     ;; Not on the hosted site: nobody may look through its disks.
     (defun open-picker! (s title what now choose)
       (when (ui:get s 'who #f) (error "files on the server cannot be chosen on the hosted site"))
-      (ui:set! s 'picker (hash-map 'title title 'what what 'folder (home) 'entries '() 'problem #f 'choose choose 'chosen #f))
-      (start! s now))
+      (ui:set! s 'picker-note #f)
+      (ui:file-picker-open! s 'picker
+        'title title
+        'mode (if (eq? what 'folder) 'folder 'file)
+        'endings (endings what)
+        'start now
+        'on-choose choose))
 
-    ;; The same for several files at once: clicking one marks it, and (choose
+    ;; Say above the files what choosing one does.
+    (defun picker-note! (s text) (ui:set! s 'picker-note text))
+
+    ;; The same for several files at once: opening one marks it, and (choose
     ;; paths) is called with all that are marked.
     (defun open-many-picker! (s title what now choose)
-      (open-picker! s title what now choose)
-      (ui:update! s 'picker (lambda (p) (hash-map-assoc p 'chosen '()))))
-
-    (defun start! (s now)
-      (go! s
-        (cond ((and (eq? 'folder (hash-map-ref (ui:get s 'picker) 'what)) (folder? now)) now)
-          ((and (not (string=? now "")) (folder? (folder-of now))) (folder-of now))
-          ((ui:get s 'picker-folder #f) (ui:get s 'picker-folder))
-          (else (home)))))
-
-    (defun close! (s) (ui:set! s 'picker #f))
-
-    (define drives
-      (if windows
-        (filter (lambda (d) (equal? #t (catch (file-exists? d))))
-          (map (lambda (c) (string-append c ":/")) '("C" "D" "E" "F" "G" "H")))
-        '("/")))
-
-    (defun pick! (s entry)
-      (let* ((p (ui:get s 'picker)) (path (fs:path-join (hash-map-ref p 'folder) (car entry))))
-        (cond ((cadr entry) (go! s path))
-          ((hash-map-ref p 'chosen) (ui:set! s 'picker (hash-map-assoc p 'chosen (toggle (fs:path-normalize path) (hash-map-ref p 'chosen)))))
-          (else ((hash-map-ref p 'choose) (fs:path-normalize path)) (close! s)))))
-
-    (defun toggle (x xs) (if (member x xs) (filter (lambda (y) (not (equal? x y))) xs) (append xs (list x))))
-
-    (defun add-button (s p)
-      (let ((n (length (hash-map-ref p 'chosen))))
-        (if (= n 0)
-          (ui:text "Click every engine to add; folders open." 'muted #t)
-          (ui:button (string-append "Add " (number->string n) (if (= n 1) " engine" " engines")) 'variant "primary"
-            'on-click (lambda (ev) ((hash-map-ref p 'choose) (hash-map-ref p 'chosen)) (close! s))))))
-
-    ;; The rows to mark, or #f when one click chooses.
-    (defun marked (p)
-      (let ((chosen (hash-map-ref p 'chosen)))
-        (and chosen
-          (filter number?
-            (map-indexed
-              (lambda (i e) (and (not (cadr e)) (member (fs:path-normalize (fs:path-join (hash-map-ref p 'folder) (car e))) chosen) i))
-              (hash-map-ref p 'entries))))))
+      (when (ui:get s 'who #f) (error "files on the server cannot be chosen on the hosted site"))
+      (ui:set! s 'picker-note #f)
+      (ui:file-picker-open! s 'picker
+        'title title
+        'mode 'files
+        'endings (endings what)
+        'start now
+        'on-choose choose))
 
     (defun picker-view (s)
-      (let* ((p (ui:get s 'picker)) (folder (hash-map-ref p 'folder)))
-        (ui:panel
-          'title (hash-map-ref p 'title)
-          (ui:row 'flex 0 'align "end"
-            (ui:column (ui:input "Folder" 'value folder 'on-change (lambda (v) (go! s v))))
-            (ui:button "Up" 'on-click (lambda (ev) (go! s (fs:path-join folder ".."))))
-            (ui:button "Home" 'on-click (lambda (ev) (go! s (home))))
-            (map (lambda (d) (ui:button d 'on-click (lambda (ev) (go! s d)))) drives)
-            (ui:button "Cancel" 'on-click (lambda (ev) (close! s))))
-          (if (hash-map-ref p 'chosen) (ui:row 'flex 0 'align "center" (add-button s p)) #f)
-          (if (eq? 'folder (hash-map-ref p 'what))
-            (ui:row 'flex 0 (ui:button "Use this folder" 'variant "primary" 'on-click (lambda (ev) ((hash-map-ref p 'choose) folder) (close! s))))
-            #f)
-          (if (hash-map-ref p 'problem) (ui:text (hash-map-ref p 'problem) 'tone "critical") #f)
-          (if (null? (hash-map-ref p 'entries))
-            (ui:text "Nothing to choose in this folder." 'muted #t)
-            (maui:list '(("" "icon") ("Name" "wide") ("Changed" "right"))
-              (map (lambda (e) (list (if (cadr e) "folder" "file") (car e) (caddr e))) (hash-map-ref p 'entries))
-              'height (if (hash-map-ref p 'chosen) 700 760)
-              'selected (marked p)
-              'on-select (lambda (i) (pick! s (list-ref (hash-map-ref (ui:get s 'picker) 'entries) i))))))))))
+      (let ((note (ui:get s 'picker-note #f)) (picker (ui:file-picker s 'picker 'height (if (ui:get s 'picker-note #f) 720 760))))
+        (if (and note picker) (ui:column (ui:text note 'muted #t) picker) picker)))))

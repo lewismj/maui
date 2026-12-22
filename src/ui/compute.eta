@@ -14,13 +14,13 @@
     (defun settings-panel (s)
       (let ((set (lambda (key) (lambda (v) (compute-set! s key v)))))
         (ui:panel 'title "Settings"
-          (maui:dial "Most games at once, here" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'games)
+          (ui:dial "Most games at once, here" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'games)
             'hint "The top of the dial on each run's page"
             'on-change (set 'games))
-          (maui:dial "Threads for each engine" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'threads)
+          (ui:dial "Threads for each engine" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'threads)
             'hint "The UCI option Threads"
             'on-change (set 'threads))
-          (maui:dial "Hash for each engine (MB)" 'min 1 'max 4096 'step 1 'whole #t 'log #t 'value (compute-ref s 'hash)
+          (ui:dial "Hash for each engine (MB)" 'min 1 'max 4096 'step 1 'whole #t 'log #t 'value (compute-ref s 'hash)
             'hint "The UCI option Hash"
             'on-change (set 'hash))
           (ui:text "Saved, and used by the next run. A UCI option typed on a run's own page comes first." 'muted #t))))
@@ -114,10 +114,10 @@
       (let ((limits (compute-ref s 'person-limits)))
         (list
           (ui:panel 'title "Each person"
-            (maui:dial "Most slots for each person" 'min 0 'max 4096 'step 1 'whole #t 'value (compute-ref s 'person-slots)
+            (ui:dial "Most slots for each person" 'min 0 'max 4096 'step 1 'whole #t 'value (compute-ref s 'person-slots)
               'hint "0 for no limit. A slot is a core for one game"
               'on-change (lambda (v) (compute-set! s 'person-slots v)))
-            (maui:dial "Most runs playing or waiting" 'min 1 'max 100 'step 1 'whole #t 'value (compute-ref s 'person-runs)
+            (ui:dial "Most runs playing or waiting" 'min 1 'max 100 'step 1 'whole #t 'value (compute-ref s 'person-runs)
               'hint "For each person"
               'on-change (lambda (v) (compute-set! s 'person-runs v))))
           (ui:panel 'title "Exceptions"

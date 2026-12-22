@@ -3,7 +3,7 @@
 
 (module maui.ui
   (import std.core std.collections std.fs std.ui)
-  (export maui:board maui:controls maui:evals maui:list maui:dial maui:password maui:go maui:sign-in)
+  (export maui:board maui:controls maui:evals maui:list maui:password maui:go maui:sign-in)
   (begin
 
     ;; Each element's folder holds its script and what that loads, and nothing
@@ -15,7 +15,6 @@
     (ui:register-widget! 'maui/controls (script "controls" "controls.js"))
     (ui:register-widget! 'maui/evals (script "evals" "evals.js"))
     (ui:register-widget! 'maui/list (script "list" "list.js"))
-    (ui:register-widget! 'maui/dial (script "dial" "dial.js"))
     (ui:register-widget! 'maui/password (script "password" "password.js"))
     (ui:register-widget! 'maui/go (script "go" "go.js"))
     (ui:register-widget! 'maui/sign-in (script "signin" "signin.js"))
@@ -43,18 +42,6 @@
         (apply ui:node 'maui/password 'label label
           (append (without 'on-enter args)
             (list 'on-enter (lambda (ev) (let ((v (ui:event-ref ev "value" #f))) (when (string? v) (enter v)))))))))
-
-    ;; A whole number to turn or to type. Props: 'min, 'max, 'step, 'whole #t,
-    ;; 'value, 'log #t (equal turns multiply equally), 'hint (a line under the
-    ;; box) and 'on-change, called with the new number if it is in range.
-    (defun maui:dial (label . args)
-      (let* ((get (lambda (key) (cadr (member key args)))) (lo (get 'min)) (hi (get 'max)) (change (get 'on-change)))
-        (apply ui:node 'maui/dial 'label label
-          (append (without 'on-change args)
-            (list 'on-change
-              (lambda (ev)
-                (let ((v (ui:event-ref ev "value" #f)))
-                  (when (and (number? v) (= v (round v)) (>= v lo) (<= v hi)) (change (exact v))))))))))
 
     (defun without (key args)
       (cond ((null? args) '()) ((eq? key (car args)) (cdr (cdr args)))

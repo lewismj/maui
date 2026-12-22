@@ -5,9 +5,9 @@ license = "GPL-3.0"
 description = "Maui: test and tune UCI chess engines with SPRT, SPSA and matches."
 
 [compatibility]
-# ui:serve is in 0.4.5. ui:end-page (closing a busy page with Maui's own
-# words) is in builds of 0.4.5 after its release, and in the next one.
-eta = ">=0.4.5, <0.5.0"
+# 0.4.6 has ui:end-page (closing a busy page with Maui's own words), and
+# ui:dial and ui:file-picker, which replace Maui's own dial and picker.
+eta = ">=0.4.6, <0.5.0"
 
 [dependencies]
 maui-chess = { path = "native/chess" }

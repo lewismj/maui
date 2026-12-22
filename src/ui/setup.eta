@@ -1,7 +1,7 @@
 ;;; ui/setup.eta -- The left column: what to play, and the run being played.
 
 (module ui.setup
-  (import std.core std.collections std.ui common.core.text actor.engine actor.run maui.ui ui.session ui.picker)
+  (import std.core std.collections std.ui common.core.text actor.engine actor.run maui.ui ui.session ui.picker ui.upload)
   (export setup-view)
   (begin
 
@@ -23,25 +23,38 @@
               (ui:button "Clear" 'on-click (lambda (ev) (form-set! s kind key "")))
               #f)))))
 
-    ;; Hosted, a book from the Books page, by name; here, any file.
+    ;; Hosted, or with MongoDB, a book of the data source's, by name; with a
+    ;; DuckDB file here, any file.
     (defun book-field (s kind)
-      (if (not (hosted? s))
-        (file-field s kind 'book "Opening book" 'book)
-        (let ((books (book-rows s)) (now (form-ref s kind 'book)))
-          (if (null? books)
-            (ui:column 'flex 0
-              (ui:text "Opening book" 'muted #t)
-              (ui:text "No books yet: an admin adds them on the Books page." 'muted #t))
-            (ui:select "Opening book"
-              (cons (cons "" "None")
-                (map (lambda (b) (cons (car b) (string-append (car b) " (" (number->string (caddr b)) " openings)"))) books))
-              'value (if (string=? now "") "" (file-name now))
-              'on-change (lambda (v) (form-set! s kind 'book v)))))))
+      (if (or (hosted? s) (books-in-db? s)) (book-list s kind) (file-field s kind 'book "Opening book" 'book)))
+
+    (defun book-list (s kind)
+      (let* ((books (book-rows s)) (now (book-choice s (form-ref s kind 'book))) (book (assoc now books)))
+        (ui:column 'flex 0
+          (ui:select "Opening book"
+            (append (list (cons "" "None"))
+              (map (lambda (b) (cons (car b) (car b))) books)
+              ;; An earlier run's may not be among them.
+              (if (or book (string=? now "")) '() (list (cons now (file-name now)))))
+            'value now
+            'on-change (lambda (v) (form-set! s kind 'book v)))
+          ;; What is chosen, and the button to upload another.
+          (ui:row 'flex 0 'align "center"
+            (ui:column
+              (cond (book (ui:text (string-append (count-text (caddr book)) " openings, " (size-text (cadr book))) 'muted #t))
+                ((not (string=? now ""))
+                 (if (string=? now (file-name now))
+                   (ui:text "No longer in the database" 'tone "warning")
+                   (ui:text "A file on this machine" 'muted #t)))
+                ((pair? books) (ui:text "Games start from the usual position" 'muted #t))
+                (else (ui:text (if (hosted? s) "An admin adds books on the Books page" "No books in the database yet") 'muted #t))))
+            (if (hosted? s) #f (upload-button s kind)))
+          (if (hosted? s) #f (upload-status s)))))
 
     (defun conditions (s kind)
       (list
         (field s kind 'tc "Time control" 'placeholder "1+0.01, nodes=20000, depth=8")
-        (maui:dial "Games at once" 'min 1 'max (max 2 (compute-ref s 'games)) 'step 1 'whole #t
+        (ui:dial "Games at once" 'min 1 'max (max 2 (compute-ref s 'games)) 'step 1 'whole #t
           'value (form-ref s kind 'at-once)
           'hint (if (> (games-away s) 0)
                   (string-append "Here, and " (number->string (games-away s)) " on other machines")
@@ -171,6 +184,11 @@
     ;; In place of the form while a run plays.
     (defun playing-panel (s kind)
       (ui:panel 'title (if (job-view s) "Playing" "Starting")
+        (let ((f (ui:get s 'fetching)))
+          (if f
+            (ui:progress "Copying the opening book from the database" 'value (/ (* 1.0 (car f)) (max 1 (cdr f)))
+              'detail (if (= (car f) (cdr f)) "Checking it" "Kept for later runs with this book"))
+            #f))
         (ui:text (string-append "Each finished " (if (string=? kind "match") "game" "pair") " is saved. Stop at any time and resume later.") 'muted #t)
         (ui:text (if (hosted? s) "The run carries on when this page closes." "Closing this page stops the run too.") 'muted #t)
         (stop-button s)))
