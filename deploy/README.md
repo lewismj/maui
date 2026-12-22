@@ -32,7 +32,7 @@ How it fits together, and why, is in `docs/plan/hosting_plan.md`.
 
    An admin signs in with that name and password on the Sign in page. If the
    name is also their GitHub name, they may sign in with GitHub instead, and
-   Compute, Database and Users then ask for the password.
+   Compute, Data source and Users then ask for the password.
 
 ## Every day
 
@@ -44,8 +44,8 @@ How it fits together, and why, is in `docs/plan/hosting_plan.md`.
 
 **Start** does three things:
 
-1. It makes the MongoDB database ready: `sprt`, `spsa`, `tournament`, `users`
-   and `configuration`, with their indexes. It is safe to repeat: what is there
+1. It makes the MongoDB database ready: `sprt`, `spsa`, `tournament`, `users`,
+   `books` and `configuration`, with their indexes. It is safe to repeat: what is there
    already is kept.
 2. It starts Maui in the background.
 3. It writes Maui's token to `MAUI_DATA/token`. Caddy needs it as
@@ -67,12 +67,21 @@ from the command line, where any user of the machine could see it.
 
 ## Opening books
 
-Runs choose their book from the Books page, by name. Admins add books there,
-up to 1 MB each. A bigger book is copied by hand into `MAUI_DATA/books`, the
-books folder beside the database, and is listed the same way.
+Runs choose a book by name, from the data source. Admins add books on the Books
+page, up to 1 MB each. A bigger book is copied by hand into `MAUI_DATA/books`,
+and is listed the same way.
 
-## Not yet
+- With MongoDB, books are in its `books` collection. One copied into the folder
+  is taken into the collection when books are next listed. Runs play from a copy
+  in `MAUI_DATA/books-cache`, which Maui makes as needed.
+- With DuckDB, the files in the folder are the books.
 
-Runs, settings and people are still kept in DuckDB, in `MAUI_DATA/maui.duckdb`.
-MongoDB is made ready, but Maui does not use it yet: moving the store to
-MongoDB is the next step.
+A book must be UTF-8 text to go into MongoDB.
+
+## Data source
+
+An admin chooses it on the Data source page: the DuckDB file
+`MAUI_DATA/maui.duckdb`, or a MongoDB database. MongoDB holds the runs, the
+people who may use the site (`users`), the books and the settings. Admins are not
+in it: they are named in the admins file only, so nobody can become one through
+the database or the site.

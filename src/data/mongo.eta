@@ -11,6 +11,8 @@
 ;;;                            document per run and one per pair; at most one
 ;;;                            of each pair
 ;;;   users                    people who asked to use the site; one each
+;;;   books                    opening books: a document about each (part -1)
+;;;                            and its text in parts 0, 1, ...
 ;;;   configuration            settings by name, the database version, and
 ;;;                            the audit log
 
@@ -26,6 +28,7 @@
         (list "spsa" (list '(("run" . 1) ("pair" . 1)) #t))
         (list "tournament" (list '(("run" . 1) ("pair" . 1)) #t))
         (list "users" (list '(("person" . 1)) #t))
+        (list "books" (list '(("name" . 1) ("part" . 1)) #t))
         ;; Settings by name; audit entries have none.
         (list "configuration" (list '(("name" . 1)) #t 'named) (list '(("kind" . 1) ("happened" . -1)) #f))))
 

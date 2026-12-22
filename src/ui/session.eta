@@ -7,8 +7,8 @@
 ;;; opened beside it. `kind` is "sprt", "spsa" or "match" throughout.
 
 (module ui.session
-  (import std.core std.collections std.actor std.fs std.time std.ui common.core.text
-    domain.adjudicate domain.clock domain.record domain.spsa actor.engine actor.game actor.job actor.live actor.machines actor.run actor.service actor.worker data.store data.pgn ui.saver)
+  (import std.core std.collections std.actor std.fs std.regex std.time std.ui common.core.text
+    domain.adjudicate domain.clock domain.record domain.spsa actor.engine actor.game actor.job actor.library actor.live actor.machines actor.run actor.service actor.worker data.store data.pgn ui.saver)
   (export session-state start-session! session-tick! end-session! handle!
     form-ref form-set! start-run! resume-run! stop-run! open-run! back-to-run! delete-run! export-games! game-pgn download-game!
     own-options shared-options add-engines! entrant entrant-ref entrant-set! remove-entrant! make-first!
@@ -18,7 +18,7 @@
     test-values!
     hosted? access-role admin-unlocked? named-admin? admin-page? open-admin! close-admin! admin-sign-in! admin-sign-out! ask-access! sign-in-admin! switching? switch-now!
     refresh-people! set-person! person-limit-set! people-rows audit-rows set-private!
-    load-books! upload-book! remove-book! book-rows sees-all? run-owner playing-row
+    load-books! upload-book! upload-file! cancel-book-upload! uploading? remove-book! book-rows books-in-db? book-choice sees-all? run-owner playing-row
     compute-ref compute-set! owner-of refresh-everyone! open-everyone! everyone-rows everyone-id slots-of board-key run-kind-of
     database-ref database-set! switch-database! set-downloads! read-facts!
     add-machine! remove-machine! check-machines! machine-text games-away)
@@ -217,6 +217,12 @@
         ;; problem and notice are passing messages, shown until the time in
         ;; message-ends; failure is why a run ended, shown until the next action.
         'problem #f 'notice #f 'message-ends 0 'failure #f
+        ;; The upload of a book to the database (upload-file!), or #f: a hash
+        ;; of name, path, size, db, kind (the form it is for, or #f), pid, ref,
+        ;; part (how much is stored, 0 to 1, or #f while the file is read),
+        ;; stopping, and problem, why it failed. And how much of its book the
+        ;; run that is starting has copied from there, as (done . total), or #f.
+        'upload #f 'fetching #f
         ;; compute is as new-compute.
         'compute new-compute
         ;; database is as store-limits; facts has runs, games, moves and size, or
@@ -326,7 +332,7 @@
           (ui:set! s 'access (service-call 'access)))))
 
     ;; A watcher's page signs in as an admin, with their name and password,
-    ;; and goes home, where Compute, Database and Users are open to them.
+    ;; and goes home, where Compute, Data source and Users are open to them.
     (defun sign-in-admin! (s name password)
       (ui:set! s 'admin-problem #f)
       (let ((r (catch (cons 'ok (service-call 'admin-sign-in name password)))))
@@ -454,9 +460,10 @@
           (when (ui:get s 'job) (error "stop the run being played first: it is saved where it started"))
           (unless (equal? path (ui:get s 'db))
             (unless (or (store-mongo? path) (equal? path "duckdb") (store-ours? path)) (error (string-append path " is another program's database")))
+            (when (uploading? s) (error "wait for the book being uploaded, or cancel it"))
             (let ((now (service-call 'switch path copy)))
               (store-changed! s now)
-              (tell! s 'notice (string-append "Runs are kept in " (store-describe now) " from now on")))))))
+              (tell! s 'notice (string-append "The data source is now " (store-describe now))))))))
 
     ;; The service keeps runs somewhere else now: show what is there.
     ;; What is being switched to, while a switch is under way: (path copy?).
@@ -467,6 +474,8 @@
       (ui:set! s 'runs '())
       (clear-boards! s)
       (ui:set! s 'db path)
+      ;; The books are another data source's now.
+      (for-each (lambda (kind) (form-set! s kind 'book "")) kinds)
       (catch (load-own! s))
       (catch (read-facts! s)))
 
@@ -561,6 +570,55 @@
           (let ((n (service-call 'book-add name text)))
             (load-books! s)
             (tell! s 'notice (string-append "Added " name ", with " (number->string n) " openings"))))))
+
+    ;; Whether books come from MongoDB, the data source, and not from files.
+    (defun books-in-db? (s) (store-mongo? (ui:get s 'db)))
+
+    (defun uploading? (s) (let ((u (ui:get s 'upload))) (and u (not (hash-map-ref u 'problem)) #t)))
+
+    ;; Upload the book in a file of this machine to the database, whatever its
+    ;; size, while the page carries on; then choose it on the form of `kind`,
+    ;; if given. Not on the hosted site, where nobody names a path.
+    (defun upload-file! (s path kind)
+      (guarded! s
+        (lambda ()
+          (when (or (hosted? s) (not (books-in-db? s))) (error "books are uploaded to a database, from your own machine"))
+          (when (uploading? s) (error "a book is being uploaded already"))
+          (let ((pid (start-upload! (ui:get s 'db) path)))
+            (ui:set! s 'upload
+              (hash-map 'name (file-name path) 'path path 'size (size-of path) 'db (ui:get s 'db) 'kind kind
+                'pid pid 'ref (monitor pid) 'part #f 'stopping #f 'problem #f))))))
+
+    (defun upload-set! (s key v) (ui:update! s 'upload (lambda (u) (hash-map-assoc u key v))))
+
+    (defun cancel-book-upload! (s)
+      (when (uploading? s)
+        (cancel-upload! (hash-map-ref (ui:get s 'upload) 'pid))
+        (upload-set! s 'stopping #t)))
+
+    ;; What the upload says (actor/library.eta).
+    (defun upload-event! (s pid what args)
+      (let ((u (ui:get s 'upload)))
+        (when (and (uploading? s) (equal? pid (hash-map-ref u 'pid)))
+          (case what
+            ((sending) (upload-set! s 'part (/ (* 1.0 (car args)) (max 1 (cadr args)))))
+            ((cancelled) (ui:set! s 'upload #f) (tell! s 'notice "Upload cancelled; nothing was added"))
+            ((failed) (upload-set! s 'problem (car args)))
+            ((done)
+             (let ((name (car args)) (kind (hash-map-ref u 'kind)))
+               (ui:set! s 'upload #f)
+               (load-books! s)
+               (when kind (form-set! s kind 'book name))
+               (tell! s 'notice (if (caddr args) (string-append "Uploaded " name) (string-append name " was in the database already")))))
+            (else #f)))))
+
+    ;; A form's book as the list of the data source's has it: by name. A run
+    ;; has the path its book was played from. On your own machine that may be
+    ;; a file that never was in the data source: then the path itself.
+    (defun book-choice (s book)
+      (if (or (string=? book "") (hosted? s) (regex:search "[/\\\\]books-cache[/\\\\][0-9a-f]{16}[/\\\\][^/\\\\]+$" book))
+        (if (string=? book "") "" (file-name book))
+        book))
 
     (defun remove-book! (s name)
       (guarded! s (lambda () (service-call 'book-remove name) (load-books! s) (tell! s 'notice (string-append "Removed " name)))))
@@ -924,7 +982,7 @@
         (ui:set! s 'database (with-store s store-limits))
         (ui:set! s 'downloads (with-store s (lambda (conn) (store-setting conn "downloads" (default-downloads)))))
         (unless (hosted? s) (check-machines! s))
-        (when (hosted? s) (load-books! s))
+        (when (or (hosted? s) (books-in-db? s)) (load-books! s))
         (keep-within! s))
       (refresh-runs! s)
       (for-each
@@ -1016,6 +1074,7 @@
     (defun finish-job! (s)
       (let ((job (ui:get s 'job)) (kind (job-kind s)) (view (job-view s)) (aside (ui:get s 'aside)))
         (unfollow-run! s)
+        (ui:set! s 'fetching #f)
         (ui:set! s 'job #f)
         (ui:set! s 'view-job #f)
         (ui:set! s 'aside #f)
@@ -1081,8 +1140,12 @@
           ((replay) (apply show-replay! s (cdr m)))
           ((run-event) (run-event! s (cadr m) (caddr m) (list-ref m 3)))
           ((access-changed) (access-changed! s))
+          ((upload) (upload-event! s (cadr m) (caddr m) (drop 3 m)))
           ((store-changed) (store-changed! s (cadr m)))
-          ((DOWN) (when (equal? (cadr m) (ui:get s 'service-ref)) (service-lost! s)))
+          ((DOWN)
+           (when (equal? (cadr m) (ui:get s 'service-ref)) (service-lost! s))
+           (when (and (uploading? s) (equal? (cadr m) (hash-map-ref (ui:get s 'upload) 'ref)))
+             (upload-set! s 'problem "it stopped unexpectedly")))
           (else #f))))
 
     ;; Something has happened to a run this page follows.
@@ -1118,7 +1181,9 @@
           (case what
             ((live) (show-game! s (cadr m) (caddr m) (list-ref m 3)))
             ((live-over) (end-game! s (cadr m) (caddr m) (drop 3 m)))
+            ((job-fetching) (ui:set! s 'fetching (cons (cadr m) (caddr m))))
             ((job-started)
+             (ui:set! s 'fetching #f)
              (show-run! s 'view-job (cadr m) (caddr m))
              (update-view! s 'view-job (lambda (v) (hash-map-assoc (hash-map-assoc v 'status "running") 'stale #t)))
              (catch (refresh-runs! s)))
@@ -1165,7 +1230,9 @@
     ;; The last page has closed: stop the run and wait until it is saved.
     (defun end-session! (s)
       (stop-run! s)
+      ;; What is stored of a book being uploaded is taken out again.
+      (cancel-book-upload! s)
       (let loop ((end (+ (time:monotonic-ms) 30000)))
-        (when (and (ui:get s 'job) (< (time:monotonic-ms) end))
+        (when (and (or (ui:get s 'job) (uploading? s)) (< (time:monotonic-ms) end))
           (let ((m (receive-after 500))) (when m (handle! s m)))
           (loop end))))))

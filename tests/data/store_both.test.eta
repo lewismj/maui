@@ -95,4 +95,28 @@
                 (store-close! d)
                 (drop! "maui_import_test")))))))
 
-    (print-tap (run (make-group "store-both" (list test-same test-import))))))
+    ;; A book in several parts; one stopped on the way leaves nothing behind.
+    (define test-books
+      (make-test "a book is stored in parts, and one that fails part way leaves nothing"
+        (lambda ()
+          (if (not reachable?)
+            (assert-true #t)
+            (begin
+              (drop! "maui_books_store_test")
+              (let* ((m (store-open "mongodb:maui_books_store_test")) (text (string-append (let grow ((t "abcde")) (if (< (string-length t) 4500000) (grow (string-append t t)) (substring t 0 4500000))) "end")) (seen '())
+                     (raw (lambda () (mongo:with-client (mongo-uri) (lambda (c) (mongo:count (mongo:collection c "maui_books_store_test" "books") '()))))))
+                (assert-true (pair? (catch (store-book-add! m "a.epd" text 4500003 1 "sha" (lambda (done total) (when (> done 2000000) (error "the network went away")))))))
+                (assert-equal 0 (raw))
+                (assert-equal '() (store-books m))
+                (store-book-add! m "a.epd" text 4500003 1 "sha" (lambda (done total) (set! seen (cons done seen))))
+                (assert-equal '(4500003 4000000 2000000 0) seen)
+                (assert-equal 3 (store-book-parts m "a.epd"))
+                (assert-equal text (string-append (store-book-part m "a.epd" 0) (store-book-part m "a.epd" 1) (store-book-part m "a.epd" 2)))
+                (assert-true (pair? (catch (store-book-add! m "a.epd" "other" 5 1 "sha2"))) "not over another")
+                (assert-equal '(("a.epd" 4500003 1 "sha")) (store-books m))
+                (store-book-remove! m "a.epd")
+                (assert-equal 0 (raw))
+                (store-close! m)
+                (drop! "maui_books_store_test")))))))
+
+    (print-tap (run (make-group "store-both" (list test-same test-import test-books))))))

@@ -1,0 +1,53 @@
+;;; ui/upload.eta -- Uploading an opening book to the database, on the form of
+;;; a run and on the Books page: the button, and how the upload is going or
+;;; why it failed.
+
+(module ui.upload
+  (import std.core std.collections std.ui common.core.text data.store maui.ui ui.picker ui.session)
+  (export upload-button upload-status size-text count-text)
+  (begin
+
+    (defun size-text (bytes)
+      (cond ((< bytes 1024) (string-append (number->string bytes) " B"))
+        ((< bytes (* 1024 1024)) (string-append (number->string (exact (round (/ bytes 1024)))) " KB"))
+        (else (string-append (fixed (/ bytes 1048576.0) 1) " MB"))))
+
+    ;; 2632036 as "2,632,036".
+    (defun count-text (n)
+      (if (< n 1000)
+        (number->string n)
+        (let ((rest (number->string (+ 1000 (modulo n 1000))))) (string-append (count-text (exact (floor (/ n 1000)))) "," (substring rest 1 4)))))
+
+    ;; `kind` is the form to choose the book on when it is there, or #f.
+    (defun upload-button (s kind)
+      (if (uploading? s)
+        #f
+        (ui:button "Upload file..."
+          'on-click (lambda (ev)
+                      (open-picker! s "Upload an opening book" 'book ""
+                        (lambda (path) (upload-file! s path kind)))
+                      (picker-note! s
+                        (string-append "Click an EPD or PGN file to store it in " (store-describe (ui:get s 'db)) (if kind " and use it for this run." ".")))))))
+
+    ;; The upload under way, or why the last one failed until that is
+    ;; dismissed; else #f.
+    (defun upload-status (s)
+      (let ((u (ui:get s 'upload)))
+        (cond
+          ((not u) #f)
+          ((hash-map-ref u 'problem)
+           (ui:column 'flex 0
+             (ui:text (string-append "Upload of " (hash-map-ref u 'name) " failed: " (hash-map-ref u 'problem) ". Nothing was added.") 'tone "critical")
+             (ui:row 'flex 0
+               (ui:button "Try again" 'on-click (lambda (ev) (upload-file! s (hash-map-ref u 'path) (hash-map-ref u 'kind))))
+               (ui:button "Dismiss" 'on-click (lambda (ev) (ui:set! s 'upload #f))))))
+          (else
+            (let ((part (hash-map-ref u 'part)) (size (hash-map-ref u 'size)) (label (string-append "Uploading " (hash-map-ref u 'name))))
+              (ui:column 'flex 0
+                (cond
+                  ((hash-map-ref u 'stopping) (ui:progress label 'detail "Cancelling"))
+                  (part
+                    (ui:progress label 'value part
+                      'detail (string-append (size-text (exact (round (* part size)))) " of " (size-text size))))
+                  (else (ui:progress label 'detail (string-append "Reading and checking " (size-text size)))))
+                (if (hash-map-ref u 'stopping) #f (ui:button "Cancel upload" 'on-click (lambda (ev) (cancel-book-upload! s))))))))))))

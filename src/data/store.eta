@@ -1,7 +1,8 @@
 ;;; data/store.eta -- Runs, games and moves in one DuckDB file, or in
 ;;; MongoDB (data/mongo_store.eta): `store-open` takes a file's path, or
 ;;; "mongodb" or "mongodb:NAME" for database NAME (default maui) at
-;;; MAUI_MONGO_URI. Either answers every operation the same way.
+;;; MAUI_MONGO_URI. Either answers every operation the same way, but for
+;;; opening books, which only MongoDB keeps: beside a file they are files.
 ;;;
 ;;; A pair is written in one transaction when it finishes, with a row in pairs;
 ;;; in a match each game is, and the second brings that row. So a crash loses
@@ -23,6 +24,7 @@
     store-setting store-set-setting! store-limits store-limit! store-facts store-ours?
     store-games store-game store-moves store-engine-stats store-find-games store-version
     store-people store-person store-ask-access! store-set-person! store-audit! store-audit
+    store-books store-book-add! store-book-parts store-book-part store-book-remove!
     store-mongo? store-mongo-name store-kind store-describe store-import-to-mongo!)
   (begin
 
@@ -182,6 +184,12 @@
     (defun store-set-person! (conn . args) (store-do conn 'set-person args))
     (defun store-audit! (conn . args) (store-do conn 'audit! args))
     (defun store-audit (conn . args) (store-do conn 'audit args))
+    ;; MongoDB's only (data/mongo_store.eta).
+    (defun store-books (conn . args) (store-do conn 'books args))
+    (defun store-book-add! (conn . args) (store-do conn 'book-add args))
+    (defun store-book-parts (conn . args) (store-do conn 'book-parts args))
+    (defun store-book-part (conn . args) (store-do conn 'book-part args))
+    (defun store-book-remove! (conn . args) (store-do conn 'book-remove args))
 
     ;; --- limits --------------------------------------------------------
 

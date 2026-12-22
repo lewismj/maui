@@ -52,7 +52,7 @@
         (key (--key) string "maui.key" ((help . "file with the pass phrase shared with workers")))
         (engines (--engines) string #f ((help . "worker: the folder of engines it may run")))
         (listen (--listen) string "127.0.0.1:9100" ((help . "worker: where to wait for Maui")))
-        (db (--db) string "" ((help . "where runs are kept: a DuckDB file, or mongodb[:NAME] (at MAUI_MONGO_URI); default: the Database page's choice, else maui.duckdb")))
+        (db (--db) string "" ((help . "the data source: a DuckDB file, or mongodb[:NAME] (at MAUI_MONGO_URI); default: the Data source page's choice, else maui.duckdb")))
         (port (--port) int 0 ((help . "serve: the port on 127.0.0.1; 0 for one remembered for the app")))
         (user-header (--user-header) string "" ((help . "serve: the header in which a proxy names the signed-in person")))
         (sign-in-url (--sign-in-url) string "" ((help . "serve: where watchers go to sign in, e.g. https://maui.example.org/")))
@@ -332,7 +332,7 @@
         ((string=? job "runs") (list-runs conn))
         (else (export-games conn (chosen-run conn jobs #f) opts))))
 
-    ;; Where runs are kept: --db, else the choice the Database page last made
+    ;; The data source: --db, else the choice the Data source page last made
     ;; (maui.store beside the admins file), else maui.duckdb there.
     (defun db-of (opts)
       (let* ((given (args:get opts 'db)) (home (folder-of (full-path (args:get opts 'admins))))

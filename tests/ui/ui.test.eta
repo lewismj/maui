@@ -3,10 +3,12 @@
 
 (module maui.ui.tests
   (import std.test std.core std.collections std.fs std.os std.process std.regex std.time std.ui
-    domain.record data.store actor.service ui.session ui.shell ui.picker ui.saver)
+    std.digest db.mongodb data.mongo_store domain.record data.store actor.service ui.session ui.shell ui.picker ui.saver)
   (begin
 
-    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
+    ;; Its own folder: the tests of the service each keep a maui.store there,
+    ;; and may run at the same time.
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake-ui")))
     (define on-windows? (if (os:getenv "SystemRoot") #t #f))
 
     ;; The fake engine as a program of its own.
@@ -38,7 +40,7 @@
     (defun renders? (s)
       (every?
         (lambda (page) (ui:set! s 'page page) (pair? (ui:render (maui-view s))))
-        '("home" "sprt" "spsa" "match" "compute" "everyone" "database")))
+        '("home" "sprt" "spsa" "match" "compute" "everyone" "database" "books")))
 
     ;; The first element of a type on the page, as it is sent (and with this
     ;; label, if one is given): its props, and what the page does when one of
@@ -446,6 +448,71 @@
             (switch-database! s first) (switch-now! s)
             (assert-equal 1 (database-ref s 'threads))))))
 
+    ;; With MongoDB as the data source on your own machine, a book is added
+    ;; from its file and chosen by name, and its run is carried on even when
+    ;; the copy it was played from has gone.
+    (define test-books-mongo
+      (make-test "with MongoDB, a book is added from a file, chosen by name, and played"
+        (lambda ()
+          (if (not (eq? #t (catch (mongo:with-client (mongo-uri) (lambda (c) (mongo:ping c)) '((server-selection-timeout-ms . 1500))))))
+            (begin (display "  (no MongoDB here: not tried)\n") (assert-true #t))
+            (let* ((drop! (lambda () (mongo:with-client (mongo-uri) (lambda (c) (mongo:command c "maui_ui_test" '(("dropDatabase" . 1)))))))
+                   (s (fresh)) (first (ui:get s 'db)) (file (fs:path-normalize (fs:path-join (current-directory) "tests" "data" "endings.pgn")))
+                   (choices (lambda () (ui:set! s 'page "match") (map car (hash-map-ref (car (element s "select" "Opening book")) "options")))))
+              (drop!)
+              (form-set! s "match" 'book file)
+              (switch-database! s "mongodb:maui_ui_test") (switch-now! s)
+              (assert-false (ui:get s 'problem))
+              (assert-equal "" (form-ref s "match" 'book) "another data source, other books")
+              (assert-true (renders? s))
+              (upload-file! s file "match")
+              (assert-true (uploading? s))
+              (assert-true (renders? s) "while it is uploaded")
+              (assert-true (tick-until s (lambda () (not (ui:get s 'upload)))) "it is uploaded")
+              (assert-equal "endings.pgn" (form-ref s "match" 'book) "and chosen")
+              (assert-equal '("" "endings.pgn") (choices) "the form lists it")
+              ;; Failures say why, stay until dismissed, and add nothing.
+              (let ((fails (lambda (path why)
+                             (upload-file! s path "match")
+                             (assert-true (tick-until s (lambda () (not (uploading? s)))))
+                             (assert-true (regex:search why (or (hash-map-ref (or (ui:get s 'upload) (hash-map 'problem #f)) 'problem) "")) why)
+                             (assert-true (renders? s))
+                             (assert-equal '("endings.pgn") (map car (book-rows s)))))
+                    (twin (fs:path-join dir "twin")))
+                (fails launcher "ending .epd or .pgn")
+                (unless (file-exists? twin) (fs:make-directory twin))
+                (let ((p (open-output-file (fs:path-join twin "endings.pgn")))) (write-string "[Event \"x\"]\n\n1. e4 *\n" p) (close-port p))
+                (fails (fs:path-join twin "endings.pgn") "a different book called"))
+              (upload-file! s file "match")
+              (assert-true (tick-until s (lambda () (not (ui:get s 'upload)))) "the same book again is no failure")
+              (upload-file! s (fs:path-join (current-directory) "tests" "data" "endings.pgn") #f)
+              (cancel-book-upload! s)
+              (assert-true (tick-until s (lambda () (not (ui:get s 'upload)))) "cancelled or done, it ends")
+              (assert-equal file (book-choice s file) "a file of one's own stays a file")
+              (add-engines! s (list launcher launcher))
+              (fill! s "match" 'book "endings.pgn" 'games "200" 'tc "20+1" 'at-once 2)
+              (start-run! s "match")
+              (assert-true (tick-until s (lambda () (and (job-view s) (> (assoc-ref 'games (view-ref (job-view s) 'summary)) 0)))) "it plays")
+              (stop-run! s)
+              (assert-true (tick-until s (idle? s)))
+              (assert-false (or (ui:get s 'problem) (ui:get s 'failure)))
+              (let ((path (form-ref s "match" 'book)))
+                (assert-equal "endings.pgn" (book-choice s path) "the form shows it by name")
+                (assert-equal (digest:sha256-file file) (digest:sha256-file path))
+                (fs:delete-file path)
+                (resume-run! s "match")
+                (assert-true (tick-until s (lambda () (or (job-view s) (ui:get s 'failure)))))
+                (assert-false (ui:get s 'failure) "its copy was made again")
+                (assert-true (file-exists? path))
+                (stop-run! s)
+                (assert-true (tick-until s (idle? s))))
+              (remove-book! s "endings.pgn")
+              (assert-equal '() (book-rows s))
+              (assert-true (renders? s))
+              (switch-database! s first) (switch-now! s)
+              (assert-equal first (ui:get s 'db))
+              (drop!))))))
+
     ;; Another match, with the first one opened while it plays.
     (defun beside (s id)
       (let ((found (lambda () (view-ref (view-of s "match") 'found))) (text? (lambda (part text) (regex:search part text))))
@@ -478,5 +545,5 @@
           (assert-equal (list now "stopped") (list (view-ref (view-of s "match") 'id) (view-ref (view-of s "match") 'status)))
           (assert-true (renders? s)))))
 
-    (define suite (make-group "ui" (list test-picker test-mistakes test-sprt test-spsa test-match test-compute test-database)))
+    (define suite (make-group "ui" (list test-picker test-mistakes test-sprt test-spsa test-match test-compute test-database test-books-mongo)))
     (print-tap (run suite))))

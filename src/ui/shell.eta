@@ -1,5 +1,5 @@
 ;;; ui/shell.eta -- Maui's window: a home screen with a card for SPRT, SPSA,
-;;; matches, Compute and Database. Opening one shows its page, with a way back home.
+;;; matches, Compute and Data source. Opening one shows its page, with a way back home.
 
 (module ui.shell
   (import std.core std.collections std.ui common.core.text actor.run actor.service ui.session ui.setup ui.games ui.results ui.picker ui.saver ui.compute ui.database ui.everyone ui.people ui.books)
@@ -24,8 +24,8 @@
         (list "everyone" "Everyone"
           "Everyone's runs: those playing, waiting and finished, and how each is going."
           "network")
-        (list "database" "Database"
-          "Where runs are kept, how much memory and how many threads that may use, and where downloads go."
+        (list "database" "Data source"
+          "The DuckDB file or MongoDB database Maui works from, what it may use of the machine, and where downloads go."
           "database")
         (list "people" "Users"
           "Who may use this site: answer requests, let people in, turn them off, set their limits, and see what admins did."

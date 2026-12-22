@@ -1,0 +1,85 @@
+;;; actor/library.eta -- Moving opening books into MongoDB and out of it. A
+;;; book may be hundreds of MB, so each move is done by an actor other than
+;;; the page's and the service's, with a connection of its own, and says how
+;;; far it is.
+;;;
+;;; An upload tells the actor that started it, as ('upload pid what ...):
+;;;   ('reading)                    the file is being read and checked
+;;;   ('sending done total)         so many of its characters are stored
+;;;   ('done name openings new?)    it is in the database; new? is #f if the
+;;;                                 same book was there already
+;;;   ('failed text)                nothing was added, and why
+;;;   ('cancelled)                  nothing was added, as asked
+
+(module actor.library
+  (import std.core std.collections std.actor std.digest std.fs std.time common.core.text data.books data.store)
+  (export start-upload! cancel-upload! fetch-book!)
+  (begin
+
+    ;; Upload the book in the file at `path` to the MongoDB store `db`.
+    ;; Returns the actor doing it.
+    (defun start-upload! (db path)
+      (let ((owner (self)))
+        (spawn
+          (lambda ()
+            (let* ((tell (lambda what (send owner (append (list 'upload (self)) what))))
+                   (cancelled (vector #f))
+                   (check! (lambda () (when (eq? 'cancel (receive-after 0)) (vector-set! cancelled 0 #t) (error "cancelled"))))
+                   (r (catch (cons 'ok (upload! db path tell check!)))))
+              (cond ((and (pair? r) (eq? 'ok (car r))) (apply tell 'done (cdr r)))
+                ((vector-ref cancelled 0) (tell 'cancelled))
+                (else (tell 'failed (error-text r)))))))))
+
+    (defun cancel-upload! (pid) (send pid 'cancel))
+
+    (defun with-store-at (db f)
+      (let* ((conn (store-open db)) (r (catch (cons 'ok (f conn)))))
+        (store-close! conn)
+        (if (and (pair? r) (eq? 'ok (car r))) (cdr r) (raise r))))
+
+    ;; (name openings new?)
+    (defun upload! (db path tell check!)
+      (tell 'reading)
+      (let ((name (last-part path)))
+        (with-store-at db
+          (lambda (conn)
+            (let ((same (assoc name (store-books conn))))
+              (cond
+                ((not same)
+                 (let ((b (book-read path)))
+                   (check!)
+                   (store-book-add! conn name (car b) (cadr b) (caddr b) (list-ref b 3)
+                     (lambda (done total) (tell 'sending done total) (check!)))
+                   (list name (caddr b) #t)))
+                ((string=? (list-ref same 3) (digest:sha256-file path)) (list name (caddr same) #f))
+                (else (error (string-append "a different book called " name " is in the database already. Rename the file, or remove that book on the Books page")))))))))
+
+    ;; One copy at a time: two runs that start with the same book would
+    ;; otherwise write the same file.
+    (define turn 'maui-book-fetch)
+    (defun with-turn (check! f)
+      (let wait ()
+        (unless (and (not (whereis turn)) (eq? 'ok (catch (begin (register turn (self)) 'ok))))
+          (check!)
+          (time:sleep-ms 100)
+          (wait)))
+      (let ((r (catch (cons 'ok (f)))))
+        (catch (unregister turn))
+        (if (and (pair? r) (eq? 'ok (car r))) (cdr r) (raise r))))
+
+    ;; Make sure book `name` of store `db` is in the cache at `dir`. (tell done
+    ;; total) is called as its parts come, and may raise to stop it.
+    (defun fetch-book! (db dir name sha256 check! tell)
+      (with-turn check!
+        (lambda ()
+          (book-cache! dir name sha256
+            (lambda (port)
+              (with-store-at db
+                (lambda (conn)
+                  (let ((total (store-book-parts conn name)))
+                    (let loop ((part 0))
+                      (check!)
+                      (tell part total)
+                      (when (< part total)
+                        (write-string (store-book-part conn name part) port)
+                        (loop (+ part 1))))))))))))))

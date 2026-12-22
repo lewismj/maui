@@ -11,6 +11,11 @@
 ;;;                            (or its first game, then the second added), so
 ;;;                            it is never half saved and never saved twice.
 ;;;   users                    people who asked to use the hosted site
+;;;   books                    opening books: {name, part -1, size, positions,
+;;;                            sha256}, and the text as {name, part, text} for
+;;;                            parts 0, 1, ..., since a document holds 16 MB at
+;;;                            most. A DuckDB store has none: its books are
+;;;                            files (data/books.eta)
 ;;;   configuration            settings {name, value}; the run counter; audit
 ;;;                            entries {kind "audit", happened, ...}
 ;;;
@@ -135,6 +140,52 @@
     (defun audit (conn n)
       (map (lambda (d) (map (lambda (k) (cons (string->symbol k) (ref d k ""))) '("happened" "person" "what" "detail")))
         (mongo:find (coll conn "configuration") (doc "kind" "audit") (list '(sort . (("happened" . -1))) (cons 'limit n)))))
+
+    ;; --- opening books -------------------------------------------------
+
+    ;; Characters in a part: at most 4 bytes each, so well within 16 MB.
+    (define part-size 2000000)
+
+    ;; ((name size positions sha256) ...), by name.
+    (defun books (conn)
+      (map (lambda (d) (list (ref d "name") (ref d "size") (ref d "positions") (ref d "sha256")))
+        (mongo:find (coll conn "books") (doc "part" -1) '((sort . (("name" . 1)))))))
+
+    ;; The document about the book is written last, and removed first: a book
+    ;; is listed only while all of its text is there. (tell done total), if
+    ;; given, is called as parts are stored, with counts of characters; it may
+    ;; raise to stop. If anything fails, what was stored is taken out again.
+    (defun book-add! (conn name text size positions sha256 . tell)
+      (let ((c (coll conn "books")) (n (string-length text)) (tell (if (pair? tell) (car tell) (lambda (done total) #f))))
+        (when (mongo:find-one c (doc "name" name "part" -1)) (error (string-append "there is a book " name " already: remove it first")))
+        (mongo:delete-many! c (doc "name" name))
+        (let ((r (catch
+                   (begin
+                     (let loop ((from 0) (part 0))
+                       (tell (min from n) n)
+                       (when (< from n)
+                         (mongo:insert-one! c (doc "name" name "part" part "text" (substring text from (min n (+ from part-size)))))
+                         (loop (+ from part-size) (+ part 1))))
+                     (unless (= (book-parts conn name) (exact (ceiling (/ n part-size)))) (error (string-append name " was being uploaded twice at once")))
+                     (mongo:insert-one! c (doc "name" name "part" -1 "size" size "positions" positions "sha256" sha256 "added" (now-text)))
+                     'stored))))
+          (unless (eq? r 'stored)
+            (catch (mongo:delete-many! c (doc "name" name)))
+            (raise r)))
+        positions))
+
+    ;; How many parts a book's text is in, and one of them.
+    (defun book-parts (conn name) (mongo:count (coll conn "books") (doc "name" name "part" (doc "$gte" 0))))
+    (defun book-part (conn name part)
+      (let ((d (mongo:find-one (coll conn "books") (doc "name" name "part" part))))
+        (unless d (error (string-append "book " name " is no longer in the database")))
+        (ref d "text")))
+
+    (defun book-remove! (conn name)
+      (let ((c (coll conn "books")))
+        (when (= 0 (mongo:delete-one! c (doc "name" name "part" -1))) (error (string-append "there is no book " name)))
+        (mongo:delete-many! c (doc "name" name))
+        #t))
 
     ;; --- runs ----------------------------------------------------------
 
@@ -392,7 +443,8 @@
         (cons 'limits limits) (cons 'limit limit!) (cons 'facts facts) (cons 'games games)
         (cons 'game game) (cons 'moves moves) (cons 'engine-stats engine-stats)
         (cons 'find-games find-games) (cons 'people people) (cons 'person person)
-        (cons 'ask-access ask-access!) (cons 'set-person set-person!) (cons 'audit! audit!) (cons 'audit audit)))
+        (cons 'ask-access ask-access!) (cons 'set-person set-person!) (cons 'audit! audit!) (cons 'audit audit)
+        (cons 'books books) (cons 'book-add book-add!) (cons 'book-parts book-parts) (cons 'book-part book-part) (cons 'book-remove book-remove!)))
 
     ;; --- from a DuckDB file --------------------------------------------
 

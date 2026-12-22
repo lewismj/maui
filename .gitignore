@@ -32,7 +32,10 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# Admins (password hashes) and the Database page's choice: this machine's
+# Opening books from MongoDB, as files to play from
+/books-cache/
+
+# Admins (password hashes) and the Data source page's choice: this machine's
 maui.admins
 maui.store
 initial-admin-password

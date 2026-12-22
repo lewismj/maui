@@ -3,11 +3,13 @@
 ;;; buttons were not there: hiding a button is not the check.
 
 (module maui.access.tests
-  (import std.test std.core std.collections std.actor std.fs std.io std.os std.process std.regex std.time
+  (import std.test std.core std.collections std.actor std.digest std.fs std.io std.os std.process std.regex std.time
     std.ui common.core.text domain.adjudicate actor.access actor.engine actor.service data.store data.mongo_store db.mongodb ui.session ui.shell)
   (begin
 
-    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
+    ;; Its own folder: the tests of the service each keep a maui.store there,
+    ;; and may run at the same time.
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake-access")))
     (define db (fs:path-join dir "access.duckdb"))
     (define admins (fs:path-join dir "access.admins"))
     (define conn (store-remote))
@@ -308,6 +310,62 @@
             (assert-true (ok? (call root 'book-remove "two.epd")))
             (assert-equal '() (value (call bob 'books)))))))
 
+    ;; The same with MongoDB as the data source: books are in its books
+    ;; collection, one put in the books folder by hand is taken in, and runs
+    ;; play from a copy in the cache.
+    (define test-books-mongo
+      (make-test "with MongoDB, books are kept in its collection, and a run plays one from there"
+        (lambda ()
+          (fresh!)
+          (if (not (eq? #t (catch (mongo:with-client (mongo-uri) (lambda (c) (mongo:ping c)) '((server-selection-timeout-ms . 1500))))))
+            (begin (display "  (no MongoDB here: not tried)\n") (assert-true #t))
+            (let* ((drop! (lambda () (mongo:with-client (mongo-uri) (lambda (c) (mongo:command c "maui_books_test" '(("dropDatabase" . 1)))))))
+                   (books (fs:path-join dir "books"))
+                   (write! (lambda (name text)
+                             (let ((p (open-output-file (fs:path-join books name)))) (write-string text p) (close-port p))))
+                   (start "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1\r\n")
+                   (other "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1\n")
+                   (names (lambda (p) (map (lambda (b) (list (car b) (caddr b))) (value (call p 'books)))))
+                   (spec (lambda (book) (list '(kind . "match") '(id . #f)
+                                          (cons 'config (map (lambda (x) (if (eq? (car x) 'book) (cons 'book book) x)) (config #f)))
+                                          '(machines . ()) '(key-path . "k")))))
+              (drop!)
+              (unless (file-exists? books) (fs:make-directory books))
+              (for-each (lambda (f) (remove! (fs:path-join books f))) (fs:list-directory books))
+              (store-set-person! conn "bob" "approved" "root")
+              (let ((bob (page "bob")) (root (page "root")))
+                (call root 'admin-login "correct horse battery")
+                (assert-true (ok? (call root 'switch "mongodb:maui_books_test" #t)))
+                (assert-equal '() (names bob))
+                (assert-true (refused? (call bob 'book-add "one.epd" start)) "only admins add books")
+                (assert-equal 1 (value (call root 'book-add "one.epd" start)))
+                (assert-true (refused? (call root 'book-add "one.epd" other)) "not over a book of that name")
+                (assert-true (refused? (call root 'book-add "bad.epd" "hello")) "not what is no book")
+                (assert-true (refused? (call root 'book-add "../up.epd" start)) "not outside the folder")
+                (assert-true (refused? (store root 'book-part "one.epd" 0)) "nor reaches the collection itself")
+                (assert-equal '() (fs:list-directory books) "it is not a file in the books folder")
+                (write! "hand.epd" (string-append start other))
+                (write! "junk.epd" "hello")
+                (assert-equal '(("hand.epd" 2) ("one.epd" 1)) (names bob) "one copied by hand is taken in, and what is no book is not")
+                (assert-true (refused? (call bob 'start (spec (fs:path-join dir "access.cmd")))) "not a path")
+                (assert-true (refused? (call bob 'start (spec "none.epd"))) "not a book that is not there")
+                (let ((ticket (value (call bob 'start (spec "one.epd")))))
+                  (assert-true (wait-for 30 (lambda () (let ((p (value (call bob 'playing)))) (and (pair? p) (assoc-ref 'id (car p)))))) "it plays")
+                  (let* ((id (assoc-ref 'id (car (value (call bob 'playing)))))
+                         (path (assoc-ref 'book (assoc-ref 'config (value (store bob 'run id))))))
+                    (assert-equal (digest:sha256 start) (digest:sha256-file path) "from a copy that is the same to the byte")
+                    (call bob 'stop ticket)
+                    (assert-true (wait-for 60 (lambda () (null? (value (call bob 'playing))))))))
+                (assert-true (refused? (call bob 'book-remove "hand.epd")))
+                (assert-true (ok? (call root 'book-remove "hand.epd")))
+                (assert-true (ok? (call root 'book-remove "one.epd")))
+                (assert-true (refused? (call root 'book-remove "one.epd")))
+                (assert-equal '() (names bob) "one removed does not come back from the folder")
+                (assert-true (ok? (call root 'switch "duckdb" #f)))
+                (for-each (lambda (f) (remove! (fs:path-join books f))) (fs:list-directory books))
+                (remove! (fs:path-join dir "maui.store"))
+                (drop!)))))))
+
     ;; An admin's run pages show everyone's runs: one being played is taken
     ;; up when opened, to stop it, and a stopped one can be resumed.
     (define test-admin-runs
@@ -377,5 +435,5 @@
       (let ((n (string-length text)) (m (string-length part)))
         (let loop ((i 0)) (cond ((> (+ i m) n) #f) ((string=? part (substring text i (+ i m))) #t) (else (loop (+ i 1)))))))
 
-    (print-tap (run (make-group "access" (list test-admins-file test-watchers test-asking test-lockout test-users test-screens test-admin-sign-in test-first-admin test-books test-admin-runs test-switch-store))))
+    (print-tap (run (make-group "access" (list test-admins-file test-watchers test-asking test-lockout test-users test-screens test-admin-sign-in test-first-admin test-books test-books-mongo test-admin-runs test-switch-store))))
     (service-end!)))

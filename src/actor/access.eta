@@ -8,7 +8,7 @@
 ;;; can change: one line each, a name, and a slow hash of their admin
 ;;; password. An admin signs in on the Sign in page with that name and
 ;;; password; one whose GitHub name is the same may also sign in with GitHub,
-;;; and then opening Compute, Database or Users asks for the password, so a
+;;; and then opening Compute, Data source or Users asks for the password, so a
 ;;; stolen GitHub sign-in is not enough. Nobody can make themselves, or
 ;;; anyone else, an admin from the site.
 ;;;

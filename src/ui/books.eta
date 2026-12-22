@@ -1,29 +1,39 @@
-;;; ui/books.eta -- The Books page: the opening books runs may use. Admins
-;;; add them from their own computer, up to 1 MB each (the most a browser
-;;; may send), and remove them; a bigger book is copied into the books
-;;; folder on the server, and shows here the same way.
+;;; ui/books.eta -- The Books page: the opening books runs may use, in the
+;;; data source: MongoDB's books collection, or the books folder beside a
+;;; DuckDB file. Admins add them from their own computer, up to 1 MB each
+;;; (the most a browser may send), and remove them; a bigger book is copied
+;;; into the books folder on the server, and shows here the same way. On your
+;;; own machine with MongoDB, a book of any size is added from its file.
 
 (module ui.books
-  (import std.core std.collections std.ui common.core.text maui.ui ui.session)
+  (import std.core std.collections std.ui common.core.text data.store maui.ui ui.picker ui.session ui.upload)
   (export books-view)
   (begin
 
-    (defun size-text (bytes)
-      (cond ((< bytes 1024) (string-append (number->string bytes) " B"))
-        ((< bytes (* 1024 1024)) (string-append (number->string (exact (round (/ bytes 1024)))) " KB"))
-        (else (string-append (fixed (/ bytes 1048576.0) 1) " MB"))))
+    (defun add-panel (s)
+      (let ((any-size (and (books-in-db? s) (not (hosted? s)))))
+        (ui:panel 'title "Upload a book" 'icon "file-text"
+          (ui:text
+            (string-append "An EPD or PGN file" (if any-size "" " up to 1 MB") ". It is stored in "
+              (if (books-in-db? s) (store-describe (ui:get s 'db)) "the books folder")
+              ", and runs choose it by name."
+              (if any-size "" " Copy a bigger one into the books folder in Maui's data folder."))
+            'muted #t)
+          (if any-size
+            (list (upload-button s #f) (upload-status s))
+            (ui:file-button "Upload file..." 'accept ".epd,.pgn"
+              'on-load (lambda (name text) (upload-book! s name text)))))))
 
-    (defun books-view (s)
+    (defun books-view (s) (if (ui:get s 'picker) (picker-view s) (books-page s)))
+
+    (defun books-page (s)
       (let ((books (book-rows s)))
         (ui:column 'width 760
-          (ui:panel 'title "Add a book" 'icon "file-text"
-            (ui:text "An EPD file, one position a line, or a PGN file of openings, up to 1 MB. Runs then choose it by name. A bigger book is copied into the books folder on the server, beside Maui's database." 'muted #t)
-            (ui:file-button "Choose a book..." 'accept ".epd,.pgn"
-              'on-load (lambda (name text) (upload-book! s name text))))
+          (add-panel s)
           (if (null? books)
             (ui:panel 'title "Books" (ui:text "No books yet." 'muted #t))
             (maui:list '(("Book" "wide") ("Openings" "right") ("Size" "right"))
-              (map (lambda (b) (list (car b) (number->string (caddr b)) (size-text (cadr b)))) books)
+              (map (lambda (b) (list (car b) (count-text (caddr b)) (size-text (cadr b)))) books)
               'title "Books"
               'flex 0
               'max-height 520

@@ -1,12 +1,18 @@
-;;; data/books.eta -- Opening books on the server: EPD or PGN files in one
-;;; folder (the books folder, beside the database unless given). Admins add
-;;; and remove them on the Books page; runs choose one by name, so nobody
-;;; names a path on the server. A book too big to send from a browser is
-;;; copied into the folder by hand, and listed the same way.
+;;; data/books.eta -- Opening books as files: EPD or PGN. With a DuckDB file
+;;; as the data source they are kept in one folder (the books folder, beside
+;;; the database unless given); with MongoDB, in its books collection
+;;; (data/mongo_store.eta). Admins add and remove them on the Books page; runs
+;;; choose one by name, so nobody names a path on the server. A book too big
+;;; to send from a browser is copied into the folder by hand; with MongoDB it
+;;; is taken into the collection from there.
+;;;
+;;; Games are played from a file, so a book from MongoDB is written to the
+;;; cache first, as <cache>/<start of its sha256>/<name>. What is in such a
+;;; file never changes: another book of that name has a folder of its own.
 
 (module data.books
-  (import std.core std.collections std.io std.fs std.regex chess.rules)
-  (export books-list book-add! book-remove! book-path book-in? book-name-ok?)
+  (import std.core std.collections std.io std.fs std.regex std.digest chess.rules db.duckdb)
+  (export books-list book-add! book-remove! book-path book-in? book-name-ok? book-names book-read book-cache! book-cached last-part write-text! ensure-dir!)
   (begin
 
     (defun book-name-ok? (name)
@@ -66,6 +72,62 @@
           (map (lambda (name) (let ((path (fs:path-join dir name))) (list name (fs:file-size path) (counted-positions path name))))
             (filter (lambda (name) (and (book-name-ok? name) (not (folder? (fs:path-join dir name)))))
               (fs:list-directory dir))))))
+
+    ;; The names of the books in a folder, without reading them.
+    (defun book-names (dir)
+      (if (folder? dir)
+        (filter (lambda (name) (and (book-name-ok? name) (not (folder? (fs:path-join dir name))))) (fs:list-directory dir))
+        '()))
+
+    ;; A book's file read whole: (text size positions sha256). Raises if it is
+    ;; not a book. DuckDB reads it: at once, where read-char takes seconds a
+    ;; megabyte, and it refuses what is not UTF-8, where read-char stops short.
+    (defun book-read (path)
+      (let ((name (last-part path)))
+        (unless (book-name-ok? name) (error "a book's name is letters, digits, spaces and . _ ( ) + -, ending .epd or .pgn"))
+        (unless (fs:file-exists? path) (error (string-append "there is no file " path)))
+        (unless (pair? (catch-openings path)) (error (string-append name " has no openings Maui can read")))
+        (let* ((conn (duckdb:open ":memory:"))
+               (rows (catch (duckdb:query conn
+                              (string-append "select content, len(list_filter(string_split(content, chr(10)), lambda l: "
+                                (if (pgn? name) "starts_with(l, '[Event ')" "regexp_matches(l, '[^ \\t\\r]')") ")) as n from read_text(?)")
+                              (list path)))))
+          (duckdb:close! conn)
+          (unless (and (pair? rows) (pair? (car rows))) (error (string-append "could not read " name ": a book must be UTF-8 text")))
+          (let ((text (assoc-ref 'content (car rows))) (n (assoc-ref 'n (car rows))))
+            (unless (> n 0) (error (string-append name " has no openings Maui can read")))
+            (list text (fs:file-size path) n (digest:sha256-file path))))))
+
+    ;; The first opening, in a list; anything else if it cannot be read.
+    (defun catch-openings (path)
+      (let ((r (catch (cons 'ok (chess:read-openings path 0 0 1))))) (and (pair? r) (eq? 'ok (car r)) (cdr r))))
+
+    (defun cache-folder (sha256) (substring sha256 0 16))
+
+    ;; The path of book `name` in the cache, written there by (write! port)
+    ;; unless it is there already and whole. What is not whole is not left.
+    (defun book-cache! (dir name sha256 write!)
+      (unless (book-name-ok? name) (error (string-append "not a book's name: " name)))
+      (let* ((folder (fs:path-join dir (cache-folder sha256))) (path (fs:path-normalize (fs:path-join folder name)))
+             (whole? (lambda () (and (fs:file-exists? path) (string=? sha256 (digest:sha256-file path))))))
+        (unless (whole?)
+          (ensure-dir! dir)
+          (ensure-dir! folder)
+          (let* ((port (open-output-file path)) (r (catch (begin (write! port) 'ok))))
+            (close-port port)
+            (unless (eq? r 'ok) (fs:delete-file path) (raise r)))
+          (unless (whole?) (fs:delete-file path) (error (string-append "book " name " did not arrive whole; try again"))))
+        path))
+
+    ;; (name . start of its sha256) if `path` is a book's place in the cache at
+    ;; `dir`, whether or not it is there now; else #f.
+    (defun book-cached (dir path)
+      (let ((parts (reverse (vector->list (regex:split "[/\\\\]" path)))))
+        (and (pair? parts) (pair? (cdr parts))
+          (let ((name (car parts)) (folder (cadr parts)))
+            (and (book-name-ok? name) (regex:search "^[0-9a-f]{16}$" folder)
+              (string=? (fs:path-normalize path) (fs:path-normalize (fs:path-join dir folder name)))
+              (cons name folder))))))
 
     (defun sort-by-name (xs)
       (foldl (lambda (sorted x)

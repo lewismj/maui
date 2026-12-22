@@ -7,7 +7,9 @@
     domain.adjudicate actor.engine actor.run actor.service data.store ui.session ui.shell)
   (begin
 
-    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake")))
+    ;; Its own folder: the tests of the service each keep a maui.store there,
+    ;; and may run at the same time.
+    (define dir (fs:path-normalize (fs:path-join (current-directory) ".eta" "fake-service")))
     (define on-windows? (if (os:getenv "SystemRoot") #t #f))
     (define db (fs:path-join dir "service.duckdb"))
 

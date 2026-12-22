@@ -27,7 +27,8 @@ The screenshots use builds of [tiki](https://github.com/lewismj/tiki).
 - [SPSA: tuning parameters](#spsa-tuning-parameters)
 - [Match: gauntlets and round robins](#match-gauntlets-and-round-robins)
 - [Compute: how much of the machine to use](#compute-how-much-of-the-machine-to-use)
-- [Database: where runs and downloads go](#database-where-runs-and-downloads-go)
+- [Data source: runs, books and downloads](#data-source-runs-books-and-downloads)
+- [Choosing files](#choosing-files)
 - [Playing on other machines](#playing-on-other-machines)
 - [When something goes wrong](#when-something-goes-wrong)
 
@@ -36,8 +37,10 @@ The screenshots use builds of [tiki](https://github.com/lewismj/tiki).
 ### 1. Choose the engines
 
 Open **SPRT** and press **Choose...** beside *New engine*. Folders come first,
-and the date on the right helps to find the latest build. Click a file to choose
-it, then do the same for *Base engine*, the version to beat.
+and the date on the right helps to find the latest build. Double-click a file,
+or press Enter on it, to choose it; then do the same for *Base engine*, the
+version to beat. [Choosing files](#choosing-files) has the keys and the
+drives.
 
 ![Choosing an engine](img/picker.png)
 
@@ -50,7 +53,7 @@ it, then do the same for *Base engine*, the version to beat.
 | **No gain**, **Gain** | The two answers the test decides between, in normalised Elo. 0 and 5 suit a small improvement. Bounds further apart finish much sooner, but only detect larger differences |
 | **Most games** | Stop here if there is still no answer |
 | **Time control** | `1+0.01` is 1 second plus 0.01 a move. Also `40/10`, `movetime=0.1`, `nodes=20000` and `depth=8` |
-| **Games at once** | Turn the dial or type a number. The [Compute page](#compute-how-much-of-the-machine-to-use) sets how far it goes |
+| **Games at once** | Turn the dial or type a number; its lit ticks turn from grey-blue to pink as the number rises. The [Compute page](#compute-how-much-of-the-machine-to-use) sets how far it goes |
 | **Opening book** | Both engines play each opening, once with each colour |
 | **End decided games early** | Ends a game once both engines agree that it is drawn, or which side has won |
 | **UCI options** | For both engines, as `Name=value, Name=value`. Options for only one engine go at the bottom. `Hash` and `Threads` come from the Compute page unless you give them here |
@@ -142,7 +145,7 @@ the list, **Previous**, **Next** and **Download PGN**. Those under it are
 - **Previous** and **Next** go through the other games in the list.
 - **Download PGN** saves this game for another program. An enlarged board has it
   too, also while its game is still being played. You choose the name, and a
-  folder within the [download folder](#database-where-runs-and-downloads-go).
+  folder within the [download folder](#data-source-runs-books-and-downloads).
 
 ![Saving a game](img/save.png)
 
@@ -219,9 +222,11 @@ compare several builds at once, or to see where an engine stands among others.
 To decide whether one change is an improvement, use an SPRT: it needs fewer
 games.
 
-Open **Match** and press **Add engines...**. Click every engine you want, in as
-many folders as you like, then press **Add**. Add the same file twice to
-compare two settings of it.
+Open **Match** and press **Add engines...**. Double-click every engine you
+want, in as many folders as you like: each is marked with a tick, and
+double-clicking it again takes the mark off. Then press **Choose** at the
+bottom, which says how many are marked. Add the same file twice to compare two
+settings of it.
 
 ![Choosing several engines](img/match-picker.png)
 
@@ -266,22 +271,53 @@ game needs the threads of one engine but the hash of two.
 **Running now** is live. While a run plays, **Actors** lists what each one is
 doing. Every pair of games has an actor of its own.
 
-## Database: where runs and downloads go
+## Data source: runs, books and downloads
 
-![The Database page](img/database.png)
+![The Data source page](img/database.png)
 
-Open **Database** from the home page.
+Open **Data source** from the home page.
 
-- **Database** has the file that runs are kept in, and how much is in it. **Open
-  another...** changes to a different one, when nothing is playing. That lasts
-  until Maui closes: to start with it, use `eta run -- --db <file>`.
-- **DuckDB** is what stores the runs. **Threads** and **Most memory** are how much
+- **Data source** is what Maui works from now, and how much is in it: a DuckDB
+  file, or a MongoDB database.
+- **Change data source** moves to another DuckDB file, or to MongoDB, when nothing
+  is playing. Maui remembers the choice. The MongoDB server is set where Maui
+  starts, in `MAUI_MONGO_URI`.
+- Opening books come from the data source too. With a DuckDB file, **Choose...**
+  on a run's form takes any file. With MongoDB, the form lists the books in the
+  database, and **Upload file...** puts another one there.
+- **DuckDB** shows with a DuckDB file only. **Threads** and **Most memory** are how much
   of the machine it may use. They start low, at 2 and 1024 MB, to leave the rest
   to the engines. A change is saved, and used at once.
 - **Downloads** is the folder that PGN files go in, on the machine that runs Maui.
   It starts as your own Downloads folder. When you save you can go into the
   folders in it and make new ones, but not go out of it. Maui asks before it
   replaces a file.
+
+## Choosing files
+
+Maui runs engines and reads books by their path on the machine that runs it, so
+it has a file picker of its own rather than the browser's.
+
+- **On the left** are the places to start from: your home folder, each drive,
+  and network drives under **Network**, named by the share they are connected
+  to. The arrow beside one opens its folders.
+- **On the right** is the folder you are in. Folders come first, in colour.
+  Only files that fit are shown: engines (`.exe`, `.cmd` and `.bat` on
+  Windows; any file elsewhere), books (`.epd` and `.pgn`) or databases
+  (`.duckdb` and `.db`). Names starting with a dot are left out.
+- **Keys**, in the list, which has them when the picker opens: the arrows, Home, End, Page Up and
+  Page Down move; Enter opens a folder or chooses a file; Backspace goes up;
+  Escape cancels. Type the start of a name to jump to it; type the same letter
+  again for the next name that starts with it.
+- **The box at the top** takes a path: type or paste one and press Enter to go
+  there, or to choose that file. **Filter** keeps only the names that contain
+  what you type.
+- The arrow and the house beside the box go up a folder and home. The picker
+  opens in the folder of what is chosen now, else where it was last used.
+- **Choosing a folder**, such as the download folder: go into it, then press
+  **Choose this folder**.
+
+On the hosted site, files on the server cannot be chosen.
 
 ## Playing on other machines
 

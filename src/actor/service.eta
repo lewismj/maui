@@ -18,7 +18,7 @@
 ;;;   ('playing from ref)                runs being played, as alists of ticket,
 ;;;                                    id, kind, owner, stopping
 ;;;   ('stop-all from ref)               stop every run; replies when all ended
-;;;   ('where from ref)                  where runs are kept now
+;;;   ('where from ref)                  the data source now
 ;;;   ('switch from ref path copy)       use another store: a DuckDB file's
 ;;;                                    path, "duckdb" for the data folder's, or
 ;;;                                    "mongodb:NAME"; copy: first copy this
@@ -39,6 +39,8 @@
 ;;;   ('admin-login from ref password)   unlock admin rights for this page
 ;;;   ('admin-logout from ref)
 ;;;   ('books from ref)                  the opening books: ((name size positions) ...)
+;;;                                    of the books collection, or of the
+;;;                                    books folder beside a DuckDB file
 ;;;   ('book-add from ref name text)     add a book (admins); its positions
 ;;;   ('book-remove from ref name)       remove a book (admins)
 ;;; Told:
@@ -66,11 +68,11 @@
 ;;;   user      approved: plays and watches runs, sees their own private ones
 ;;;   admin     named in the admins file (actor/access.eta); has admin rights
 ;;;             on a page for 30 minutes after their admin password, and
-;;;             after each use: Compute, Database, People, and every run
+;;;             after each use: Compute, Data source, Users, Books and every run
 
 (module actor.service
   (import std.core std.collections std.actor std.actor.supervisor std.fs std.regex std.time common.core.text
-    domain.slots actor.access actor.job actor.match actor.worker data.store data.books)
+    domain.slots actor.access actor.job actor.match actor.worker actor.library data.store data.books)
   (export start-service! service-running? service-call service-stop! service-end!)
   (begin
 
@@ -259,8 +261,20 @@
     (defun job-by (st test) (let ((js (filter test (jobs st)))) (and (pair? js) (car js))))
     (defun without-job! (st j) (vector-set! st 3 (filter (lambda (x) (not (eq? x j))) (jobs st))))
 
-    ;; The relay: starts the job with itself as owner, and passes on all.
+    ;; The relay: copies the run's book from MongoDB if it must, saying how
+    ;; far it is with ('job-fetching done total); then starts the job with
+    ;; itself as owner, and passes on all.
     (defun relay (service spec)
+      (let* ((fetch (assoc-ref 'fetch spec)) (stopped (vector #f))
+             (check! (lambda () (when (eq? 'stop (receive-after 0)) (vector-set! stopped 0 #t) (error "stopped"))))
+             (r (if fetch
+                  (attempt (lambda () (apply fetch-book! (append fetch (list check! (lambda (done total) (send service (list 'job-event (self) (list 'job-fetching done total)))))))))
+                  '(#t))))
+        (cond ((car r) (relay-job service spec))
+          ((vector-ref stopped 0) (send service (list 'job-event (self) (list 'job-failed "stopped before its first game"))))
+          (else (send service (list 'job-event (self) (list 'job-failed (string-append "the opening book could not be copied from the database: " (cdr r)))))))))
+
+    (defun relay-job (service spec)
       (let* ((of (lambda (k) (assoc-ref k spec)))
              (pid (start-job! (store-remote) (of 'id) (of 'config) (of 'key-path) (of 'machines) (or (of 'owner) "") (of 'private)))
              (ref (monitor pid)))
@@ -281,6 +295,7 @@
           (error (string-append "run " (number->string id) " is being played already")))
         (conn! st)
         (let* ((service (self))
+               (spec (cons (cons 'fetch (book-to-fetch st (book-of-spec st spec))) spec))
                (pid (spawn (lambda () (relay service spec))))
                (ref (begin (link pid) (monitor pid))))
           (vector-set! st 3
@@ -585,18 +600,107 @@
               (catch (conn! st))
               (raise r))))
         (catch (write-store-choice! st path))
-        (when (page-of st pid) (audit! st (person-of (access st pid)) "changed where runs are kept" (store-describe path)))
+        (when (page-of st pid) (audit! st (person-of (access st pid)) "changed the data source" (store-describe path)))
         (for-each (lambda (p) (unless (equal? pid (vector-ref p 0)) (send (vector-ref p 0) (list 'store-changed path)))) (pages st))
         path))
 
-    ;; A page's run plays a book from the books folder, named by its file's
-    ;; name, or none; Maui's own actors give a path.
+    ;; --- opening books ---------------------------------------------------
+    ;;
+    ;; They come from the data source: MongoDB's books collection, or the
+    ;; books folder beside a DuckDB file.
+
+    (defun books-in-db? (st) (store-mongo? (st-db st)))
+    (defun books-cache (st) (fs:path-join (st-home st) "books-cache"))
+
+    ;; Files in the books folder that could not be taken into MongoDB, as
+    ;; (path . when changed): each is tried again only once it changes.
+    (define refused-files (vector '()))
+
+    (defun add-file! (st path)
+      (let ((b (book-read path)))
+        (if (books-in-db? st)
+          (store-book-add! (conn! st) (last-part path) (car b) (cadr b) (caddr b) (list-ref b 3))
+          (book-add! (books-dir st) (last-part path) (car b)))))
+
+    ;; With MongoDB, a book copied into the books folder is taken into the
+    ;; collection when books are listed.
+    (defun take-in! (st have)
+      (for-each
+        (lambda (name)
+          (let* ((path (fs:path-join (books-dir st) name)) (key (cons path (fs:file-modification-time path))))
+            (unless (or (assoc name have) (any? (lambda (k) (equal? k key)) (vector-ref refused-files 0)))
+              (let ((r (attempt (lambda () (add-file! st path)))))
+                (unless (car r)
+                  (vector-set! refused-files 0 (cons key (vector-ref refused-files 0)))
+                  (display (string-append "maui: book " path " was not added: " (cdr r) "\n") (current-error-port)))))))
+        (book-names (books-dir st))))
+
+    (defun books (st)
+      (if (books-in-db? st)
+        (begin (take-in! st (store-books (conn! st))) (store-books (conn! st)))
+        (books-list (books-dir st))))
+
+    (defun add-book! (st name text)
+      (if (not (books-in-db? st))
+        (book-add! (books-dir st) name text)
+        (let* ((dir (books-cache st)) (folder (fs:path-join dir "upload")) (path (fs:path-join folder name)))
+          (unless (book-name-ok? name) (error "a book's name is letters, digits, spaces and . _ ( ) + -, ending .epd or .pgn"))
+          (unless (string? text) (error "a book is text"))
+          (ensure-dir! dir)
+          (ensure-dir! folder)
+          (write-text! path text)
+          (let ((r (attempt (lambda () (add-file! st path)))))
+            (fs:delete-file path)
+            (if (car r) (cdr r) (error (cdr r)))))))
+
+    ;; From MongoDB, and from the books folder, which would bring it back.
+    (defun remove-book! (st name)
+      (if (books-in-db? st)
+        (begin
+          (store-book-remove! (conn! st) name)
+          (when (member name (book-names (books-dir st))) (book-remove! (books-dir st) name)))
+        (book-remove! (books-dir st) name)))
+
+    ;; Where MongoDB's book `name` is played from. It may not be there yet: the
+    ;; run's relay copies it before the run begins (book-to-fetch).
+    (defun book-place (st name)
+      (let ((b (assoc name (store-books (conn! st)))))
+        (unless b (error (string-append "there is no book " name)))
+        (fs:path-normalize (fs:path-join (books-cache st) (substring (list-ref b 3) 0 16) name))))
+
+    ;; What fetch-book! needs to put the book at path `book` in the cache:
+    ;; (db folder name sha256); #f if it has no place there, or has left the
+    ;; database, and is then played from the cache or missed by the run.
+    (defun book-to-fetch (st book)
+      (let ((cached (and (string? book) (books-in-db? st) (book-cached (books-cache st) book))))
+        (and cached
+          (let ((b (assoc (car cached) (store-books (conn! st)))))
+            (and b (string=? (cdr cached) (substring (list-ref b 3) 0 16))
+              (list (st-db st) (books-cache st) (car b) (list-ref b 3)))))))
+
+    (defun book-of-spec (st spec)
+      (let ((config (if (assoc-ref 'id spec) (assoc-ref 'config (or (store-run (conn! st) (assoc-ref 'id spec)) '())) (assoc-ref 'config spec))))
+        (and (list? config) (assoc-ref 'book config))))
+
+    ;; The path of the book a run asks for. A page names one of the data
+    ;; source's, or gives the path an earlier run had for it; Maui's own actors
+    ;; may give any path.
+    (defun book-for (st internal book)
+      (cond
+        ((books-in-db? st)
+         (let ((cached (book-cached (books-cache st) book)))
+           (cond (cached (book-place st (car cached)))
+             ((and internal (not (book-name-ok? book))) book)
+             ((book-in? (books-dir st) book) (book-place st (last-part book)))
+             (else (book-place st book)))))
+        ((or internal (book-in? (books-dir st) book)) book)
+        (else (book-path (books-dir st) book))))
+
     (defun with-book (st pid spec)
       (let ((config (assoc-ref 'config spec)))
-        (if (or (internal? (access st pid)) (not (list? config)) (not (assoc-ref 'book config)))
+        (if (or (not (list? config)) (not (assoc-ref 'book config)))
           spec
-          (let* ((book (assoc-ref 'book config))
-                 (path (if (book-in? (books-dir st) book) book (book-path (books-dir st) book))))
+          (let ((path (book-for st (internal? (access st pid)) (assoc-ref 'book config))))
             (map (lambda (x)
                    (if (eq? (car x) 'config)
                      (cons 'config (map (lambda (y) (if (eq? (car y) 'book) (cons 'book path) y)) config))
@@ -758,13 +862,13 @@
            (let ((p (page-of st (cadr m)))) (when p (vector-set! p 3 0)))
            (reply! (cadr m) (caddr m) #t (access st (cadr m))))
           ((books)
-           (let ((r (attempt (lambda () (user! st (cadr m)) (books-list (books-dir st))))))
+           (let ((r (attempt (lambda () (user! st (cadr m)) (books st)))))
              (reply! (cadr m) (caddr m) (car r) (cdr r))))
           ((book-add)
            (let ((r (attempt
                       (lambda ()
                         (admin! st (cadr m))
-                        (let ((n (book-add! (books-dir st) (list-ref m 3) (list-ref m 4))))
+                        (let ((n (add-book! st (list-ref m 3) (list-ref m 4))))
                           (audit! st (person-of (access st (cadr m))) "added a book" (list-ref m 3))
                           n)))))
              (reply! (cadr m) (caddr m) (car r) (cdr r))))
@@ -772,7 +876,7 @@
            (let ((r (attempt
                       (lambda ()
                         (admin! st (cadr m))
-                        (book-remove! (books-dir st) (list-ref m 3))
+                        (remove-book! st (list-ref m 3))
                         (audit! st (person-of (access st (cadr m))) "removed a book" (list-ref m 3))))))
              (reply! (cadr m) (caddr m) (car r) (cdr r))))
           ((switch)

@@ -1,5 +1,5 @@
 ;;; ui/saver.eta -- Choosing where to save a file: a folder within the download
-;;; folder, which the Database page sets, and a name. Nothing here can lead out
+;;; folder, which the Data source page sets, and a name. Nothing here can lead out
 ;;; of that folder: names are checked, and folders are only gone into by a name
 ;;; from the list.
 
@@ -34,7 +34,7 @@
     ;; true value if that worked.
     (defun open-saver! (s title name ending write)
       (unless (folder? (ui:get s 'downloads))
-        (error (string-append "the download folder " (ui:get s 'downloads) " cannot be opened: choose another on the Database page")))
+        (error (string-append "the download folder " (ui:get s 'downloads) " cannot be opened: choose another on the Data source page")))
       (ui:set! s 'saver
         (hash-map 'title title 'ending ending 'trail '() 'entries '() 'name name 'new-folder "" 'problem #f 'sure #f 'write write))
       ;; Where the last file went, if that is still there.

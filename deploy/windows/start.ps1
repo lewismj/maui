@@ -16,7 +16,7 @@ if ($env:MAUI_MONGO_URI) {
 Remove-Item -ErrorAction SilentlyContinue $logFile, $errFile
 $serveArgs = @('run', '--quiet', '--', 'serve', '--port', $env:MAUI_PORT, '--user-header', $env:MAUI_USER_HEADER,
                '--admins', "`"$admins`"", '--max-pages', $env:MAUI_MAX_PAGES)
-# Where runs are kept: MAUI_STORE if set, else the Database page's choice.
+# The data source: MAUI_STORE if set, else the Data source page's choice.
 if ($env:MAUI_STORE) { $serveArgs += @('--db', $env:MAUI_STORE) }
 if ($env:MAUI_SIGN_IN_URL) { $serveArgs += @('--sign-in-url', $env:MAUI_SIGN_IN_URL) }
 $p = Start-Process -FilePath 'eta' -PassThru -WindowStyle Hidden -WorkingDirectory $env:MAUI_HOME `
