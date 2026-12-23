@@ -110,8 +110,8 @@
                 (maui:controls name
                   (append
                     (if (equal? status "approved") '() (act "check" "Approve" "go" "approved"))
-                    (if (equal? status "asked") (act "clear" "Refuse" "stop" "refused") '())
-                    (if (equal? status "approved") (act "stop" "Turn off" "stop" "disabled") '()))
+                    (if (equal? status "asked") (act "clear" "Refuse" "ask" "refused") '())
+                    (if (equal? status "approved") (act "stop" "Turn off" "ask" "disabled") '()))
                   'flex 0)
                 (ui:text "Turning someone off ends their pages and stops their runs at once; their runs are kept." 'muted #t)))))))
 

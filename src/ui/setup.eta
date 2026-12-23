@@ -158,7 +158,7 @@
         (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'muted #t) #f)))
 
     (defun stop-button (s)
-      (maui:key "stop" (if (stopping? s) "Stopping" "Stop") "stop" (lambda () (stop-run! s))))
+      (maui:key "stop" (if (stopping? s) "Stopping" "Stop") "" (lambda () (stop-run! s))))
 
     (defun of (alist key) (assoc-ref key alist))
 
@@ -202,10 +202,10 @@
     (defun setup-view (s kind)
       (ui:column 'width 340
         (cond
-          ((playing? s kind) (list (playing-panel s kind) (if (view-of s kind) (conditions-panel (view-of s kind)) #f)))
+          ((playing? s kind) (list (playing-panel s kind) (if (view-of s kind) (conditions-panel (view-of s kind)) #f) (messages s)))
           (else
+            ;; Start comes first: a long form would take it out of sight.
             (ui:panel 'title "New run"
-              (case (string->symbol kind) ((sprt) (sprt-form s)) ((spsa) (spsa-form s)) (else (match-form s)))
               (if (job-kind s)
                 (ui:text (string-append "One run plays at a time, and one is playing: " (kind-title (job-kind s)) ".") 'tone "warning")
                 (list
@@ -214,5 +214,6 @@
                       (ui:toggle "Private" 'value (ui:get s 'private-new) 'on-change (lambda (v) (ui:set! s 'private-new v)))
                       (ui:text (if (ui:get s 'private-new) "Only you will see this run." "Anyone on the internet can watch this run and its games.") 'muted #t))
                     #f)
-                  (maui:key "play" "Start" "go" (lambda () (start-run! s kind))))))))
-        (messages s)))))
+                  (maui:key "play" "Start" "go" (lambda () (start-run! s kind)))))
+              (messages s)
+              (case (string->symbol kind) ((sprt) (sprt-form s)) ((spsa) (spsa-form s)) (else (match-form s))))))))))

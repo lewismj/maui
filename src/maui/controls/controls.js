@@ -1,38 +1,34 @@
 // controls.js -- The 'maui/controls element (see src/maui/ui.eta): a row of
-// round, slightly hollow buttons, each with its name under it, as on a Braun
-// radio. Pointing at one tints its rim. Most are quiet; only what a page is
-// for ("go") and what ends something ("stop") are coloured, in the muted
-// tones of Eta's theme.
+// flat round buttons, each with its name beside it, as in eta-workbench. All
+// are quiet but the one a page is for ("go"). One that takes something from
+// someone ("ask") asks first: the first press turns it red and adds a question
+// mark, the second does it. Escape, leaving it, or a few seconds put it back.
 //
 // Props:
 //   label      what the row is for, for screen readers
 //   buttons    [icon, name, key, tone] for each, from the left: an icon from
 //              ICONS; a key that does the same, if any, shown when pointed
-//              at; and "go", "stop" or "" for its colour
+//              at; and "go", "ask", "sure" (red: it answers a question) or ""
 //   on-press   called with { index }, which button it was
 //   accept     if given, pressing opens the browser's file picker instead, for
 //              files as ".epd,.pgn"
 //   on-load    called with { name, text }, the file picked there
 const CSS = `
-.mc { display: flex; flex-wrap: wrap; gap: 4px; --go: #8fa071; --stop: #c9707a; --cap-ink: #1d2128; }
-:root[data-theme=light] .mc { --go: #7f8f5f; --stop: #bd5f66; --cap-ink: #ffffff; }
-.mc-key { display: inline-flex; flex-direction: column; align-items: center; gap: 5px; min-width: 54px; padding: 2px 4px; border: 0;
-  background: none; font: inherit; cursor: pointer; outline: none; --rim: var(--accent); }
-.mc-cap { display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; box-sizing: border-box; border-radius: 50%;
-  border: 1px solid var(--border-strong); background-color: var(--surface-raised); color: var(--text-secondary); pointer-events: none;
-  background-image: linear-gradient(160deg, rgba(0, 0, 0, .16), rgba(255, 255, 255, .10));
-  box-shadow: 0 2px 4px rgba(0, 0, 0, .28);
-  transition: border-color var(--t-fast) var(--ease-out), box-shadow var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out), transform var(--t-fast) var(--ease-out); }
-.mc-key.go { --rim: color-mix(in oklab, var(--go), var(--text-primary) 55%); }
-.mc-key.stop { --rim: color-mix(in oklab, var(--stop), var(--text-primary) 55%); }
-.mc-key.go .mc-cap { background-color: var(--go); border-color: var(--go); color: var(--cap-ink); }
-.mc-key.stop .mc-cap { background-color: var(--stop); border-color: var(--stop); color: var(--cap-ink); }
-.mc-name { font-size: var(--fs-xs); line-height: 1.1; white-space: nowrap; color: var(--text-secondary); pointer-events: none; transition: color var(--t-fast) var(--ease-out); }
-.mc-key:hover .mc-cap { border-color: var(--rim); }
-.mc-key:hover .mc-name { color: var(--text-primary); }
-.mc-key:active .mc-cap { transform: translateY(1px); box-shadow: 0 0 1px rgba(0, 0, 0, .3); }
+.mc { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+.mc-key { display: inline-flex; align-items: center; gap: 7px; padding: 1px 8px 1px 0; border: 0;
+  background: none; font: inherit; text-align: left; cursor: pointer; outline: none; }
+.mc-cap { flex: none; display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; box-sizing: border-box; border-radius: 50%;
+  border: 1px solid var(--border-strong); background: var(--surface-raised); color: var(--text-secondary); pointer-events: none;
+  transition: border-color var(--t-fast) var(--ease-out); }
+.mc-name { font-size: var(--fs-s); line-height: 1.2; white-space: nowrap; color: var(--text-secondary); pointer-events: none; transition: color var(--t-fast) var(--ease-out); }
+.mc-key.go .mc-cap { background: var(--signal, var(--accent)); border-color: var(--signal, var(--accent)); color: var(--signal-ink, var(--accent-ink)); }
+.mc-key.go .mc-name { color: var(--text-primary); }
+.mc-key.sure .mc-cap { background: var(--critical); border-color: var(--critical); color: var(--surface-1); }
+.mc-key.sure .mc-name { color: var(--critical); }
+.mc-key:hover .mc-cap { border-color: var(--text-secondary); }
+.mc-key:hover:not(.sure) .mc-name { color: var(--text-primary); }
 .mc-key:focus-visible .mc-cap { outline: 2px solid var(--accent); outline-offset: 2px; }
-.mc svg { width: 14px; height: 14px; fill: currentColor; }
+.mc svg { width: 13px; height: 13px; fill: currentColor; }
 .mc-problem { flex-basis: 100%; font-size: var(--fs-xs); color: var(--critical); }
 .mc-problem:empty { display: none; }
 @media (prefers-reduced-motion: reduce) { .mc-cap, .mc-name { transition: none; } }
@@ -65,6 +61,8 @@ const ICONS = {
 
 // The most a browser may send Eta, as for Eta's own file button.
 const FILE_MAX = 1024 * 1024;
+
+const ASKING_MS = 5000;
 
 const SVG = 'http://www.w3.org/2000/svg';
 
@@ -109,6 +107,13 @@ export default function mount(el, props, emit) {
     input.click();
   };
 
+  const calm = (view) => {
+    if (!view.asking) return;
+    clearTimeout(view.asking);
+    view.asking = 0;
+    draw(props);
+  };
+
   const make = (index) => {
     const button = document.createElement('button');
     button.className = 'mc-key';
@@ -124,26 +129,51 @@ export default function mount(el, props, emit) {
     const name = document.createElement('span');
     name.className = 'mc-name';
     button.append(cap, name);
-    button.addEventListener('click', () => (props.accept ? pick() : emit(props['on-press'], { index })));
+    const view = { button, path, name, asking: 0 };
+    button.addEventListener('click', () => {
+      if (props.accept) {
+        pick();
+        return;
+      }
+      if (props.buttons[index][3] === 'ask' && !view.asking) {
+        view.asking = setTimeout(() => calm(view), ASKING_MS);
+        draw(props);
+        return;
+      }
+      calm(view);
+      emit(props['on-press'], { index });
+    });
+    button.addEventListener('blur', () => calm(view));
+    button.addEventListener('keydown', (ev) => ev.key === 'Escape' && calm(view));
     root.append(button);
-    return { button, path, name };
+    return view;
   };
 
   // A button changes in place, so that the one pressed keeps the focus.
   const views = [];
   const draw = (next) => {
+    const before = props.buttons ?? [];
     props = next;
     root.setAttribute('aria-label', props.label ?? '');
     const buttons = props.buttons ?? [];
-    while (views.length > buttons.length) views.pop().button.remove();
+    while (views.length > buttons.length) {
+      const view = views.pop();
+      clearTimeout(view.asking);
+      view.button.remove();
+    }
     buttons.forEach(([icon, name, key, tone], i) => {
       const view = (views[i] ??= make(i));
-      view.button.className = `mc-key ${tone ?? ''}`;
+      // Another button now, in the same place: what was asked is not its question.
+      if (view.asking && (before[i]?.[1] !== name || tone !== 'ask')) {
+        clearTimeout(view.asking);
+        view.asking = 0;
+      }
+      view.button.className = `mc-key ${view.asking ? 'sure' : (tone ?? '')}`;
       view.path.setAttribute('d', ICONS[icon] ?? '');
-      view.name.textContent = name;
+      view.name.textContent = view.asking ? `${name}?` : name;
       view.button.setAttribute('title', key ? `${name} (${key})` : name);
     });
   };
   draw(props);
-  return { update: draw };
+  return { update: draw, destroy: () => views.forEach((v) => clearTimeout(v.asking)) };
 }

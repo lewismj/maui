@@ -53,7 +53,7 @@ drives.
 | **No gain**, **Gain** | The two answers the test decides between, in normalised Elo. 0 and 5 suit a small improvement. Bounds further apart finish much sooner, but only detect larger differences |
 | **Most games** | Stop here if there is still no answer |
 | **Time control** | `1+0.01` is 1 second plus 0.01 a move. Also `40/10`, `movetime=0.1`, `nodes=20000` and `depth=8` |
-| **Games at once** | Turn the dial or type a number; its lit ticks turn from grey-blue to pink as the number rises. The [Compute page](#compute-how-much-of-the-machine-to-use) sets how far it goes |
+| **Games at once** | Turn the dial or type a number; its ticks light up, each brighter than the last, as the number rises. The [Compute page](#compute-how-much-of-the-machine-to-use) sets how far it goes |
 | **Opening book** | Both engines play each opening, once with each colour |
 | **End decided games early** | Ends a game once both engines agree that it is drawn, or which side has won |
 | **UCI options** | For both engines, as `Name=value, Name=value`. Options for only one engine go at the bottom. `Hash` and `Threads` come from the Compute page unless you give them here |
@@ -378,7 +378,7 @@ engines from the folder you gave it.
 
 ## When something goes wrong
 
-- **A mistake in the form** is explained under it for a few seconds, and nothing
+- **A mistake in the form** is explained under **Start** for a few seconds, and nothing
   starts.
 - **A run that fails** says why, and keeps its finished games.
 - **An engine that crashes, overruns its clock or plays an illegal move** loses

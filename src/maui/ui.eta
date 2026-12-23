@@ -57,18 +57,19 @@
     ;; when a key is pressed), 'on-click, and 'width, 'height or 'flex.
     (defun maui:board (squares . args) (apply ui:node 'maui/board 'squares squares (with-index args)))
 
-    ;; A row of round buttons, each with its name under it. `label` says what
+    ;; A row of round buttons, each with its name beside it. `label` says what
     ;; they are for; `buttons` is a list of (icon name key act [tone]): an icon
     ;; of controls.js, a key that does the same or #f, what to call, with
-    ;; nothing, when it is pressed, and its colour: "go" for what a page is
-    ;; for, "stop" for what ends or refuses something, else quiet.
+    ;; nothing, when it is pressed, and its tone: "go" for what a page is
+    ;; for; "ask" for what takes something from someone, which asks once more
+    ;; first; "sure" for the answer to such a question; else quiet.
     ;; Props: 'width, 'height or 'flex.
     (defun maui:controls (label buttons . args)
       (apply ui:node 'maui/controls 'label label
         'buttons (map (lambda (b) (append (take 3 b) (list (if (> (length b) 4) (list-ref b 4) "")))) buttons)
         'on-press (lambda (ev) ((list-ref (list-ref buttons (event-place ev)) 3))) args))
 
-    ;; One such button by itself. `tone` is "go", "stop" or "".
+    ;; One such button by itself. `tone` is "go", "ask", "sure" or "".
     (defun maui:key (icon name tone act) (maui:controls name (list (list icon name #f act tone)) 'flex 0))
 
     ;; One that takes a file from the browser's own computer, up to 1 MB, and
@@ -80,7 +81,7 @@
     ;; A page of ui:tiles that the user can move and resize. Each page, named
     ;; by `page`, keeps its own layout in the state `s` while Maui runs.
     (defun maui:tiles (s page . tiles)
-      (ui:grid 'row-height 80
+      (ui:grid 'row-height 76
         'layout (hash-map-ref (ui:get s 'layouts (hash-map)) page #f)
         'on-layout (lambda (l) (ui:set! s 'layouts (hash-map-assoc (ui:get s 'layouts (hash-map)) page l)))
         tiles))
@@ -90,11 +91,11 @@
     ;; 'places (what to call each place, a vector from the start on), 'start
     ;; (the move number at the left edge; each half-move adds a half), 'at (how
     ;; many half-moves are on the board, to mark that place), 'on-move (called
-    ;; with that number when a place is clicked) and 'height.
+    ;; with that number when a place is clicked) and 'flex.
     (defun maui:evals (lines . args) (apply ui:node 'maui/evals 'lines lines (with-index args)))
 
     ;; A plain table. `columns` is a list of (label align), align being "left",
-    ;; "right", "wide" (takes the room there is) or "icon" (its cells say
+    ;; "right", "wide" (takes the room there is), "half" (two share it) or "icon" (its cells say
     ;; "folder" or "file"); `rows` is a list of lists of text. Props: 'title,
     ;; 'selected (a row's index, or a list of them), 'on-select and 'on-delete (called with the
     ;; index; a row's trash can asks once more first), 'delete-label (what that does), 'max-height (scrolls

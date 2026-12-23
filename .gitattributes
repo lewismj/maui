@@ -1,4 +1,6 @@
-*.eta linguist-language=Lisp(Eta)
+*.eta linguist-language=Lisp
+apps/**/*.js linguist-language=Lisp
+
 # Bash on Windows needs these as they are.
 *.sh text eol=lf
 # Linux deploy files must keep LF, even in a Windows checkout.

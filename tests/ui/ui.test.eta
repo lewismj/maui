@@ -36,7 +36,7 @@
     (defun fill! (s kind . fields)
       (let loop ((f fields)) (when (pair? f) (form-set! s kind (car f) (cadr f)) (loop (cdr (cdr f))))))
 
-    ;; Whether every page renders as things stand.
+    ;; Whether every page renders as things stand, in Maui's look.
     (defun renders? (s)
       (every?
         (lambda (page) (ui:set! s 'page page) (pair? (ui:render (maui-view s))))

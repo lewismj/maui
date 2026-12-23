@@ -95,7 +95,7 @@
         (ui:text (ui:get s 'downloads))
         (maui:key "folder" "Select" ""
           (lambda () (open-picker! s "Download folder" 'folder (ui:get s 'downloads) (lambda (path) (set-downloads! s path)))))
-        (ui:text "Games saved as PGN go here. When you save you can go into the folders in it, but not out of it." 'muted #t)))
+        (ui:text "Games saved as PGN go here, or into a folder inside it." 'muted #t)))
 
     (defun database-view (s)
       (if (ui:get s 'picker)
@@ -108,6 +108,6 @@
           ;; go under Data source; and each kind keeps a layout of its own.
           (maui:tiles s (if (mongo-now? s) "database-mongo" "database")
             (ui:tile 'key "source" 'w (if (mongo-now? s) 5 4) 'h 3 'min-w 2 'min-h 2 (file-panel s))
-            (ui:tile 'key "change" 'w (if (mongo-now? s) 7 4) 'h 6 'min-w 3 'min-h 3 (let ((w (switching? s))) (if w (switching-panel s w) (choice-panel s))))
-            (if (mongo-now? s) #f (ui:tile 'key "duckdb" 'w 4 'h 4 'min-w 2 'min-h 3 (engine-panel s)))
-            (if (hosted? s) #f (ui:tile 'key "downloads" 'w (if (mongo-now? s) 5 4) 'h 3 'min-w 2 'min-h 2 (downloads-panel s)))))))))
+            (ui:tile 'key "change" 'w (if (mongo-now? s) 7 4) 'h 5 'min-w 3 'min-h 3 (let ((w (switching? s))) (if w (switching-panel s w) (choice-panel s))))
+            (if (mongo-now? s) #f (ui:tile 'key "duckdb" 'w 4 'h 5 'min-w 2 'min-h 3 (engine-panel s)))
+            (if (hosted? s) #f (ui:tile 'key "downloads" 'w (if (mongo-now? s) 5 4) 'h 2 'min-w 2 'min-h 2 (downloads-panel s)))))))))

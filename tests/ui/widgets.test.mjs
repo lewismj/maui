@@ -141,6 +141,29 @@ test('buttons are drawn as given, and say which was pressed', () => {
   assert.equal(el.all('go').length, 0);
 });
 
+test('a button that takes something away asks first, and only that one', () => {
+  const props = { label: 'Ann', 'on-press': 'go', buttons: [['stop', 'Turn off', false, 'ask'], ['check', 'Approve', false, 'go']] };
+  const el = show(mountControls, props);
+  const [off, approve] = el.all('mc-key');
+  const asks = () => el.all('sure').map((b) => b.textContent);
+  off.fire('click');
+  assert.deepEqual([sent, asks()], [[], ['Turn off?']]);
+  shown.update(props);
+  assert.deepEqual(asks(), ['Turn off?'], 'drawn again, it still asks');
+  for (const calm of [() => off.fire('keydown', { key: 'Escape' }), () => off.fire('blur')]) {
+    calm();
+    assert.deepEqual([asks(), off.textContent], [[], 'Turn off']);
+    off.fire('click');
+  }
+  off.fire('click');
+  assert.deepEqual([sent, asks()], [[['go', { index: 0 }]], []]);
+  approve.fire('click');
+  assert.deepEqual(sent[1], ['go', { index: 1 }]);
+  off.fire('click');
+  shown.update({ ...props, buttons: [['clear', 'Refuse', false, 'ask']] });
+  assert.deepEqual(asks(), [], 'another button in its place asks for itself');
+});
+
 test('a file button sends the file picked, unless it is too big', async () => {
   const el = show(mountControls, { label: 'Upload', accept: '.epd', 'on-load': 'load', buttons: [['upload', 'Upload', false, '']] });
   let opened = 0;

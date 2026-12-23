@@ -9,12 +9,11 @@
 //   start          the move number at the left edge; a half-move adds a half
 //   at             how many half-moves are on the board; marked if given
 //   on-move        called with { index }, such a number, when a place is clicked
-//   height         pixels
 const CSS = `
-.me { background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-l); padding: 14px 16px 10px;
+.me { background: var(--surface-1); border: 1px solid transparent; border-radius: var(--radius-l); padding: 16px 16px 10px;
   box-sizing: border-box; font-family: var(--font-ui); color: var(--text-primary); min-width: 0; }
 .me-head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; font-size: var(--fs-s); }
-.me-title { font-weight: 600; font-size: var(--fs-m, 15px); }
+.me-title { font-weight: 600; font-size: var(--fs-m); }
 .me-sub { color: var(--text-muted); flex: 1 1 auto; }
 .me-key { color: var(--text-secondary); white-space: nowrap; }
 .me-key::before { content: ''; display: inline-block; width: 14px; height: 3px; border-radius: 2px; background: var(--c); margin-right: 6px; vertical-align: middle; }
@@ -22,10 +21,10 @@ const CSS = `
 .me-plot svg { display: block; width: 100%; overflow: visible; }
 .me-plot.click svg { cursor: pointer; }
 .me-plot text { fill: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.me-plot .grid { stroke: var(--grid); stroke-width: 1; } .me-plot .zero { stroke: var(--text-muted); stroke-width: 1; }
+.me-plot .grid { stroke: var(--border); stroke-width: 1; } .me-plot .zero { stroke: var(--text-muted); stroke-width: 1; }
 .me-plot path { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .me-plot .at { stroke: var(--highlight); stroke-width: 1.5; } .me-plot .near { stroke: var(--text-muted); stroke-dasharray: 3 3; }
-.me-tip { position: absolute; top: 0; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px;
+.me-tip { position: absolute; top: 0; pointer-events: none; background: var(--surface-raised); border-radius: var(--radius-m);
   padding: 5px 8px; font-size: var(--fs-xs); white-space: nowrap; z-index: 2; font-variant-numeric: tabular-nums; }
 .me-tip div { color: var(--text-secondary); }
 `;
@@ -35,6 +34,8 @@ const LEFT = 34;
 const RIGHT = 10;
 const TOP = 8;
 const BOTTOM = 20;
+// With this a board, its buttons and its chart fit the window.
+const HEIGHT = 172;
 
 const make = (tag, cls, parent, text) => {
   const e = document.createElement(tag);
@@ -92,7 +93,7 @@ export default function mount(el, props, emit) {
     for (const l of lines) make('span', 'me-key', head, l.name).style.setProperty('--c', `var(--series-${l.color})`);
 
     const width = Math.max(200, plot.clientWidth);
-    const height = props.height ?? 190;
+    const height = HEIGHT;
     const all = lines.flatMap((l) => l.points.map((p) => p[1] / 100));
     const step = niceStep(Math.max(1, ...all, 0) - Math.min(0, ...all), 4, 0.5);
     const top = Math.max(step, Math.ceil(Math.max(0, ...all) / step) * step);

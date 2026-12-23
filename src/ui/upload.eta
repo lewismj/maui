@@ -51,4 +51,4 @@
                     (ui:progress label 'value part
                       'detail (string-append (size-text (exact (round (* part size)))) " of " (size-text size))))
                   (else (ui:progress label 'detail (string-append "Reading and checking " (size-text size)))))
-                (if (hash-map-ref u 'stopping) #f (maui:key "stop" "Cancel upload" "stop" (lambda () (cancel-book-upload! s))))))))))))
+                (if (hash-map-ref u 'stopping) #f (maui:key "stop" "Cancel upload" "" (lambda () (cancel-book-upload! s))))))))))))

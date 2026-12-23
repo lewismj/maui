@@ -81,29 +81,36 @@
               'flex 0)
             (ui:text (string-append "Pair " (number->string (+ 1 pair)) ", game " (number->string game)) 'muted #t))
           (ui:panel (large-board kind (view-of s kind) slot))
-          (eval-chart (view-of s kind) slot))))
+          (eval-chart (view-of s kind) slot 'flex 0))))
 
     ;; Which engines and book the boards below are playing with. An SPRT's
-    ;; page has it always: before there is a run, as the form has it.
+    ;; page has it before there is a run too, as the form has it. One game
+    ;; by itself says who plays, and needs the room for its chart.
     (defun run-header (s kind)
       (let ((view (view-of s kind)))
-        (if (not view)
-          (if (string=? kind "sprt") (form-header s) #f)
-          (let* ((config (view-ref view 'config))
-                 (engine (lambda (key) (file-name (spec-path (assoc-ref key config)))))
-                 (book (assoc-ref 'book config))
-                 (part (lambda (label text) (ui:column 'flex 1 (ui:text label 'muted #t) (ui:text text)))))
-            (ui:panel
-              (ui:row 'flex 0
-                (case (string->symbol (run-kind-of s kind))
-                  ((sprt) (list (part "New" (engine 'new)) (part "Base" (engine 'base))))
-                  ((spsa) (part "Engine" (engine 'engine)))
-                  (else
-                    (let ((names (map spec-name (assoc-ref 'engines config))))
-                      (if (string=? "gauntlet" (assoc-ref 'format config))
-                        (list (part "Number 1" (car names)) (part "Against" (join-with (cdr names) ", ")))
-                        (part "Engines" (join-with names ", "))))))
-                (part "Opening book" (if book (file-name book) "None"))))))))
+        (cond
+          ((or (replay-of s kind) (enlarged? s kind)) #f)
+          ((not view) (if (string=? kind "sprt") (form-header s) #f))
+          (else
+            (let* ((config (view-ref view 'config))
+                   (engine (lambda (key) (file-name (spec-path (assoc-ref key config)))))
+                   (book (assoc-ref 'book config))
+                   (part (lambda (label text) (ui:column 'flex 1 (ui:text label 'muted #t) (ui:text text)))))
+              (ui:panel
+                (ui:row 'flex 0
+                  (case (string->symbol (run-kind-of s kind))
+                    ((sprt) (list (part "New" (engine 'new)) (part "Base" (engine 'base))))
+                    ((spsa) (part "Engine" (engine 'engine)))
+                    (else
+                      (let ((names (map spec-name (assoc-ref 'engines config))))
+                        (if (string=? "gauntlet" (assoc-ref 'format config))
+                          (list (part "Number 1" (car names)) (part "Against" (join-with (cdr names) ", ")))
+                          (part "Engines" (join-with names ", "))))))
+                  (part "Opening book" (if book (file-name book) "None")))))))))
+
+    ;; Not while a saved run is looked at with another playing: see way-back.
+    (defun enlarged? (s kind)
+      (let ((at (ui:get s (board-key kind)))) (and at (< at (length (slots-of s kind))) (or (live? s kind) (not (playing? s kind))))))
 
     (defun form-header (s)
       (let ((part (lambda (label key)
@@ -131,11 +138,11 @@
           (maui:key "back" "Back to it" "go" (lambda () (back-to-run! s))))))
 
     (defun games-view (s kind)
-      (let ((slots (slots-of s kind)) (at (ui:get s (board-key kind))))
+      (let ((slots (slots-of s kind)))
         (cond ((and (playing? s kind) (not (live? s kind))) (way-back s))
           ((and (null? slots) (string=? kind "everyone")) (if (everyone-playing? s) (waiting s kind) #f))
           ((null? slots) (if (and (not (playing? s kind)) (has-games? s kind)) #f (waiting s kind)))
-          ((and at (< at (length slots))) (enlarged s kind slots))
+          ((enlarged? s kind) (enlarged s kind slots))
           (else (grid s kind slots)))))
 
     ;; --- saved games ---------------------------------------------------
@@ -169,7 +176,7 @@
                 'muted #t)
               (if (null? games)
                 #f
-                (maui:list '(("Game" "left") ("White" "left") ("Black" "wide") ("Result" "left") ("By" "left") ("Moves" "right"))
+                (maui:list '(("Game" "left") ("White" "half") ("Black" "half") ("Result" "left") ("By" "left") ("Moves" "right"))
                   (map
                     (lambda (g)
                       (let* ((names (side-labels config (car g))) (sides (if (= 1 (cadr g)) names (reverse names))))
@@ -227,4 +234,4 @@
                         (list "forward" "Forward" "right arrow" (go 'forward)))
                       'flex 0)
                     (ui:text (move-text r) 'muted #t)))
-                (eval-chart (view-of s kind) slot 'at (replay-ref r 'at) 'on-move (lambda (to) (replay-go! s to)))))))))))
+                (eval-chart (view-of s kind) slot 'flex 0 'at (replay-ref r 'at) 'on-move (lambda (to) (replay-go! s to)))))))))))

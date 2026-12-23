@@ -102,7 +102,7 @@
           (ui:row 'flex 0 'align "end"
             (ui:column (ui:input "File name" 'value (saver-ref s 'name) 'on-change (lambda (v) (name! s v))))
             (maui:controls "Save the file"
-              (list (if (saver-ref s 'sure) (list "check" "Replace" #f (lambda () (saver-save! s)) "stop") (list "check" "Save" #f (lambda () (saver-save! s)) "go"))
+              (list (if (saver-ref s 'sure) (list "check" "Replace" #f (lambda () (saver-save! s)) "sure") (list "check" "Save" #f (lambda () (saver-save! s)) "go"))
                 (list "clear" "Cancel" #f (lambda () (close! s))))
               'flex 0))
           (if (saver-ref s 'problem) (ui:text (saver-ref s 'problem) 'tone "critical") #f)

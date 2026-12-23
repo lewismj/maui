@@ -1,7 +1,7 @@
 // list.js -- The 'maui/list element (see src/maui/ui.eta): a plain table
 // whose first wide column takes the room there is, so names are not cut off.
 //
-// Props: title; columns, a list of [label, "left" | "right" | "wide" | "icon"];
+// Props: title; columns, a list of [label, "left" | "right" | "wide" | "half" | "icon"];
 // rows, a list of lists of text (an icon's is "folder" or "file"); selected, a
 // row's index or an array of them; delete-label, what a trash can does;
 // max-height; on-select and on-delete, called with { index }.
@@ -13,22 +13,23 @@ const ICONS = {
   trash: svg('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>'),
 };
 const CSS = `
-.ml { background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-l); padding: 14px 16px;
+.ml { background: var(--surface-1); border: 1px solid transparent; border-radius: var(--radius-l); padding: 16px 16px 14px;
   box-sizing: border-box; max-height: 100%; overflow: auto; font-family: var(--font-ui); font-size: var(--fs-s); color: var(--text-primary); }
-.ml.bare { border: none; padding: 0; background: none; }
-.ml-title { font-weight: 600; font-size: var(--fs-s); color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 8px; }
+.ml.bare { border: 0; padding: 0; background: none; }
+.ml-title { font-weight: 600; font-size: var(--fs-m); margin-bottom: 8px; }
 .ml table { width: 100%; border-collapse: collapse; }
-.ml th { text-align: left; font-weight: 500; color: var(--text-muted); padding: 5px 10px; white-space: nowrap; }
-.ml td { padding: 6px 10px; border-top: 1px solid var(--border); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ml th { text-align: left; font-weight: 500; color: var(--text-muted); padding: 5px 8px; white-space: nowrap; }
+.ml td { padding: 6px 8px; border-top: 1px solid var(--border); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ml .right { text-align: right; }
 .ml .wide { width: 100%; min-width: 110px; white-space: normal; overflow-wrap: anywhere; }
+.ml .half { width: 50%; min-width: 110px; white-space: normal; overflow-wrap: anywhere; }
 .ml .icon { width: 16px; padding-right: 0; color: var(--text-muted); }
 .ml .icon.folder { color: var(--accent); }
 .ml svg { display: block; }
 .ml-trash { font: inherit; font-size: var(--fs-xs); background: none; border: 1px solid transparent; border-radius: var(--radius-s);
   padding: 2px 4px; color: var(--text-muted); cursor: pointer; }
 .ml-trash:hover, .ml-trash:focus-visible { color: var(--text-primary); border-color: var(--border); }
-.ml-trash.sure { color: #fff; background: var(--critical); }
+.ml-trash.sure { color: var(--surface-1); background: var(--critical); }
 .ml tr.pick { cursor: pointer; }
 .ml tr.pick:hover td { background: var(--accent-soft); }
 .ml tr.pick:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

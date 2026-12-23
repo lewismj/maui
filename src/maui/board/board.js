@@ -23,26 +23,26 @@ const CSS = `
 .mb { display: flex; gap: 12px; height: 100%; min-width: 0; font-family: var(--font-ui); color: var(--text-primary); }
 .mb-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
 /* With its moves a board is as large as its column and the window's height
-   allow: 296px is the page above it and the buttons below. The moves take the
+   allow: 256px is the page above it and the buttons below. The moves take the
    width that is left. */
-.mb.large .mb-main { flex-grow: 1000; min-width: 260px; max-width: calc(100vh - 296px); }
+.mb.large .mb-main { flex-grow: 1000; min-width: 260px; max-width: calc(100vh - 256px); }
 .mb-main.click { cursor: pointer; }
 .mb-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
 .mb-player { display: flex; align-items: center; gap: 7px; font-size: var(--fs-xs); min-width: 0; }
 .mb-dot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--text-muted); flex: none; }
-.mb-dot.w { background: #f2efe9; } .mb-dot.b { background: #26292e; }
+.mb-dot.w { background: #f3eee2; } .mb-dot.b { background: #222522; }
 .mb-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .mb-clock { font-variant-numeric: tabular-nums; color: var(--text-muted); padding: 0 5px; border-radius: 4px; }
 .mb-clock.on { color: var(--text-primary); background: var(--accent-soft); }
 .mb-body { display: flex; gap: 5px; align-items: stretch; }
-.mb-eval { width: 6px; flex: none; border-radius: 3px; overflow: hidden; background: #3b3f46; position: relative; }
-.mb-eval > i { position: absolute; left: 0; right: 0; bottom: 0; height: 50%; background: #e9e5dd; transition: height 160ms linear; }
-.mb-board { position: relative; flex: 1 1 0; aspect-ratio: 1; border-radius: 4px; overflow: hidden;
+.mb-eval { width: 6px; flex: none; border-radius: 3px; overflow: hidden; background: #3c403b; position: relative; }
+.mb-eval > i { position: absolute; left: 0; right: 0; bottom: 0; height: 50%; background: #ece5d6; transition: height 160ms linear; }
+.mb-board { position: relative; flex: 1 1 0; aspect-ratio: 1; border-radius: var(--radius-s); overflow: hidden;
   background: conic-gradient(#8a7a68 25%, #e2d7c5 0 50%, #8a7a68 0 75%, #e2d7c5 0) 0 0 / 25% 25%; }
-.mb-hot { position: absolute; width: 12.5%; height: 12.5%; background: rgba(111, 143, 172, 0.58); }
+.mb-hot { position: absolute; width: 12.5%; height: 12.5%; background: rgba(127, 166, 191, 0.6); }
 .mb-piece { position: absolute; width: 12.5%; height: 12.5%; pointer-events: none; user-select: none; }
-.mb-note { color: var(--highlight); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mb.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-l); padding: 11px 12px; box-sizing: border-box; }
+.mb-note { color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mb.tile { background: var(--surface-1); border: 1px solid transparent; border-radius: var(--radius-l); padding: 11px 12px; box-sizing: border-box; }
 .mb-moves { flex: 1 0 190px; overflow: auto; font-size: var(--fs-s); height: 0; min-height: 100%;
   display: grid; grid-template-columns: 34px 1fr 1fr; gap: 3px 6px; align-content: start; }
 .mb-moves span { color: var(--text-muted); font-variant-numeric: tabular-nums; }

@@ -93,7 +93,7 @@
       (map (lambda (row) (ui:row 'flex 0 (map (lambda (sec) (card s sec width)) row))) (rows-of (cards-in s kinds) per)))
 
     (defun home-cards (s)
-      (let ((admin (cards-in s admin-cards)) (narrow (/ (- home-width (* 3 card-gap)) 4)))
+      (let* ((admin (cards-in s admin-cards)) (per (max 3 (length admin))) (narrow (/ (- home-width (* (- per 1) card-gap)) per)))
         (list
           (card-rows s run-cards 3 card-width)
           (card-rows s watch-cards 3 card-width)
@@ -102,7 +102,7 @@
             (list
               (ui:divider)
               (ui:text (if (hosted? s) "Admin" "Settings") 'muted #t)
-              (card-rows s admin-cards 4 narrow))))))
+              (card-rows s admin-cards per narrow))))))
 
     (defun home-view (s)
       (ui:column 'align "center"

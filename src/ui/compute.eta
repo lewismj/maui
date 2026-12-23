@@ -165,7 +165,7 @@
           (maui:tiles s "compute"
             (ui:tile 'key "settings" 'w 3 'h 5 'min-w 2 'min-h 3 (settings-panel s))
             (ui:tile 'key "usage" 'w 5 'h 5 'min-w 3 'min-h 2 (usage-panel s kind))
-            (ui:tile 'key "allowed" 'w 4 'h 5 'min-w 2 'min-h 3 (load-panel s))
-            (ui:tile 'key "actors" 'w 7 'h 5 'min-w 4 'min-h 2 (actors-panel s kind))
-            (ui:tile 'key "machines" 'w 5 'h 5 'min-w 4 'min-h 3 (machines-panel s))
+            (ui:tile 'key "allowed" 'w 4 'h 3 'min-w 2 'min-h 3 (load-panel s))
+            (ui:tile 'key "machines" 'w 4 'h 6 'min-w 4 'min-h 3 (machines-panel s))
+            (ui:tile 'key "actors" 'w 8 'h 4 'min-w 4 'min-h 2 (actors-panel s kind))
             (if (hosted? s) (people-tiles s) #f)))))))
