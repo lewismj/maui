@@ -158,7 +158,7 @@
         (if (ui:get s 'notice) (ui:text (ui:get s 'notice) 'muted #t) #f)))
 
     (defun stop-button (s)
-      (maui:key "stop" (if (stopping? s) "Stopping" "Stop") "" (lambda () (stop-run! s))))
+      (maui:key "stop" (if (stopping? s) "Stopping" "Stop") (if (stopping? s) "" "go") (lambda () (stop-run! s))))
 
     (defun of (alist key) (assoc-ref key alist))
 
