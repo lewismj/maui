@@ -472,8 +472,8 @@
             (for-each
               (lambda (x)
                 (ui:set! s 'page (car x))
-                (send-event! s "grid" "on-layout" "layout" (list (list (cdr x) 6 7)))
-                (assert-equal (list (cdr x) 6 7) (car (hash-map-ref (ui:get s 'layouts) (car x)))))
+                (send-event! s "grid" "on-layout" "layout" (list (list (cdr x) 0 0 6 7)))
+                (assert-equal (list (cdr x) 0 0 6 7) (car (hash-map-ref (ui:get s 'layouts) (car x)))))
               '(("compute" . "actors") ("database" . "downloads")))
             (assert-true (renders? s))))))
 

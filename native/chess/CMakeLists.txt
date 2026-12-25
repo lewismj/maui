@@ -21,7 +21,7 @@ if(POLICY CMP0167)
 endif()
 
 # A sidecar must run on the Eta minor version it was built with.
-find_package(Eta 0.4 REQUIRED)
+find_package(Eta 0.5 REQUIRED)
 find_package(Boost 1.88 REQUIRED)
 
 add_library(maui_chess MODULE src/native/chess_sidecar.cpp)
