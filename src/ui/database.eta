@@ -3,7 +3,7 @@
 ;;; machine DuckDB may use; and the folder that downloads go to.
 
 (module ui.database
-  (import std.core std.collections std.regex std.ui common.core.text actor.worker data.store data.mongo_store maui.ui ui.picker ui.session)
+  (import std.core std.collections std.regex std.ui common.core.text actor.worker data.store data.mongo_store maui.ui ui.picker ui.session ui.help)
   (export database-view)
   (begin
 
@@ -18,7 +18,7 @@
     ;; The data source in use, and how much is there.
     (defun file-panel (s)
       (let ((facts (ui:get s 'facts)) (mongo (mongo-now? s)))
-        (ui:panel 'title "Data source" 'icon "database"
+        (ui:panel 'title "Data source" 'info (help-in "database" "data-source") 'icon "database"
           (ui:text (if mongo (string-append (store-describe (ui:get s 'db)) ", at " (mongo-where)) (string-append "DuckDB file " (ui:get s 'db))))
           (ui:kv
             (if facts
@@ -28,7 +28,7 @@
 
     ;; Shown while a switch is under way, in place of the choice.
     (defun switching-panel (s w)
-      (ui:panel 'title "Change data source"
+      (ui:panel 'title "Change data source" 'info (help-in "database" "change-data-source")
         (ui:progress (string-append "Switching to " (store-describe (car w)))
           'detail (if (cadr w) "Copying this file's runs into it, then connecting. This can take a while for many runs." "Connecting."))
         (ui:text "Runs cannot start until it is done." 'muted #t)))
@@ -40,7 +40,7 @@
     (defun choice-panel (s)
       (let* ((mongo (mongo-now? s)) (want (or (ui:get s 'store-want #f) (if mongo "mongodb" "duckdb")))
              (name (ui:get s 'mongo-name (or (store-mongo-name (ui:get s 'db)) "maui"))))
-        (ui:panel 'title "Change data source"
+        (ui:panel 'title "Change data source" 'info (help-in "database" "change-data-source")
           (ui:select "Data source"
             '(("duckdb" . "DuckDB: one file on this machine") ("mongodb" . "MongoDB: a database server"))
             'value want
@@ -81,7 +81,7 @@
 
     (defun engine-panel (s)
       (let ((set (lambda (key) (lambda (v) (database-set! s key v)))))
-        (ui:panel 'title "DuckDB"
+        (ui:panel 'title "DuckDB" 'info (help-in "database" "duckdb")
           (ui:dial "Threads" 'min 1 'max processors 'step 1 'whole #t 'value (database-ref s 'threads)
             'hint "Few leave the processors to the games"
             'on-change (set 'threads))
@@ -91,7 +91,7 @@
           (ui:text "Saved in this database, and used at once." 'muted #t))))
 
     (defun downloads-panel (s)
-      (ui:panel 'title "Downloads"
+      (ui:panel 'title "Downloads" 'info (help-in "database" "downloads")
         (ui:text (ui:get s 'downloads))
         (maui:key "folder" "Select" ""
           (lambda () (open-picker! s "Download folder" 'folder (ui:get s 'downloads) (lambda (path) (set-downloads! s path)))))

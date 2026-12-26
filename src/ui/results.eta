@@ -2,7 +2,7 @@
 ;;; runs saved earlier.
 
 (module ui.results
-  (import std.core std.collections std.ui std.chart common.core.text domain.match domain.spsa actor.engine actor.jobs actor.run maui.ui ui.session)
+  (import std.core std.collections std.ui std.chart common.core.text domain.match domain.spsa actor.engine actor.jobs actor.run maui.ui ui.session ui.help)
   (export results-view runs-table status-text)
   (begin
 
@@ -29,6 +29,7 @@
     (defun run-panel (s kind view)
       (ui:panel
         'title (string-append "Run " (number->string (view-ref view 'id)))
+        'info (help-in "run" "run")
         (ui:text (config-title (view-ref view 'config)))
         (progress s kind view)
         (if (= 0 (of (view-ref view 'summary) 'games))
@@ -98,7 +99,7 @@
       (let* ((u (view-ref view 'summary)) (games (of u 'games)) (level (caddr (of u 'counts))) (test (of (view-ref view 'config) 'test)))
         (list
           (llr-chart view)
-          (ui:panel 'title "Result"
+          (ui:panel 'title "Result" 'info (help-in "run" "result-sprt")
             (ui:row 'flex 0
               (ui:stat "LLR" (fixed (of u 'llr) 2))
               (ui:stat "Elo" (if (of u 'elo) (fixed (car (of u 'elo)) 1) "n/a"))
@@ -187,12 +188,12 @@
             'on-select (lambda (i) (ui:set! s 'parameter (if (equal? i chosen) #f i)))
             'max-height 420
             'flex 0)
-          (ui:panel 'title "Games"
+          (ui:panel 'title "Games" 'info (help-in "run" "games-summary")
             (ui:kv (append (list (cons "Games" (number->string (of u 'games))) (cons "Plus side won / drawn / lost" (wdl-text u))) (speed s "spsa" view))))
           (faults (fault-rows '("Plus" "Minus") (of u 'faults)))
           (if (live? s "spsa")
             #f
-            (ui:panel 'title "Values to copy"
+            (ui:panel 'title "Values to copy" 'info (help-in "run" "values-to-copy")
               (ui:input "In the same format" 'multiline #t 'rows (max 2 (min 12 (length params))) 'value (params->text params now))
               (maui:key "open" "Test these values" "go" (lambda () (test-values! s)))
               (ui:text "Sets up an SPRT of the tuned values against those the tuning began with." 'muted #t))))))
@@ -273,7 +274,7 @@
               'title "Head to head"
               'max-height 360
               'flex 0))
-          (ui:panel 'title "Games"
+          (ui:panel 'title "Games" 'info (help-in "run" "games-summary")
             (ui:kv (append (list (cons "Games" (number->string (of u 'games)))) (speed s "match" view))))
           (faults
             (apply append
@@ -313,4 +314,4 @@
         (ui:column 'width 500
           (if view
             (list (run-panel s kind view) (case (string->symbol kind) ((sprt) (sprt-results s view)) ((spsa) (spsa-results s view)) (else (match-results s view))))
-            (ui:panel 'title "Results" (ui:text (if (live? s kind) "Starting..." "Nothing has been played yet.") 'muted #t))))))))
+            (ui:panel 'title "Results" 'info (help-in "run" "results") (ui:text (if (live? s kind) "Starting..." "Nothing has been played yet.") 'muted #t))))))))

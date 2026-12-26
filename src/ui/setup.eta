@@ -1,7 +1,7 @@
 ;;; ui/setup.eta -- The left column: what to play, and the run being played.
 
 (module ui.setup
-  (import std.core std.collections std.ui common.core.text actor.engine actor.run maui.ui ui.session ui.picker ui.upload)
+  (import std.core std.collections std.ui common.core.text actor.engine actor.run maui.ui ui.session ui.picker ui.upload ui.help)
   (export setup-view)
   (begin
 
@@ -165,7 +165,7 @@
     ;; How the run on the page is played.
     (defun conditions-panel (view)
       (let* ((config (view-ref view 'config)) (engines (or (of config 'engines) (list (or (of config 'new) (of config 'engine))))) (first (car engines)) (base (of config 'base)))
-        (ui:panel 'title "Conditions"
+        (ui:panel 'title "Conditions" 'info (help-in "run" "conditions")
           (ui:kv
             (append
               (list (cons "Time control" (of config 'tc))
@@ -189,7 +189,7 @@
 
     ;; In place of the form while a run plays.
     (defun playing-panel (s kind)
-      (ui:panel 'title (if (job-view s) "Playing" "Starting")
+      (ui:panel 'title (if (job-view s) "Playing" "Starting") 'info (help-in "run" "playing")
         (let ((f (ui:get s 'fetching)))
           (if f
             (ui:progress "Copying the opening book from the database" 'value (/ (* 1.0 (car f)) (max 1 (cdr f)))
@@ -205,7 +205,7 @@
           ((playing? s kind) (list (playing-panel s kind) (if (view-of s kind) (conditions-panel (view-of s kind)) #f) (messages s)))
           (else
             ;; Start comes first: a long form would take it out of sight.
-            (ui:panel 'title "New run"
+            (ui:panel 'title "New run" 'info (help-in "run" (string-append "new-run-" kind))
               (if (job-kind s)
                 (ui:text (string-append "One run plays at a time, and one is playing: " (kind-title (job-kind s)) ".") 'tone "warning")
                 (list

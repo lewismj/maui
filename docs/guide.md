@@ -263,10 +263,10 @@ next run:
   cores.
 - **Threads** and **Hash for each engine** are the UCI options of those names.
 
-**Most these settings allow** adds them up: the most a run could use, not what
-is in use now. It warns when engines would have to share cores: they then play
-slower, and may lose on time. Only one engine of a game thinks at a time, so a
-game needs the threads of one engine but the hash of two.
+The panel's ⓘ adds them up under **Limits**: the most a run could use, not
+what is in use now. Only one engine of a game thinks at a time, so a game needs
+the threads of one engine but the hash of two. The panel warns when engines
+would have to share cores: they then play slower, and may lose on time.
 
 **Playing now** is the run being played: how many threads are thinking on this
 machine, the games playing, how much of the run has finished, and the engines and
@@ -277,7 +277,7 @@ an actor of its own, which plays both games and ends.
 
 **Actors** shows what this machine's actors did in the last 20 seconds:
 
-- **When each ran** has a lane for each actor (the run, its pairs, the pages
+- **Timeline** has a lane for each actor (the run, its pairs, the pages
   and Maui's service), with the moments it ran, and messages as arrows between
   lanes.
 - **Who messages whom** draws the actors with the messages each has sent the
@@ -287,7 +287,8 @@ Pairs played on other machines are not shown. Maui traces its actors only
 while this page is open.
 
 The tiles on this page and on **Data source** move and resize like those of a
-run's page: drag one by its title, or by its bottom right corner.
+run's page: drag one by its title, or by its bottom right corner. On every page,
+a panel's ⓘ says what it shows.
 
 ## Data source: runs, books and downloads
 
@@ -353,7 +354,7 @@ appear beside the ones played here.
    eta run -- worker --engines engines --listen 10.0.0.5:9100 --concurrency 8
    ```
 
-3. On the Compute page, type its address and how many games it may play, and
+3. On the Compute page, under **Configure compute**, type its address and how many games it may play, and
    press **Add**. The list says whether it is ready, or why it is not.
 
 The next run uses every machine that is ready, as well as this one. From the

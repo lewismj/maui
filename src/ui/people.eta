@@ -4,7 +4,7 @@
 ;;; (actor/service.eta); these only show it.
 
 (module ui.people
-  (import std.core std.collections std.time std.ui common.core.text maui.ui ui.session)
+  (import std.core std.collections std.time std.ui common.core.text maui.ui ui.session ui.help)
   (export people-view access-view admin-dialog busy-view sign-in-view)
   (begin
 
@@ -101,7 +101,7 @@
 
     (defun person-panel (s rows)
       (let* ((name (ui:get s 'person-open #f)) (found (filter (lambda (p) (equal? name (of p 'person))) rows)))
-        (ui:panel 'title (if (pair? found) name "A person")
+        (ui:panel 'title (if (pair? found) name "A person") 'info (help-in "people" "a-person")
           (if (null? found)
             (ui:text "Choose someone to approve, refuse or turn off." 'muted #t)
             (let ((status (of (car found) 'status)) (act (lambda (icon label tone status) (list (list icon label #f (lambda () (set-person! s name status)) tone)))))
@@ -116,7 +116,7 @@
                 (ui:text "Turning someone off ends their pages and stops their runs at once; their runs are kept." 'muted #t)))))))
 
     (defun add-panel (s)
-      (ui:panel 'title "Let someone in"
+      (ui:panel 'title "Let someone in" 'info (help-in "people" "let-in")
         (ui:text "Someone who has not asked yet, by their GitHub name." 'muted #t)
         (ui:row 'flex 0 'align "end"
           (ui:column (ui:input "Person" 'value (ui:get s 'person-new "") 'on-change (lambda (v) (ui:set! s 'person-new v))))
@@ -125,7 +125,7 @@
     (defun audit-list (s)
       (let ((rows (audit-rows s)))
         (if (null? rows)
-          (ui:panel 'title "What admins did" (ui:text "Nothing yet." 'muted #t))
+          (ui:panel 'title "What admins did" 'info (help-in "people" "audit") (ui:text "Nothing yet." 'muted #t))
           (maui:list '(("When" "left") ("Who" "left") ("What" "left") ("Detail" "wide"))
             (map (lambda (r) (list (when-text (of r 'happened)) (of r 'person) (of r 'what) (of r 'detail))) rows)
             'title "What admins did, and sign-ins"
@@ -135,12 +135,12 @@
       (let ((rows (people-rows s)))
         (ui:row
           (ui:column
-            (if (null? rows) (ui:panel 'title "People" (ui:text "Nobody has asked yet." 'muted #t)) (people-list s rows))
+            (if (null? rows) (ui:panel 'title "People" 'info (help-in "people" "people") (ui:text "Nobody has asked yet." 'muted #t)) (people-list s rows))
             (audit-list s))
           (ui:column 'width 420
             (person-panel s rows)
             (add-panel s)
-            (ui:panel 'title "Admin"
+            (ui:panel 'title "Admin" 'info (help-in "people" "admin")
               (ui:text "Admins are named in the admins file on the server, not here." 'muted #t)
               (maui:key "lock" "Lock admin rights" "" (lambda () (admin-sign-out! s))))
             (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)

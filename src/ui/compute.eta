@@ -1,9 +1,9 @@
 ;;; ui/compute.eta -- The Compute page: how much of this machine runs may use,
-;;; the most that adds up to, other machines to play on, what the run is
+;;; the limits that sets (under its ⓘ), other machines to play on, what the run is
 ;;; using now and the pairs it is playing, and a trace of this machine's actors.
 
 (module ui.compute
-  (import std.core std.collections std.actor.node std.actor.trace std.chart std.ui common.core.text actor.engine actor.run actor.tracer actor.worker maui.ui ui.session)
+  (import std.core std.collections std.actor.node std.actor.trace std.chart std.ui common.core.text actor.engine actor.run actor.tracer actor.worker maui.ui ui.help ui.session)
   (export compute-view)
   (begin
 
@@ -11,10 +11,26 @@
 
     (defun count-of (n one many) (string-append (number->string n) " " (if (= n 1) one many)))
 
+    (defun memory-text (mb) (if (>= mb 1024) (string-append (fixed (/ mb 1024.0) 1) " GB") (string-append (number->string mb) " MB")))
+
+    ;; The settings' ⓘ page: help/compute/settings.md, then the limits they set
+    ;; now, the most a run could use with every game playing. One engine of a
+    ;; game thinks at a time, but both keep their hash.
+    (defun settings-help (games threads hash)
+      (let ((row (lambda (label value) (string-append "| " label " | " value " |\n"))))
+        (string-append
+          (or (help-in "compute" "settings") "")
+          "\n## Limits\n\nThe most a run could use on this machine with these settings, not what is in use now:\n\n| | |\n|---|---|\n"
+          (row "Games at once" (number->string games))
+          (row "Engines" (number->string (* 2 games)))
+          (row "Threads" (string-append (number->string (* games threads)) " of " (number->string processors)))
+          (row "Hash" (memory-text (* 2 games hash))))))
+
     (defun settings-panel (s)
-      (let ((set (lambda (key) (lambda (v) (compute-set! s key v)))))
-        (ui:panel 'title "Settings"
-          (ui:dial "Most games at once, here" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'games)
+      (let* ((set (lambda (key) (lambda (v) (compute-set! s key v))))
+             (games (compute-ref s 'games)) (threads (* games (compute-ref s 'threads))))
+        (ui:panel 'title "Settings" 'info (settings-help games (compute-ref s 'threads) (compute-ref s 'hash))
+          (ui:dial "Most games at once, here" 'min 1 'max processors 'step 1 'whole #t 'value games
             'hint "The top of the dial on each run's page"
             'on-change (set 'games))
           (ui:dial "Threads for each engine" 'min 1 'max processors 'step 1 'whole #t 'value (compute-ref s 'threads)
@@ -23,23 +39,8 @@
           (ui:dial "Hash for each engine (MB)" 'min 1 'max 4096 'step 1 'whole #t 'log #t 'value (compute-ref s 'hash)
             'hint "The UCI option Hash"
             'on-change (set 'hash))
-          (ui:text "Saved, and used by the next run. A UCI option typed on a run's own page comes first." 'muted #t))))
-
-    (defun memory-text (mb) (if (>= mb 1024) (string-append (fixed (/ mb 1024.0) 1) " GB") (string-append (number->string mb) " MB")))
-
-    ;; The most the settings allow, with every game playing. One engine of a game
-    ;; thinks at a time, but both keep their hash.
-    (defun load-panel (s)
-      (let* ((games (compute-ref s 'games))
-             (threads (* games (compute-ref s 'threads)))
-             (memory (* 2 games (compute-ref s 'hash))))
-        (ui:panel 'title "Most these settings allow"
-          (ui:text "The most a run could use on this machine, not what is in use now." 'muted #t)
-          (ui:kv
-            (list (cons "Games at once" (number->string games))
-              (cons "Engines" (number->string (* 2 games)))
-              (cons "Threads" (string-append (number->string threads) " of " (number->string processors)))
-              (cons "Hash" (memory-text memory))))
+          (ui:text "Saved, and used by the next run. The limits they set are under ⓘ." 'muted #t)
+          ;; What would go wrong with every game playing.
           (cond
             ((> threads processors)
              (ui:text "More threads than the machine has: engines will wait for each other and lose on time." 'tone "critical"))
@@ -56,7 +57,7 @@
 
     (defun machines-panel (s)
       (let ((machines (compute-ref s 'machines)))
-        (ui:panel 'title "Other machines"
+        (ui:panel 'title "Configure compute" 'info (help-in "compute" "machines")
           (if (null? machines)
             #f
             (maui:list '(("Address" "left") ("Games at once" "right") ("State" "wide"))
@@ -69,7 +70,7 @@
           (ui:row 'flex 0 'align "end"
             (ui:column (entry s 'new-address "Address" "10.0.0.5:9100"))
             (ui:column 'width 100 (entry s 'new-games "Games at once" "4"))
-            (maui:controls "Other machines"
+            (maui:controls "Configure compute"
               (cons (list "add" "Add" #f (lambda () (add-machine! s)))
                 (if (null? machines) '() (list (list "retry" "Check all" #f (lambda () (check-machines! s))))))
               'flex 0)))))
@@ -105,7 +106,7 @@
       (let* ((view (and kind (job-view s))) (config (and view (view-ref view 'config)))
              (slots (if view (ui:get s 'slots) '())) (here (filter (lambda (x) (equal? (of (hash-map-ref x 'data) 'machine) (node-name))) slots))
              (threads (if config (* (max 1 (highest-option config "Threads")) (length (filter playing-now? here))) 0)))
-        (ui:panel 'title "Playing now"
+        (ui:panel 'title "Playing now" 'info (help-in "compute" "playing-now")
           (if view
             (ui:text (string-append (kind-title kind) ", run " (number->string (view-ref view 'id))))
             (ui:text (if kind "The run is starting." "Nothing is running: no games and no engines.") 'muted #t))
@@ -140,10 +141,10 @@
     (defun actors-panel (s)
       (let* ((trace (ui:get s 'trace)) (events (and trace (car trace))) (names (if trace (cadr trace) '()))
              (dropped (if trace (caddr trace) 0)) (shown (ui:get s 'trace-view)))
-        (ui:panel 'title "Actors"
+        (ui:panel 'title "Actors" 'info (help-in "compute" "actors")
           (ui:text (string-append "What this machine's actors did in the last " trace-seconds
                      " seconds. Pairs played on other machines are not shown. Traced only while this page is open.") 'muted #t)
-          (ui:tabs '(("timeline" . "When each ran") ("messages" . "Who messages whom"))
+          (ui:tabs '(("timeline" . "Timeline") ("messages" . "Who messages whom"))
             'value shown
             'on-change (lambda (v) (ui:set! s 'trace-view v))
             (cond
@@ -151,12 +152,12 @@
               ((null? events) (ui:text (string-append "No actor has done anything in the last " trace-seconds " seconds.") 'muted #t))
               ((string=? shown "messages")
                (let ((graph (trace-message-graph events names)))
-                 (chart:dag (cdr (assq 'nodes graph)) (cdr (assq 'edges graph)) 'height 360)))
+                 (chart:dag (cdr (assq 'nodes graph)) (cdr (assq 'edges graph)) 'height 180)))
               (else
                 (let ((timeline (trace-timeline events names)))
                   (chart:timeline (cdr (assq 'lanes timeline))
                     'spans (cdr (assq 'spans timeline)) 'marks (cdr (assq 'marks timeline)) 'arrows (cdr (assq 'arrows timeline))
-                    'window (* 1000 tracer-keep-ms) 'height 360)))))
+                    'window (* 1000 tracer-keep-ms) 'height 180)))))
           (if (> dropped 0)
             (ui:text (string-append (number->string dropped) " events were lost: there were too many to keep.") 'muted #t)
             #f))))
@@ -165,14 +166,14 @@
     (defun people-tiles (s)
       (let ((limits (compute-ref s 'person-limits)))
         (list
-          (ui:tile 'key "person" 'x 0 'y 15 'w 6 'h 4 'min-w 2 'min-h 3 (ui:panel 'title "Each person"
+          (ui:tile 'key "person" 'x 0 'y 13 'w 6 'h 4 'min-w 2 'min-h 3 (ui:panel 'title "Each person" 'info (help-in "compute" "person")
             (ui:dial "Most slots for each person" 'min 0 'max 4096 'step 1 'whole #t 'value (compute-ref s 'person-slots)
               'hint "0 for no limit. A slot is a core for one game"
               'on-change (lambda (v) (compute-set! s 'person-slots v)))
             (ui:dial "Most runs playing or waiting" 'min 1 'max 100 'step 1 'whole #t 'value (compute-ref s 'person-runs)
               'hint "For each person"
               'on-change (lambda (v) (compute-set! s 'person-runs v)))))
-          (ui:tile 'key "exceptions" 'x 6 'y 15 'w 6 'h 4 'min-w 3 'min-h 3 (ui:panel 'title "Exceptions"
+          (ui:tile 'key "exceptions" 'x 6 'y 13 'w 6 'h 4 'min-w 3 'min-h 3 (ui:panel 'title "Exceptions" 'info (help-in "compute" "exceptions")
             (if (null? limits)
               (ui:text "Everyone has the same limit." 'muted #t)
               (maui:list '(("Person" "left") ("Most slots" "right"))
@@ -195,11 +196,10 @@
         (list
           (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
           (maui:tiles s "compute"
-            ;; The actors across the top; under them, left, the settings, what
-            ;; they allow and other machines, and right, what is playing.
-            (ui:tile 'key "settings" 'x 0 'y 6 'w 3 'h 5 'min-w 2 'min-h 3 (settings-panel s))
-            (ui:tile 'key "allowed" 'x 3 'y 6 'w 3 'h 5 'min-w 2 'min-h 3 (load-panel s))
-            (ui:tile 'key "machines" 'x 0 'y 11 'w 6 'h 4 'min-w 4 'min-h 3 (machines-panel s))
-            (ui:tile 'key "playing" 'x 6 'y 6 'w 6 'h 9 'min-w 4 'min-h 3 (playing-panel s kind))
-            (ui:tile 'key "actors" 'x 0 'y 0 'w 12 'h 6 'min-w 4 'min-h 4 (actors-panel s))
+            ;; The actors across the top; under them, left, the settings and
+            ;; other machines, and right, what is playing.
+            (ui:tile 'key "settings" 'x 0 'y 4 'w 6 'h 5 'min-w 2 'min-h 3 (settings-panel s))
+            (ui:tile 'key "machines" 'x 0 'y 9 'w 6 'h 4 'min-w 4 'min-h 3 (machines-panel s))
+            (ui:tile 'key "playing" 'x 6 'y 4 'w 6 'h 9 'min-w 4 'min-h 3 (playing-panel s kind))
+            (ui:tile 'key "actors" 'x 0 'y 0 'w 12 'h 4 'min-w 4 'min-h 3 (actors-panel s))
             (if (hosted? s) (people-tiles s) #f)))))))

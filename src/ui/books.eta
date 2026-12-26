@@ -6,13 +6,13 @@
 ;;; own machine with MongoDB, a book of any size is added from its file.
 
 (module ui.books
-  (import std.core std.collections std.ui common.core.text data.store maui.ui ui.picker ui.session ui.upload)
+  (import std.core std.collections std.ui common.core.text data.store maui.ui ui.picker ui.session ui.upload ui.help)
   (export books-view)
   (begin
 
     (defun add-panel (s)
       (let ((any-size (and (books-in-db? s) (not (hosted? s)))))
-        (ui:panel 'title "Upload a book" 'icon "file-text"
+        (ui:panel 'title "Upload a book" 'info (help-in "books" "upload-book") 'icon "file-text"
           (ui:text (string-append "Data source: " (if (books-in-db? s) "" "DuckDB, ") (store-describe (ui:get s 'db))))
           (ui:text
             (string-append "An EPD or PGN file" (if any-size "" " up to 1 MB") ". It is stored in "
@@ -31,7 +31,7 @@
         (ui:column 'width 760
           (add-panel s)
           (if (null? books)
-            (ui:panel 'title "Books" (ui:text "No books yet." 'muted #t))
+            (ui:panel 'title "Books" 'info (help-in "books" "books") (ui:text "No books yet." 'muted #t))
             (maui:list '(("Book" "wide") ("Openings" "right") ("Size" "right"))
               (map (lambda (b) (list (car b) (count-text (caddr b)) (size-text (cadr b)))) books)
               'title "Books"

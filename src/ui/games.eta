@@ -3,7 +3,7 @@
 ;;; Saved games are listed, and can be played through.
 
 (module ui.games
-  (import std.core std.collections std.ui common.core.text domain.record actor.engine actor.run maui.ui ui.session)
+  (import std.core std.collections std.ui common.core.text domain.record actor.engine actor.run maui.ui ui.session ui.help)
   (export run-header games-view games-table replay-view)
   (begin
 
@@ -119,7 +119,7 @@
         (ui:panel (ui:row 'flex 0 (part "New" 'new) (part "Base" 'base) (part "Opening book" 'book)))))
 
     (defun waiting (s kind)
-      (ui:panel 'title "Games"
+      (ui:panel 'title "Games" 'info (help-in "run" "games-waiting")
         (ui:text
           (cond ((string=? kind "everyone") "The boards show here when its next games start.")
             ((playing? s kind) "Checking the engines and their files; the boards appear when the first games start.")
@@ -159,7 +159,7 @@
         (if (or (not found) (not (has-games? s kind)))
           #f
           (let ((config (view-ref view 'config)) (engine (view-ref view 'engine)) (total (car found)) (games (cadr found)))
-            (ui:panel 'title "Games of this run"
+            (ui:panel 'title "Games of this run" 'info (help-in "run" "games-of-run")
               (ui:row 'flex 0 'align "end"
                 (ui:select "Engine"
                   (append (if (many-engines? config) '(("all" . "All engines")) '())

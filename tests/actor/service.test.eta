@@ -223,7 +223,7 @@
                  ;; Your own machine's page: Compute needs no admin password.
                  (s (let ((s (session-state db))) (start-session! s) (ui:set! s 'page "compute") s))
                  (names (lambda () (let ((t (ui:get s 'trace))) (if (and t (car t)) (map cdr (cadr t)) '()))))
-                 (named? (lambda (prefix) (any? (lambda (n) (and (>= (string-length n) (string-length prefix)) (string=? prefix (substring n 0 (string-length prefix))))) (names))))
+                 (named? (lambda (head) (any? (lambda (n) (and (>= (string-length n) (string-length head)) (string=? head (substring n 0 (string-length head))))) (names))))
                  (ticking (lambda (done?) (lambda () (session-tick! s) (done?)))))
             (assert-true (wait-for 60 (ticking (lambda () (and (named? (string-append "Run " (number->string id))) (named? "Pair ")))))
               "the run and its pairs are named")

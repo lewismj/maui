@@ -4,7 +4,7 @@
 ;;; games to play through. Nothing here changes a run.
 
 (module ui.everyone
-  (import std.core std.collections std.ui common.core.text actor.run maui.ui ui.session ui.results ui.games)
+  (import std.core std.collections std.ui common.core.text actor.run maui.ui ui.session ui.results ui.games ui.help)
   (export everyone-view)
   (begin
 
@@ -34,7 +34,7 @@
       (let* ((id (view-ref v 'id)) (config (view-ref v 'config)) (summary (view-ref v 'summary)) (row (filter (lambda (r) (equal? id (of r 'id))) rows))
              (p (run-progress v))
              (done (cadr p)) (total (caddr p)))
-        (ui:panel 'title (string-append "Run " (number->string id))
+        (ui:panel 'title (string-append "Run " (number->string id)) 'info (help-in "everyone" "everyone-run")
           (ui:text (config-title config))
           (ui:text (string-append "Owner: " (owner-text (and (pair? row) (of (car row) 'owner)))) 'muted #t)
           (ui:progress (if (pair? row) (state-text (car row)) (status-text (view-ref v 'status)))
@@ -58,12 +58,12 @@
           (ui:row 'flex 0
             (ui:column
               (if (null? rows)
-                (ui:panel 'title "Everyone's runs" (ui:text "No runs yet." 'muted #t))
+                (ui:panel 'title "Everyone's runs" 'info (help-in "everyone" "everyone") (ui:text "No runs yet." 'muted #t))
                 (runs-list s rows)))
             (ui:column 'width 520
               (if v
                 (run-panel s v rows)
-                (ui:panel 'title "A run" (ui:text "Choose a run to see how it is going, its boards and its games." 'muted #t)))))
+                (ui:panel 'title "A run" 'info (help-in "everyone" "everyone-run") (ui:text "Choose a run to see how it is going, its boards and its games." 'muted #t)))))
           (cond ((not v) #f)
             ((replay-of s "everyone") (replay-view s "everyone"))
             (else (list (run-header s "everyone") (games-view s "everyone") (games-table s "everyone")))))))))
