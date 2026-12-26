@@ -1,9 +1,9 @@
 ;;; ui/compute.eta -- The Compute page: how much of this machine runs may use,
-;;; what that adds up to, other machines to play on, and what each actor is
-;;; doing now.
+;;; the most that adds up to, other machines to play on, what the run is
+;;; using now and the pairs it is playing, and a trace of this machine's actors.
 
 (module ui.compute
-  (import std.core std.collections std.actor.node std.ui common.core.text actor.engine actor.run actor.worker maui.ui ui.session)
+  (import std.core std.collections std.actor.node std.actor.trace std.chart std.ui common.core.text actor.engine actor.run actor.tracer actor.worker maui.ui ui.session)
   (export compute-view)
   (begin
 
@@ -33,7 +33,7 @@
       (let* ((games (compute-ref s 'games))
              (threads (* games (compute-ref s 'threads)))
              (memory (* 2 games (compute-ref s 'hash))))
-        (ui:panel 'title "What these settings allow"
+        (ui:panel 'title "Most these settings allow"
           (ui:text "The most a run could use on this machine, not what is in use now." 'muted #t)
           (ui:kv
             (list (cons "Games at once" (number->string games))
@@ -77,22 +77,6 @@
     ;; One actor plays each pair of games, and shows as a board.
     (defun playing-now? (slot) (not (hash-map-ref slot 'result)))
 
-    (defun actors-panel (s kind)
-      (let ((slots (ui:get s 'slots)))
-        (ui:panel 'title "Actors"
-          (if (or (not kind) (null? slots))
-            (ui:text (if kind "The run is starting." "Nothing is running. While a run plays, each pair of games has an actor of its own, listed here.") 'muted #t)
-            (maui:list '(("Actor" "left") ("Machine" "left") ("Pair" "right") ("Game" "right") ("Moves" "right") ("Doing" "wide"))
-              (map-indexed
-                (lambda (i slot)
-                  (list (number->string (+ i 1)) (machine-name (of (hash-map-ref slot 'data) 'machine))
-                    (number->string (+ 1 (hash-map-ref slot 'pair)))
-                    (string-append (number->string (hash-map-ref slot 'game)) " of 2")
-                    (number->string (length (of (hash-map-ref slot 'data) 'sans)))
-                    (if (playing-now? slot) "Playing" "Between games")))
-                slots)
-              'flex 0)))))
-
     ;; The highest value of a UCI option among the engines of a run.
     (defun highest-option (config name)
       (foldl
@@ -101,14 +85,27 @@
         0
         (or (of config 'engines) (filter (lambda (x) x) (list (of config 'new) (of config 'base) (of config 'engine))))))
 
-    ;; What the run being played uses now: worked out from the games on the
-    ;; boards and the engines' options, not measured. One engine of a game
-    ;; thinks at a time; both keep their hash, also between games.
-    (defun usage-panel (s kind)
+    ;; The pairs being played, a row each.
+    (defun pairs-list (slots)
+      (maui:list '(("Pair" "right") ("Machine" "left") ("Game" "right") ("Moves" "right") ("Doing" "wide"))
+        (map
+          (lambda (slot)
+            (list (number->string (+ 1 (hash-map-ref slot 'pair))) (machine-name (of (hash-map-ref slot 'data) 'machine))
+              (string-append (number->string (hash-map-ref slot 'game)) " of 2")
+              (number->string (length (of (hash-map-ref slot 'data) 'sans)))
+              (if (playing-now? slot) "Playing" "Between games")))
+          slots)
+        'flex 0))
+
+    ;; What the run being played uses now, worked out from the games on the
+    ;; boards and the engines' options, not measured (one engine of a game
+    ;; thinks at a time; both keep their hash, also between games), and the
+    ;; pairs it is playing.
+    (defun playing-panel (s kind)
       (let* ((view (and kind (job-view s))) (config (and view (view-ref view 'config)))
              (slots (if view (ui:get s 'slots) '())) (here (filter (lambda (x) (equal? (of (hash-map-ref x 'data) 'machine) (node-name))) slots))
              (threads (if config (* (max 1 (highest-option config "Threads")) (length (filter playing-now? here))) 0)))
-        (ui:panel 'title "Compute usage"
+        (ui:panel 'title "Playing now"
           (if view
             (ui:text (string-append (kind-title kind) ", run " (number->string (view-ref view 'id))))
             (ui:text (if kind "The run is starting." "Nothing is running: no games and no engines.") 'muted #t))
@@ -126,21 +123,56 @@
                 (ui:kv
                   (list (cons "Engines, here" (number->string (* 2 (length here))))
                     (cons "Their hash, at most" (memory-text (* 2 (length here) (highest-option config "Hash"))))
-                    (cons "Games on other machines" (number->string (- (length slots) (length here))))
-                    (cons "Games a minute" (number->string (exact (round (games-a-minute view)))))))))))))
+                    (cons "Games a minute" (number->string (exact (round (games-a-minute view)))))))
+                (if (null? slots)
+                  #f
+                  (list
+                    (ui:text (string-append "Pairs being played: " (number->string (length slots)) ", "
+                               (number->string (length here)) " here. Each has an actor of its own, which plays both games.") 'muted #t)
+                    (pairs-list slots)))))))))
+
+    ;; --- the actors ------------------------------------------------------
+
+    (define trace-seconds (number->string (exact (round (/ tracer-keep-ms 1000)))))
+
+    ;; This machine's actors over the last seconds (actor/tracer.eta): when each
+    ;; ran and the messages between them, or who messages whom.
+    (defun actors-panel (s)
+      (let* ((trace (ui:get s 'trace)) (events (and trace (car trace))) (names (if trace (cadr trace) '()))
+             (dropped (if trace (caddr trace) 0)) (shown (ui:get s 'trace-view)))
+        (ui:panel 'title "Actors"
+          (ui:text (string-append "What this machine's actors did in the last " trace-seconds
+                     " seconds. Pairs played on other machines are not shown. Traced only while this page is open.") 'muted #t)
+          (ui:tabs '(("timeline" . "When each ran") ("messages" . "Who messages whom"))
+            'value shown
+            'on-change (lambda (v) (ui:set! s 'trace-view v))
+            (cond
+              ((not events) (ui:text "Starting the trace." 'muted #t))
+              ((null? events) (ui:text (string-append "No actor has done anything in the last " trace-seconds " seconds.") 'muted #t))
+              ((string=? shown "messages")
+               (let ((graph (trace-message-graph events names)))
+                 (chart:dag (cdr (assq 'nodes graph)) (cdr (assq 'edges graph)) 'height 360)))
+              (else
+                (let ((timeline (trace-timeline events names)))
+                  (chart:timeline (cdr (assq 'lanes timeline))
+                    'spans (cdr (assq 'spans timeline)) 'marks (cdr (assq 'marks timeline)) 'arrows (cdr (assq 'arrows timeline))
+                    'window (* 1000 tracer-keep-ms) 'height 360)))))
+          (if (> dropped 0)
+            (ui:text (string-append (number->string dropped) " events were lost: there were too many to keep.") 'muted #t)
+            #f))))
 
     ;; Hosted: how the slots are shared between people (actor/service.eta).
     (defun people-tiles (s)
       (let ((limits (compute-ref s 'person-limits)))
         (list
-          (ui:tile 'key "person" 'w 4 'h 4 'min-w 2 'min-h 3 (ui:panel 'title "Each person"
+          (ui:tile 'key "person" 'x 0 'y 15 'w 6 'h 4 'min-w 2 'min-h 3 (ui:panel 'title "Each person"
             (ui:dial "Most slots for each person" 'min 0 'max 4096 'step 1 'whole #t 'value (compute-ref s 'person-slots)
               'hint "0 for no limit. A slot is a core for one game"
               'on-change (lambda (v) (compute-set! s 'person-slots v)))
             (ui:dial "Most runs playing or waiting" 'min 1 'max 100 'step 1 'whole #t 'value (compute-ref s 'person-runs)
               'hint "For each person"
               'on-change (lambda (v) (compute-set! s 'person-runs v)))))
-          (ui:tile 'key "exceptions" 'w 4 'h 4 'min-w 3 'min-h 3 (ui:panel 'title "Exceptions"
+          (ui:tile 'key "exceptions" 'x 6 'y 15 'w 6 'h 4 'min-w 3 'min-h 3 (ui:panel 'title "Exceptions"
             (if (null? limits)
               (ui:text "Everyone has the same limit." 'muted #t)
               (maui:list '(("Person" "left") ("Most slots" "right"))
@@ -163,9 +195,11 @@
         (list
           (if (ui:get s 'problem) (ui:text (ui:get s 'problem) 'tone "critical") #f)
           (maui:tiles s "compute"
-            (ui:tile 'key "settings" 'w 3 'h 5 'min-w 2 'min-h 3 (settings-panel s))
-            (ui:tile 'key "usage" 'w 5 'h 5 'min-w 3 'min-h 2 (usage-panel s kind))
-            (ui:tile 'key "allowed" 'w 4 'h 3 'min-w 2 'min-h 3 (load-panel s))
-            (ui:tile 'key "machines" 'w 4 'h 6 'min-w 4 'min-h 3 (machines-panel s))
-            (ui:tile 'key "actors" 'w 8 'h 4 'min-w 4 'min-h 2 (actors-panel s kind))
+            ;; The actors across the top; under them, left, the settings, what
+            ;; they allow and other machines, and right, what is playing.
+            (ui:tile 'key "settings" 'x 0 'y 6 'w 3 'h 5 'min-w 2 'min-h 3 (settings-panel s))
+            (ui:tile 'key "allowed" 'x 3 'y 6 'w 3 'h 5 'min-w 2 'min-h 3 (load-panel s))
+            (ui:tile 'key "machines" 'x 0 'y 11 'w 6 'h 4 'min-w 4 'min-h 3 (machines-panel s))
+            (ui:tile 'key "playing" 'x 6 'y 6 'w 6 'h 9 'min-w 4 'min-h 3 (playing-panel s kind))
+            (ui:tile 'key "actors" 'x 0 'y 0 'w 12 'h 6 'min-w 4 'min-h 4 (actors-panel s))
             (if (hosted? s) (people-tiles s) #f)))))))

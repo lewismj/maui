@@ -8,7 +8,7 @@
 ;;; play and when to stop are its callbacks.
 
 (module actor.match
-  (import std.core std.collections std.actor std.time common.core.text domain.adjudicate domain.clock actor.engine actor.game)
+  (import std.core std.collections std.actor std.time common.core.text domain.adjudicate domain.clock actor.engine actor.game actor.tracer)
   (export make-pair make-place place-name place-games here play-for! guard! run-pairs! place-spec set-rejoin-ms! stop-overdue! pair-score pair-wins-less-losses)
   (begin
 
@@ -99,7 +99,8 @@
       (make-place 'here games
         (lambda (id pair)
           (let* ((owner (self)) (pid (spawn (lambda () (play-for! owner id (lambda () pair))))))
-            (guard! owner pid)
+            (tracer-name! pid (string-append "Pair " (number->string (+ id 1))))
+            (tracer-name! (guard! owner pid) (string-append "Guard, pair " (number->string (+ id 1))))
             pid))
         (lambda () #f)))
 

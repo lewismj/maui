@@ -212,6 +212,30 @@
               (assert-true (pair? (ui:render (maui-view bob)))))
             (assert-equal '() (runs-of bob "match") "nothing of ann's is bob's")))))
 
-    (define suite (make-group "service" (list test-outlives test-fair test-service-stops test-process-stops test-everyone test-everyone-live)))
+    ;; The Compute page's trace: the run's actors under the names Maui gives
+    ;; them, drawn both ways; let go of once the page is left.
+    (define test-actors
+      (make-test "the Compute page shows this machine's actors by name while a run plays"
+        (lambda ()
+          (fresh! 2)
+          (start! "ann" (match-config 6 2))
+          (let* ((id (run-of "ann"))
+                 ;; Your own machine's page: Compute needs no admin password.
+                 (s (let ((s (session-state db))) (start-session! s) (ui:set! s 'page "compute") s))
+                 (names (lambda () (let ((t (ui:get s 'trace))) (if (and t (car t)) (map cdr (cadr t)) '()))))
+                 (named? (lambda (prefix) (any? (lambda (n) (and (>= (string-length n) (string-length prefix)) (string=? prefix (substring n 0 (string-length prefix))))) (names))))
+                 (ticking (lambda (done?) (lambda () (session-tick! s) (done?)))))
+            (assert-true (wait-for 60 (ticking (lambda () (and (named? (string-append "Run " (number->string id))) (named? "Pair ")))))
+              "the run and its pairs are named")
+            (assert-true (pair? (car (ui:get s 'trace))) "there are events")
+            (assert-true (pair? (ui:render (maui-view s))))
+            (ui:set! s 'trace-view "messages")
+            (assert-true (pair? (ui:render (maui-view s))))
+            (ui:set! s 'page "home")
+            (session-tick! s)
+            (assert-false (ui:get s 'trace) "off the page, the trace is let go of")
+            (assert-true (wait-for 180 (lambda () (null? (playing-of "ann")))) "the run ended")))))
+
+    (define suite (make-group "service" (list test-outlives test-fair test-service-stops test-process-stops test-everyone test-everyone-live test-actors)))
     (print-tap (run suite))
     (service-end!)))

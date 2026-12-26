@@ -72,7 +72,7 @@
 
 (module actor.service
   (import std.core std.collections std.actor std.actor.supervisor std.fs std.regex std.time common.core.text
-    domain.slots actor.access actor.job actor.match actor.worker actor.library data.store data.books)
+    domain.slots actor.access actor.job actor.match actor.tracer actor.worker actor.library data.store data.books)
   (export start-service! service-running? service-call service-stop! service-end!)
   (begin
 
@@ -105,7 +105,9 @@
       (unless (service-running?)
         (register supervisor-name
           (supervisor-start 'strategy 'one-for-one 'max-restarts 5 'max-seconds 60
-            'children (list (child-spec 'maui-service (lambda () (service-main db (with-home db opts))) 'doc "Maui's database, runs and places"))))
+            'children
+              (list (child-spec 'maui-service (lambda () (service-main db (with-home db opts))) 'doc "Maui's database, runs and places")
+                (child-spec 'maui-tracer tracer-main 'doc "A trace of this machine's actors, for the Compute page"))))
         (let wait ((n 0))
           (unless (or (service-running?) (> n 200)) (time:sleep-ms 10) (wait (+ n 1)))))
       (service-running?))
@@ -298,6 +300,7 @@
                (spec (cons (cons 'fetch (book-to-fetch st (book-of-spec st spec))) spec))
                (pid (spawn (lambda () (relay service spec))))
                (ref (begin (link pid) (monitor pid))))
+          (tracer-name! pid (if id (string-append "Relay, run " (number->string id)) "Relay, new run"))
           (vector-set! st 3
             (append (jobs st) (list (vector pid ref pid id (assoc-ref 'kind spec) (or (assoc-ref 'owner spec) "") #f (if (assoc-ref 'private spec) #t #f)))))
           pid)))

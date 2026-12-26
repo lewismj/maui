@@ -11,7 +11,7 @@
 
 (module actor.job
   (import std.core std.collections std.actor std.time common.core.text
-    domain.sprt domain.spsa domain.match actor.game actor.jobs actor.run data.store)
+    domain.sprt domain.spsa domain.match actor.game actor.jobs actor.run actor.tracer data.store)
   (export start-job! stop-job! run-view)
   (begin
 
@@ -115,6 +115,7 @@
                           (view (run-view conn id))
                           (config (car view))
                           (asked (vector (time:monotonic-ms))))
+                     (tracer-name! (self) (string-append "Run " (number->string id)))
                      (send owner (list 'job-started id view))
                      (let ((end (play-run! conn id owner
                                   (list key-path machines (lambda (address games text) (send owner (list 'machine address games text))))

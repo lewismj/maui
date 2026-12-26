@@ -8,7 +8,7 @@
 
 (module ui.session
   (import std.core std.collections std.actor std.fs std.regex std.time std.ui common.core.text
-    domain.adjudicate domain.clock domain.record domain.spsa actor.engine actor.game actor.job actor.library actor.live actor.machines actor.run actor.service actor.worker data.store data.pgn ui.saver)
+    domain.adjudicate domain.clock domain.record domain.spsa actor.engine actor.game actor.job actor.library actor.live actor.machines actor.run actor.service actor.tracer actor.worker data.store data.pgn ui.saver)
   (export session-state start-session! session-tick! end-session! handle!
     form-ref form-set! start-run! resume-run! stop-run! open-run! back-to-run! delete-run! export-games! game-pgn download-game!
     own-options shared-options add-engines! entrant entrant-ref entrant-set! remove-entrant! make-first!
@@ -225,6 +225,10 @@
         'upload #f 'fetching #f
         ;; compute is as new-compute.
         'compute new-compute
+        ;; The Compute page's trace of this machine's actors (actor/tracer.eta):
+        ;; (events names dropped) or #f, when it was last asked for, and whether
+        ;; it is drawn as a timeline or as who messages whom.
+        'trace #f 'trace-at 0 'trace-view "timeline"
         ;; database is as store-limits; facts has runs, games, moves and size, or
         ;; #f; downloads is the folder that files are saved in; saver is the
         ;; dialog for that (saver.eta), or #f.
@@ -970,6 +974,7 @@
       (guarded! s
         (lambda ()
           (join-service! s)
+          (tracer-name! (self) (if (owner-of s) (string-append "Page" (if (hosted? s) (string-append ", " (owner-of s)) "")) "Page, watching"))
           (when (and (not (ui:get s 'busy)) (member (access-role s) '(local watcher user admin)))
             (load-own! s)))))
 
@@ -1146,6 +1151,7 @@
           ((access-changed) (access-changed! s))
           ((upload) (upload-event! s (cadr m) (caddr m) (drop 3 m)))
           ((store-changed) (store-changed! s (cadr m)))
+          ((trace) (ui:set! s 'trace (cdr m)))
           ((DOWN)
            (when (equal? (cadr m) (ui:get s 'service-ref)) (service-lost! s))
            (when (and (uploading? s) (equal? (cadr m) (hash-map-ref (ui:get s 'upload) 'ref)))
@@ -1204,6 +1210,8 @@
 
     (define facts-ms 5000)
     (define everyone-ms 2000)
+    ;; How often the Compute page asks for the trace.
+    (define trace-ms 1000)
 
     ;; A page turned away for being one watcher too many closes soon after it
     ;; has said so, with that message (ui:end-page), to free its place.
@@ -1226,6 +1234,14 @@
       (find-newest! s)
       (when (and (string=? "everyone" (ui:get s 'page)) (> (- (time:monotonic-ms) (ui:get s 'everyone-at)) everyone-ms))
         (refresh-everyone! s))
+      (cond
+        ((and (string=? "compute" (ui:get s 'page)) (admin-unlocked? s))
+         (when (> (- (time:monotonic-ms) (ui:get s 'trace-at)) trace-ms)
+           (ui:set! s 'trace-at (time:monotonic-ms))
+           (tracer-window)))
+        ;; Off the page, the events are let go of.
+        ((ui:get s 'trace) (ui:set! s 'trace #f))
+        (else #f))
       ;; An admin's run pages keep up with everyone's runs.
       (when (and (sees-all? s) (member (ui:get s 'page) kinds) (> (- (time:monotonic-ms) (ui:get s 'playing-at 0)) everyone-ms))
         (catch (refresh-runs! s)))

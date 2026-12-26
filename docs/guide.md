@@ -263,16 +263,28 @@ next run:
   cores.
 - **Threads** and **Hash for each engine** are the UCI options of those names.
 
-**What these settings allow** adds them up: the most a run could use, not what
+**Most these settings allow** adds them up: the most a run could use, not what
 is in use now. It warns when engines would have to share cores: they then play
 slower, and may lose on time. Only one engine of a game thinks at a time, so a
 game needs the threads of one engine but the hash of two.
 
-**Compute usage** is live: how many threads are thinking on this machine, the
-games playing, and the engines and hash the run has here. Maui works these out
-from the run's games and options; it does not measure the processor. While a run
-plays, **Actors** lists what each one is doing. Every pair of games has an actor
-of its own.
+**Playing now** is the run being played: how many threads are thinking on this
+machine, the games playing, how much of the run has finished, and the engines and
+hash it has here. Maui works these out from the run's games and options; it does
+not measure the processor. Below them is a row for each pair being played: where,
+which of its two games, how many moves, and whether a game is on. Every pair has
+an actor of its own, which plays both games and ends.
+
+**Actors** shows what this machine's actors did in the last 20 seconds:
+
+- **When each ran** has a lane for each actor (the run, its pairs, the pages
+  and Maui's service), with the moments it ran, and messages as arrows between
+  lanes.
+- **Who messages whom** draws the actors with the messages each has sent the
+  others.
+
+Pairs played on other machines are not shown. Maui traces its actors only
+while this page is open.
 
 The tiles on this page and on **Data source** move and resize like those of a
 run's page: drag one by its title, or by its bottom right corner.
